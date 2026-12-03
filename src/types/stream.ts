@@ -14,12 +14,6 @@ export type StreamSource = {
   enabled: boolean;
 };
 
-export type ParsedM3uChannel = {
-  name: string;
-  url: string;
-  category: SourceCategory;
-};
-
 export type AccessLogEventType = 'login' | 'logout';
 
 export type UserRole = 'admin' | 'viewer';

@@ -2,7 +2,6 @@ import { createClient } from '@supabase/supabase-js';
 import type {
   AccessLogEventType,
   AccessLogRecord,
-  ParsedM3uChannel,
   SourceCategory,
   StreamSource,
   UserRole,
@@ -201,38 +200,6 @@ export async function insertCloudSource(
   }
 
   return { source: parsed[0], errorMessage: null };
-}
-
-export async function insertBulkCloudSources(
-  channels: ParsedM3uChannel[],
-  baseSortOrder: number,
-  supportsOrdering: boolean,
-): Promise<{ sources: StreamSource[]; errorMessage: string | null }> {
-  if (!supabase) {
-    return { sources: [], errorMessage: 'Supabase baglantisi yok.' };
-  }
-
-  const payload = channels.map((item, index) => {
-    const stored = toStoredSourcePayload(item.name, item.category);
-    return {
-      name: stored.name,
-      url: item.url,
-      category: stored.category,
-      enabled: true,
-      ...(supportsOrdering ? { sort_order: baseSortOrder + index + 1 } : {}),
-    };
-  });
-
-  const { data, error } = await supabase
-    .from(SUPABASE_TABLE)
-    .insert(payload)
-    .select('id, name, url, category, enabled');
-
-  if (error) {
-    return { sources: [], errorMessage: error.message };
-  }
-
-  return { sources: sanitizeSources(data ?? []), errorMessage: null };
 }
 
 export async function updateCloudSource(

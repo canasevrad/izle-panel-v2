@@ -712,7 +712,6 @@ export default function App() {
   }, [sources, storageMode, isLoadingSources]);
 
   useEffect(() => {
-    // Arama yaparken veya pasif kaynaklari incelerken su an acik olan aktif yayini kesme.
     const isFilteringBySearchOrDisabled =
       searchQuery.trim().length > 0 || statusFilter === 'disabled';
     if (
@@ -880,13 +879,6 @@ export default function App() {
     setSources((prev) => [...prev, source]);
     setActiveSourceId(source.id);
     triedInCycleRef.current = new Set([source.id]);
-  }
-
-  function handleBulkSourcesAdded(addedSources: StreamSource[]) {
-    if (addedSources.length === 0) return;
-    setSources((prev) => [...prev, ...addedSources]);
-    setActiveSourceId(addedSources[0].id);
-    triedInCycleRef.current = new Set([addedSources[0].id]);
   }
 
   async function handleToggleSourceEnabled(id: string) {
@@ -1179,7 +1171,6 @@ export default function App() {
                 supportsCloudOrdering={supportsCloudOrdering}
                 requireAdmin={requireAdmin}
                 onSourceAdded={handleSourceAdded}
-                onBulkSourcesAdded={handleBulkSourcesAdded}
                 onStatusMessage={handleStatusMessage}
               />
             )}

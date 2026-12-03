@@ -1,5 +1,4 @@
 import type {
-  ParsedM3uChannel,
   SourceCategory,
   StoredSourceCategory,
   StreamSource,
@@ -152,15 +151,6 @@ export function toStoredSourcePayload(
   return { name: sanitizedName, category };
 }
 
-export function inferCategoryFromChannel(name: string, groupTitle: string): SourceCategory {
-  const normalized = `${name} ${groupTitle}`.toLowerCase();
-  if (/(spor|sport|futbol|football|basket|nba|uefa|champions)/.test(normalized)) return 'sports';
-  if (/(film|movie|sinema|dizi|series|cinema)/.test(normalized)) return 'film';
-  if (/(muzik|music|radio|radyo|fm|hits|pop|rock)/.test(normalized)) return 'music';
-  if (/(tv|news|haber|belgesel|show|kanal)/.test(normalized)) return 'tv';
-  return 'tv';
-}
-
 export function getUrlPathExtension(url: string): string {
   try {
     const parsed = new URL(url);
@@ -215,7 +205,6 @@ export function isMpegTsUrl(url: string): boolean {
       return true;
     }
 
-    // Xtream Codes uzantisiz canli yayin Kaliplari: /live/user/pass/12345 veya /user/pass/12345
     if (/^\/live\/[^/]+\/[^/]+\/[^/.]+$/i.test(path)) {
       return true;
     }
@@ -223,7 +212,6 @@ export function isMpegTsUrl(url: string): boolean {
       return true;
     }
 
-    // Stalker / Ministra / Xtream live.php stream parametreli linkler
     if (/\/live\.php$/i.test(path) && /(?:^|[?&])stream=\d+/i.test(search)) {
       return true;
     }
@@ -322,8 +310,8 @@ export function formatDateTime(value: string): string {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
-    second: '2-digit',
     minute: '2-digit',
+    second: '2-digit',
   });
 }
 
@@ -348,70 +336,6 @@ export function readDecodedFrameCount(video: HTMLVideoElement): number | null {
   }
 
   return null;
-}
-
-export function parseM3uPlaylist(content: string): ParsedM3uChannel[] {
-  const lines = content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-
-  const channels: ParsedM3uChannel[] = [];
-  let pendingName = '';
-  let pendingGroup = '';
-
-  for (const line of lines) {
-    if (line.startsWith('#EXTINF')) {
-      const namePart = line.includes(',') ? line.split(',').at(-1) ?? '' : '';
-      const groupMatch = line.match(/group-title="([^"]+)"/i);
-      pendingName = namePart.trim();
-      pendingGroup = groupMatch?.[1]?.trim() ?? '';
-      continue;
-    }
-
-    if (line.startsWith('#')) continue;
-    if (!isValidUrl(line)) {
-      pendingName = '';
-      pendingGroup = '';
-      continue;
-    }
-
-    const name = pendingName || `Kanal ${channels.length + 1}`;
-    channels.push({
-      name,
-      url: normalizeUrl(line),
-      category: inferCategoryFromChannel(name, pendingGroup),
-    });
-
-    pendingName = '';
-    pendingGroup = '';
-  }
-
-  const uniqueByUrl = new Map<string, ParsedM3uChannel>();
-  for (const channel of channels) {
-    const key = channel.url.toLowerCase();
-    if (!uniqueByUrl.has(key)) {
-      uniqueByUrl.set(key, channel);
-    }
-  }
-
-  return Array.from(uniqueByUrl.values());
-}
-
-export function buildTxtFromChannels(channels: ParsedM3uChannel[]): string {
-  return channels.map((channel) => `${channel.name} | ${channel.url}`).join('\n');
-}
-
-export function downloadTextFile(content: string, fileName: string): void {
-  const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-  const objectUrl = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = objectUrl;
-  link.download = fileName;
-  document.body.appendChild(link);
-  link.click();
-  document.body.removeChild(link);
-  URL.revokeObjectURL(objectUrl);
 }
 
 export function wait(ms: number): Promise<void> {
