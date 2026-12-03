@@ -7,7 +7,13 @@ import {
   toggleVideoPip,
 } from '../utils/pipHelpers';
 import { isDirectMediaUrl } from '../utils/streamHelpers';
-import { attachStreamToVideo, type AttachedStreamController } from '../utils/streamPlayerEngine';
+import {
+  attachStreamToVideo,
+  EMPTY_QUALITY_STATE,
+  type AttachedStreamController,
+  type QualitySelectionValue,
+  type QualityStateSnapshot,
+} from '../utils/streamPlayerEngine';
 
 type MultiViewPlayerTileProps = {
   slotIndex: number;
@@ -41,6 +47,7 @@ export function MultiViewPlayerTile({
   const [reconnectBadge, setReconnectBadge] = useState('');
   const [localReloadCount, setLocalReloadCount] = useState(0);
   const [isTilePipActive, setIsTilePipActive] = useState(false);
+  const [qualityState, setQualityState] = useState<QualityStateSnapshot>(EMPTY_QUALITY_STATE);
 
   const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
@@ -84,26 +91,41 @@ export function MultiViewPlayerTile({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !source || playbackMode !== 'video') return;
+    if (!video || !source || playbackMode !== 'video') {
+      setQualityState(EMPTY_QUALITY_STATE);
+      return;
+    }
 
     setTileState('loading');
     setReconnectBadge('');
+    setQualityState(EMPTY_QUALITY_STATE);
     video.muted = !allowAudioRef.current;
 
-    const controller = attachStreamToVideo(video, source.url, {
-      onFatalError: () => {
-        setReconnectBadge('');
-        setTileState('failed');
+    const controller = attachStreamToVideo(
+      video,
+      source.url,
+      {
+        onFatalError: () => {
+          setReconnectBadge('');
+          setTileState('failed');
+        },
+        onQualityLevelsChange: (nextQuality) => {
+          setQualityState(nextQuality);
+        },
+        onReconnecting: (attempt, maxAttempts) => {
+          setTileState('reconnecting');
+          setReconnectBadge(`Kurtariliyor ${attempt}/${maxAttempts}`);
+        },
+        onReconnected: () => {
+          setReconnectBadge('');
+          setTileState('ready');
+        },
       },
-      onReconnecting: (attempt, maxAttempts) => {
-        setTileState('reconnecting');
-        setReconnectBadge(`Kurtariliyor ${attempt}/${maxAttempts}`);
+      {
+        persistGlobalPreference: false,
+        initialQualityMode: 'auto',
       },
-      onReconnected: () => {
-        setReconnectBadge('');
-        setTileState('ready');
-      },
-    });
+    );
     controllerRef.current = controller;
 
     const onCanPlay = () => {
@@ -145,6 +167,7 @@ export function MultiViewPlayerTile({
       return;
     }
     setReconnectBadge('');
+    setQualityState(EMPTY_QUALITY_STATE);
     setTileState('loading');
   }, [source?.id, source?.url, playbackMode, effectiveReloadKey]);
 
@@ -156,6 +179,12 @@ export function MultiViewPlayerTile({
   function handleTileReloadClick() {
     if (!source) return;
     setLocalReloadCount((prev) => prev + 1);
+  }
+
+  function handleTileQualityChange(rawValue: string) {
+    const parsed: QualitySelectionValue =
+      rawValue === 'auto' || rawValue === 'highest' ? rawValue : Number(rawValue);
+    controllerRef.current?.setQualitySelection(parsed);
   }
 
   return (
@@ -201,6 +230,28 @@ export function MultiViewPlayerTile({
         >
           ↻ Yenile
         </button>
+
+        {playbackMode === 'video' && qualityState.levels.length > 1 && (
+          <select
+            value={String(qualityState.selection)}
+            onChange={(event) => handleTileQualityChange(event.target.value)}
+            className={`rounded border border-cyan-500/40 bg-zinc-900 text-cyan-100 ${
+              compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-1.5 py-0.5 text-[11px]'
+            }`}
+            title="Bu pencerenin cozunurluk kalitesi"
+          >
+            <option value="auto">
+              {qualityState.selection === 'auto' && qualityState.playingShortLabel
+                ? `Oto (${qualityState.playingShortLabel})`
+                : 'Oto'}
+            </option>
+            {qualityState.levels.map((lvl) => (
+              <option key={lvl.index} value={String(lvl.index)}>
+                {compact ? lvl.shortLabel : lvl.label}
+              </option>
+            ))}
+          </select>
+        )}
 
         {canUsePip && (
           <button

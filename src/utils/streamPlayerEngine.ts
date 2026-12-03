@@ -12,17 +12,135 @@ export type AudioTrackOption = {
   label: string;
 };
 
+export type QualityLevelOption = {
+  index: number;
+  height: number;
+  width: number;
+  bitrate: number;
+  label: string;
+  shortLabel: string;
+};
+
+export type PreferredQualityMode = 'auto' | 'highest';
+
+export type QualitySelectionValue = 'auto' | 'highest' | number;
+
+export type QualityStateSnapshot = {
+  levels: QualityLevelOption[];
+  selection: QualitySelectionValue;
+  playingLevelIndex: number;
+  playingShortLabel: string;
+};
+
+export const EMPTY_QUALITY_STATE: QualityStateSnapshot = {
+  levels: [],
+  selection: 'auto',
+  playingLevelIndex: -1,
+  playingShortLabel: '',
+};
+
+const PREFERRED_QUALITY_STORAGE_KEY = 'stream-hub-preferred-quality-v2';
+
+export function getPreferredQualityMode(): PreferredQualityMode {
+  if (typeof window === 'undefined') return 'auto';
+  try {
+    const saved = localStorage.getItem(PREFERRED_QUALITY_STORAGE_KEY);
+    return saved === 'highest' ? 'highest' : 'auto';
+  } catch {
+    return 'auto';
+  }
+}
+
+export function setPreferredQualityMode(mode: PreferredQualityMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(PREFERRED_QUALITY_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+function formatBitrate(bps: number): string {
+  if (!Number.isFinite(bps) || bps <= 0) return '';
+  if (bps >= 1_000_000) {
+    return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+  }
+  if (bps >= 1_000) {
+    return `${Math.round(bps / 1_000)} kbps`;
+  }
+  return '';
+}
+
+function buildQualityLevelOptions(hls: Hls): QualityLevelOption[] {
+  const rawLevels = hls.levels ?? [];
+  if (rawLevels.length === 0) return [];
+
+  const heightCounts = new Map<number, number>();
+  for (const lvl of rawLevels) {
+    if (lvl.height > 0) {
+      heightCounts.set(lvl.height, (heightCounts.get(lvl.height) ?? 0) + 1);
+    }
+  }
+
+  const mapped: QualityLevelOption[] = rawLevels.map((lvl, idx) => {
+    const height = lvl.height || 0;
+    const width = lvl.width || 0;
+    const bitrate = lvl.bitrate || 0;
+    const bitrateText = formatBitrate(bitrate);
+
+    let shortLabel = '';
+    if (height > 0) {
+      shortLabel = `${height}p`;
+    } else if (lvl.name && lvl.name.trim()) {
+      shortLabel = lvl.name.trim();
+    } else if (bitrateText) {
+      shortLabel = bitrateText;
+    } else {
+      shortLabel = `Kalite ${idx + 1}`;
+    }
+
+    let label = shortLabel;
+    if (height > 0 && (heightCounts.get(height) ?? 0) > 1 && bitrateText) {
+      label = `${height}p (${bitrateText})`;
+    }
+
+    return {
+      index: idx,
+      height,
+      width,
+      bitrate,
+      label,
+      shortLabel,
+    };
+  });
+
+  mapped.sort((a, b) => {
+    if (b.height !== a.height) return b.height - a.height;
+    if (b.bitrate !== a.bitrate) return b.bitrate - a.bitrate;
+    return a.index - b.index;
+  });
+
+  return mapped;
+}
+
 export type StreamEngineCallbacks = {
   onFatalError: (message: string) => void;
   onAudioTracksChange?: (tracks: AudioTrackOption[], activeIndex: number) => void;
+  onQualityLevelsChange?: (state: QualityStateSnapshot) => void;
   onEngineResolved?: (engineLabel: string) => void;
   onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
   onReconnected?: () => void;
 };
 
+export type AttachStreamOptions = {
+  persistGlobalPreference?: boolean;
+  initialQualityMode?: PreferredQualityMode;
+};
+
 export type AttachedStreamController = {
   destroy: () => void;
   setAudioTrack: (trackIndex: number) => void;
+  setQualitySelection: (selection: QualitySelectionValue) => void;
   isFallbackPending: () => boolean;
   isRecovering: () => boolean;
 };
@@ -68,7 +186,11 @@ export function attachStreamToVideo(
   video: HTMLVideoElement,
   url: string,
   callbacks: StreamEngineCallbacks,
+  engineOptions?: AttachStreamOptions,
 ): AttachedStreamController {
+  const persistGlobalPreference = engineOptions?.persistGlobalPreference ?? true;
+  const initialMode = engineOptions?.initialQualityMode ?? getPreferredQualityMode();
+
   let disposed = false;
   let hasMediaLoaded = false;
   let fallbackPending = false;
@@ -77,6 +199,10 @@ export function attachStreamToVideo(
   let mediaErrorRecoveryCount = 0;
   let desiredMuted = video.muted;
   let desiredVolume = Number.isFinite(video.volume) ? video.volume : 1;
+
+  let qualitySelection: QualitySelectionValue = initialMode;
+  let lockedResolutionHeight: number | null = null;
+  let cachedLevels: QualityLevelOption[] = [];
 
   let hlsInstance: Hls | null = null;
   let mpegtsInstance: mpegts.Player | null = null;
@@ -88,6 +214,67 @@ export function attachStreamToVideo(
   let lastObservedTime = -1;
   let stalledMs = 0;
   let healthyPlayMs = 0;
+
+  const emitEmptyQuality = () => {
+    cachedLevels = [];
+    callbacks.onQualityLevelsChange?.({
+      levels: [],
+      selection: qualitySelection === 'highest' ? 'highest' : 'auto',
+      playingLevelIndex: -1,
+      playingShortLabel: '',
+    });
+  };
+
+  const emitHlsQualityState = (hls: Hls) => {
+    if (disposed || hlsInstance !== hls) return;
+    const playingIdx = hls.currentLevel;
+    const playingOption = cachedLevels.find((item) => item.index === playingIdx);
+    callbacks.onQualityLevelsChange?.({
+      levels: cachedLevels,
+      selection: qualitySelection,
+      playingLevelIndex: playingIdx,
+      playingShortLabel: playingOption?.shortLabel ?? '',
+    });
+  };
+
+  const applySelectionToHls = (hls: Hls) => {
+    if (cachedLevels.length <= 1) return;
+
+    if (qualitySelection === 'auto') {
+      hls.currentLevel = -1;
+      return;
+    }
+
+    if (qualitySelection === 'highest') {
+      const highest = cachedLevels[0];
+      if (highest) {
+        hls.currentLevel = highest.index;
+      }
+      return;
+    }
+
+    if (typeof qualitySelection === 'number') {
+      const exactExists = cachedLevels.some((item) => item.index === qualitySelection);
+      if (exactExists) {
+        hls.currentLevel = qualitySelection;
+        return;
+      }
+
+      if (lockedResolutionHeight !== null && lockedResolutionHeight > 0) {
+        const matchedByHeight = cachedLevels.find(
+          (item) => item.height === lockedResolutionHeight,
+        );
+        if (matchedByHeight) {
+          qualitySelection = matchedByHeight.index;
+          hls.currentLevel = matchedByHeight.index;
+          return;
+        }
+      }
+
+      qualitySelection = 'auto';
+      hls.currentLevel = -1;
+    }
+  };
 
   const clearFallbackTimer = () => {
     if (fallbackTimerId !== null) {
@@ -181,6 +368,7 @@ export function attachStreamToVideo(
   video.addEventListener('volumechange', handleVolumeChange);
 
   callbacks.onAudioTracksChange?.([], -1);
+  emitEmptyQuality();
 
   const scheduleAutoReconnect = (reason: string, failMessage: string) => {
     if (disposed) return;
@@ -263,6 +451,7 @@ export function attachStreamToVideo(
 
     if (kind === 'native') {
       fallbackPending = false;
+      emitEmptyQuality();
       callbacks.onEngineResolved?.('Dahili Video');
       video.src = url;
       video.load();
@@ -292,7 +481,23 @@ export function attachStreamToVideo(
           callbacks.onAudioTracksChange?.(tracks, hls.audioTrack);
         };
 
-        hls.on(Hls.Events.MANIFEST_PARSED, syncTracks);
+        const syncLevelsAndApply = () => {
+          if (disposed || hlsInstance !== hls) return;
+          cachedLevels = buildQualityLevelOptions(hls);
+          applySelectionToHls(hls);
+          emitHlsQualityState(hls);
+        };
+
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          syncTracks();
+          syncLevelsAndApply();
+        });
+        hls.on(Hls.Events.LEVELS_UPDATED, () => {
+          syncLevelsAndApply();
+        });
+        hls.on(Hls.Events.LEVEL_SWITCHED, () => {
+          emitHlsQualityState(hls);
+        });
         hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncTracks);
         hls.on(Hls.Events.AUDIO_TRACK_SWITCHED, syncTracks);
 
@@ -304,7 +509,11 @@ export function attachStreamToVideo(
             return;
           }
 
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hasMediaLoaded && mediaErrorRecoveryCount < 2) {
+          if (
+            data.type === Hls.ErrorTypes.MEDIA_ERROR &&
+            hasMediaLoaded &&
+            mediaErrorRecoveryCount < 2
+          ) {
             mediaErrorRecoveryCount += 1;
             recovering = true;
             callbacks.onReconnecting?.(
@@ -334,7 +543,9 @@ export function attachStreamToVideo(
           }
 
           scheduleAutoReconnect(
-            hasMediaLoaded ? 'Yayin kesildi, otomatik yeniden baglaniliyor' : 'Baglanti tekrar deneniyor',
+            hasMediaLoaded
+              ? 'Yayin kesildi, otomatik yeniden baglaniliyor'
+              : 'Baglanti tekrar deneniyor',
             'HLS oynatici bu yayini acamadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.',
           );
         });
@@ -351,6 +562,7 @@ export function attachStreamToVideo(
 
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
         fallbackPending = false;
+        emitEmptyQuality();
         callbacks.onEngineResolved?.('HLS (Native)');
         video.src = url;
         video.load();
@@ -362,6 +574,7 @@ export function attachStreamToVideo(
     }
 
     if (mpegts.isSupported()) {
+      emitEmptyQuality();
       callbacks.onEngineResolved?.('MPEG-TS');
       const player = mpegts.createPlayer(
         {
@@ -381,7 +594,9 @@ export function attachStreamToVideo(
       player.on(mpegts.Events.ERROR, () => {
         if (disposed || mpegtsInstance !== player) return;
         scheduleAutoReconnect(
-          hasMediaLoaded ? 'TS yayini kesildi, otomatik yeniden baglaniliyor' : 'TS baglantisi tekrar deneniyor',
+          hasMediaLoaded
+            ? 'TS yayini kesildi, otomatik yeniden baglaniliyor'
+            : 'TS baglantisi tekrar deneniyor',
           'MPEG-TS (.ts) yayini acilamadi. Kaynak aktif olmayabilir veya CORS engeli var.',
         );
       });
@@ -402,7 +617,6 @@ export function attachStreamToVideo(
     );
   }
 
-  // Donma algilayici (Silent Freeze Watchdog): Yayin hata vermeden donarsa 8 sn sonra otomatik yeniler.
   watchdogIntervalId = window.setInterval(() => {
     if (disposed) return;
     const activeKind = engineOrder[currentStepIndex];
@@ -474,6 +688,29 @@ export function attachStreamToVideo(
     setAudioTrack: (trackIndex: number) => {
       if (!hlsInstance) return;
       hlsInstance.audioTrack = trackIndex;
+    },
+    setQualitySelection: (nextSelection: QualitySelectionValue) => {
+      qualitySelection = nextSelection;
+
+      if (nextSelection === 'auto') {
+        lockedResolutionHeight = null;
+        if (persistGlobalPreference) {
+          setPreferredQualityMode('auto');
+        }
+      } else if (nextSelection === 'highest') {
+        lockedResolutionHeight = null;
+        if (persistGlobalPreference) {
+          setPreferredQualityMode('highest');
+        }
+      } else {
+        const chosen = cachedLevels.find((item) => item.index === nextSelection);
+        lockedResolutionHeight = chosen?.height ?? null;
+      }
+
+      if (hlsInstance) {
+        applySelectionToHls(hlsInstance);
+        emitHlsQualityState(hlsInstance);
+      }
     },
     isFallbackPending: () => fallbackPending && !hasMediaLoaded,
     isRecovering: () => recovering || reconnectDelayTimerId !== null,

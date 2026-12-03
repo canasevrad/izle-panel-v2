@@ -24,8 +24,12 @@ import {
 } from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
+  EMPTY_QUALITY_STATE,
+  getPreferredQualityMode,
   type AttachedStreamController,
   type AudioTrackOption,
+  type QualitySelectionValue,
+  type QualityStateSnapshot,
 } from '../utils/streamPlayerEngine';
 import { MultiViewPlayerTile } from './MultiViewPlayerTile';
 
@@ -108,29 +112,30 @@ export function PlayerSection({
   const [modeOverride, setModeOverride] = useState<PlayerModeOverride>('auto');
   const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
   const [activeAudioTrack, setActiveAudioTrack] = useState(-1);
+  const [qualityState, setQualityState] = useState<QualityStateSnapshot>(EMPTY_QUALITY_STATE);
   const [activeAudioSlot, setActiveAudioSlot] = useState<number | null>(0);
   const [localIframeRevision, setLocalIframeRevision] = useState(0);
   const [isPipActive, setIsPipActive] = useState(false);
-  const [pipNotice, setPipNotice] = useState('');
+  const [actionNotice, setActionNotice] = useState('');
   const [recoveryNotice, setRecoveryNotice] = useState('');
   const [isReconnecting, setIsReconnecting] = useState(false);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoPlayAttemptKeyRef = useRef('');
-  const pipNoticeTimerRef = useRef<number | null>(null);
+  const actionNoticeTimerRef = useRef<number | null>(null);
   const recoveryClearTimerRef = useRef<number | null>(null);
 
   const isMultiView = multiViewMode !== 'single';
 
-  const showPipNotice = useCallback((text: string) => {
-    if (pipNoticeTimerRef.current !== null) {
-      window.clearTimeout(pipNoticeTimerRef.current);
+  const showActionNotice = useCallback((text: string) => {
+    if (actionNoticeTimerRef.current !== null) {
+      window.clearTimeout(actionNoticeTimerRef.current);
     }
-    setPipNotice(text);
-    pipNoticeTimerRef.current = window.setTimeout(() => {
-      setPipNotice('');
-      pipNoticeTimerRef.current = null;
-    }, 4000);
+    setActionNotice(text);
+    actionNoticeTimerRef.current = window.setTimeout(() => {
+      setActionNotice('');
+      actionNoticeTimerRef.current = null;
+    }, 3800);
   }, []);
 
   const clearRecoveryTimer = useCallback(() => {
@@ -142,8 +147,8 @@ export function PlayerSection({
 
   useEffect(() => {
     return () => {
-      if (pipNoticeTimerRef.current !== null) {
-        window.clearTimeout(pipNoticeTimerRef.current);
+      if (actionNoticeTimerRef.current !== null) {
+        window.clearTimeout(actionNoticeTimerRef.current);
       }
       clearRecoveryTimer();
     };
@@ -177,10 +182,17 @@ export function PlayerSection({
     effectivePlaybackMode === 'video' &&
     browserSupportsPip;
 
+  const hasMultipleQualities =
+    !isMultiView && effectivePlaybackMode === 'video' && qualityState.levels.length > 1;
+
   useEffect(() => {
     autoPlayAttemptKeyRef.current = '';
     setAudioTracks([]);
     setActiveAudioTrack(-1);
+    setQualityState({
+      ...EMPTY_QUALITY_STATE,
+      selection: getPreferredQualityMode(),
+    });
     setEngineLabel('');
     setIsReconnecting(false);
     setRecoveryNotice('');
@@ -284,8 +296,35 @@ export function PlayerSection({
     if (!canTogglePip) return;
     const result = await toggleVideoPip(videoRef.current);
     setIsPipActive(result.active);
-    showPipNotice(result.message);
-  }, [canTogglePip, videoRef, showPipNotice]);
+    showActionNotice(result.message);
+  }, [canTogglePip, videoRef, showActionNotice]);
+
+  const applyQualitySelection = useCallback(
+    (nextSelection: QualitySelectionValue) => {
+      streamControllerRef.current?.setQualitySelection(nextSelection);
+
+      if (nextSelection === 'auto') {
+        showActionNotice('Kalite: Otomatik (uyarlanabilir) moda alindi.');
+        return;
+      }
+
+      if (nextSelection === 'highest') {
+        const topLabel = qualityState.levels[0]?.shortLabel;
+        showActionNotice(
+          topLabel
+            ? `Kalite: Hep En Yuksek (${topLabel}) olarak ayarlandi. Tum HLS kanallarinda en yuksek cozunurluk secilir.`
+            : 'Kalite: Hep En Yuksek olarak ayarlandi.',
+        );
+        return;
+      }
+
+      const chosen = qualityState.levels.find((item) => item.index === nextSelection);
+      if (chosen) {
+        showActionNotice(`Kalite: ${chosen.label} olarak kilitlendi.`);
+      }
+    },
+    [qualityState.levels, showActionNotice],
+  );
 
   useEffect(() => {
     if (!canViewContent) return;
@@ -313,12 +352,36 @@ export function PlayerSection({
       if ((event.key === 'r' || event.key === 'R') && (isMultiView || activeSource?.enabled)) {
         event.preventDefault();
         onReloadActiveSource();
+        return;
+      }
+
+      if ((event.key === 'q' || event.key === 'Q') && hasMultipleQualities) {
+        event.preventDefault();
+        const cycleOrder: QualitySelectionValue[] = [
+          'auto',
+          'highest',
+          ...qualityState.levels.map((lvl) => lvl.index),
+        ];
+        const currentPos = cycleOrder.indexOf(qualityState.selection);
+        const nextPos = (currentPos + 1) % cycleOrder.length;
+        applyQualitySelection(cycleOrder[nextPos]);
       }
     }
 
     window.addEventListener('keydown', handlePlayerShortcuts);
     return () => window.removeEventListener('keydown', handlePlayerShortcuts);
-  }, [canViewContent, canTogglePip, handleTogglePip, isMultiView, activeSource?.enabled, onReloadActiveSource]);
+  }, [
+    canViewContent,
+    canTogglePip,
+    handleTogglePip,
+    isMultiView,
+    activeSource?.enabled,
+    onReloadActiveSource,
+    hasMultipleQualities,
+    qualityState.levels,
+    qualityState.selection,
+    applyQualitySelection,
+  ]);
 
   useEffect(() => {
     if (
@@ -354,6 +417,9 @@ export function PlayerSection({
       onAudioTracksChange: (tracks, currentIndex) => {
         setAudioTracks(tracks);
         setActiveAudioTrack(currentIndex);
+      },
+      onQualityLevelsChange: (nextQuality) => {
+        setQualityState(nextQuality);
       },
       onEngineResolved: (resolved) => {
         setEngineLabel(resolved);
@@ -497,6 +563,12 @@ export function PlayerSection({
     );
   }
 
+  function handleQualitySelectChange(rawValue: string) {
+    const parsed: QualitySelectionValue =
+      rawValue === 'auto' || rawValue === 'highest' ? rawValue : Number(rawValue);
+    applyQualitySelection(parsed);
+  }
+
   function handleSelectMultiViewAudio(slotIndex: number) {
     setActiveAudioSlot((prev) => (prev === slotIndex ? null : slotIndex));
   }
@@ -611,6 +683,49 @@ export function PlayerSection({
                 <option value="video">Video (HLS / .ts)</option>
                 <option value="iframe">Web Iframe</option>
               </select>
+            </div>
+          )}
+
+          {!isMultiView && activeSource && canViewContent && effectivePlaybackMode === 'video' && (
+            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+              <span>Kalite:</span>
+              {qualityState.levels.length > 1 ? (
+                <select
+                  value={String(qualityState.selection)}
+                  onChange={(event) => handleQualitySelectChange(event.target.value)}
+                  className="rounded border border-cyan-500/50 bg-zinc-950 px-2 py-1 text-xs text-cyan-100"
+                  title="HLS yayin cozunurlugunu secin (Kisayol: Q)"
+                >
+                  <option value="auto">
+                    {qualityState.selection === 'auto' && qualityState.playingShortLabel
+                      ? `Otomatik (${qualityState.playingShortLabel})`
+                      : 'Otomatik'}
+                  </option>
+                  <option value="highest">
+                    {qualityState.levels[0]?.shortLabel
+                      ? `Hep En Yuksek (${qualityState.levels[0].shortLabel})`
+                      : 'Hep En Yuksek'}
+                  </option>
+                  {qualityState.levels.map((lvl) => (
+                    <option key={lvl.index} value={String(lvl.index)}>
+                      {lvl.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <select
+                  value="fixed"
+                  disabled
+                  className="cursor-not-allowed rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-400"
+                  title="Bu yayin kaynagi tek bir sabit cozunurluk sunuyor. Coklu kalite (1080p / 720p / 480p) iceren HLS yayinlarinda liste otomatik aktiflesir."
+                >
+                  <option value="fixed">
+                    {videoResolution !== '-' && videoResolution !== 'Iframe kaynagi'
+                      ? `Sabit (${videoResolution})`
+                      : 'Tek Kalite'}
+                  </option>
+                </select>
+              )}
             </div>
           )}
 
@@ -1007,7 +1122,7 @@ export function PlayerSection({
                   ? 'animate-pulse text-amber-300'
                   : recoveryNotice
                   ? 'text-emerald-300'
-                  : pipNotice
+                  : actionNotice
                   ? 'text-cyan-300'
                   : playerState === 'failed'
                   ? 'text-red-300'
@@ -1016,7 +1131,7 @@ export function PlayerSection({
                   : 'text-zinc-300'
               }`}
             >
-              {recoveryNotice || pipNotice || playerMessage}
+              {recoveryNotice || actionNotice || playerMessage}
             </p>
           </div>
         )}
