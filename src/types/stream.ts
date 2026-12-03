@@ -2,7 +2,9 @@ export type SourceCategory = 'tv' | 'sports' | 'film' | 'music' | 'hidden';
 
 export type StoredSourceCategory = 'sports' | 'tv' | 'general';
 
-export type CategoryFilter = 'all' | SourceCategory;
+export type CategoryFilter = 'all' | 'favorites' | SourceCategory;
+
+export type SourceStatusFilter = 'all' | 'enabled' | 'disabled';
 
 export type StreamSource = {
   id: string;

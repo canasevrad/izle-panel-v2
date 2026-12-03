@@ -3,6 +3,7 @@ import type {
   CategoryFilter,
   SourceCategory,
   SourceHealthRecord,
+  SourceStatusFilter,
   StorageMode,
   StreamSource,
   TvFocusArea,
@@ -11,6 +12,7 @@ import { categoryLabel, formatDateTime } from '../utils/streamHelpers';
 
 type SourceListPanelProps = {
   accessibleSourcesCount: number;
+  disabledSourcesCount: number;
   visibleSources: StreamSource[];
   activeSourceId: string;
   isAdmin: boolean;
@@ -24,6 +26,13 @@ type SourceListPanelProps = {
   onToggleTvMode: () => void;
   selectedCategoryFilter: CategoryFilter;
   onSelectCategoryFilter: (filter: CategoryFilter) => void;
+  statusFilter: SourceStatusFilter;
+  onSelectStatusFilter: (filter: SourceStatusFilter) => void;
+  searchQuery: string;
+  onChangeSearchQuery: (query: string) => void;
+  favoriteIds: Set<string>;
+  favoritesCount: number;
+  onToggleFavorite: (sourceId: string) => void;
   tvCategoryOptions: ReadonlyArray<{ value: CategoryFilter; label: string }>;
   tvFocusArea: TvFocusArea;
   tvCategoryIndex: number;
@@ -41,6 +50,7 @@ type SourceListPanelProps = {
   onSelectSource: (id: string) => void;
   onReorderPreview: (fromId: string, toId: string) => void;
   onReorderDrop: (fromId: string, toId: string) => void;
+  onToggleSourceEnabled: (id: string) => Promise<void>;
   onUpdateSource: (
     id: string,
     updates: { name: string; url: string; category: SourceCategory },
@@ -50,6 +60,7 @@ type SourceListPanelProps = {
 
 export function SourceListPanel({
   accessibleSourcesCount,
+  disabledSourcesCount,
   visibleSources,
   activeSourceId,
   isAdmin,
@@ -63,6 +74,13 @@ export function SourceListPanel({
   onToggleTvMode,
   selectedCategoryFilter,
   onSelectCategoryFilter,
+  statusFilter,
+  onSelectStatusFilter,
+  searchQuery,
+  onChangeSearchQuery,
+  favoriteIds,
+  favoritesCount,
+  onToggleFavorite,
   tvCategoryOptions,
   tvFocusArea,
   tvCategoryIndex,
@@ -80,6 +98,7 @@ export function SourceListPanel({
   onSelectSource,
   onReorderPreview,
   onReorderDrop,
+  onToggleSourceEnabled,
   onUpdateSource,
   onRemoveSource,
 }: SourceListPanelProps) {
@@ -89,8 +108,13 @@ export function SourceListPanel({
   const [editCategory, setEditCategory] = useState<SourceCategory>('sports');
   const [draggingSourceId, setDraggingSourceId] = useState<string | null>(null);
   const [dragOverSourceId, setDragOverSourceId] = useState<string | null>(null);
+  const [togglingEnabledId, setTogglingEnabledId] = useState<string | null>(null);
 
   const sourceItemRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const hasActiveSearch = searchQuery.trim().length > 0;
+  const canReorder =
+    isAdmin && selectedCategoryFilter === 'all' && statusFilter === 'all' && !hasActiveSearch;
 
   useEffect(() => {
     if (!isTvMode || tvFocusArea !== 'sources' || !focusedSourceId) return;
@@ -130,8 +154,18 @@ export function SourceListPanel({
     }
   }
 
+  async function handleToggleEnabledClick(id: string) {
+    if (!isAdmin || togglingEnabledId === id) return;
+    setTogglingEnabledId(id);
+    try {
+      await onToggleSourceEnabled(id);
+    } finally {
+      setTogglingEnabledId(null);
+    }
+  }
+
   function handleDragStart(event: DragEvent<HTMLElement>, sourceId: string) {
-    if (!isAdmin || selectedCategoryFilter !== 'all') return;
+    if (!canReorder) return;
     event.dataTransfer.effectAllowed = 'move';
     event.dataTransfer.setData('text/plain', sourceId);
     setDraggingSourceId(sourceId);
@@ -139,7 +173,7 @@ export function SourceListPanel({
   }
 
   function handleDragOver(event: DragEvent<HTMLElement>, sourceId: string) {
-    if (!draggingSourceId || selectedCategoryFilter !== 'all') return;
+    if (!draggingSourceId || !canReorder) return;
     event.preventDefault();
     if (dragOverSourceId !== sourceId) {
       onReorderPreview(draggingSourceId, sourceId);
@@ -148,7 +182,7 @@ export function SourceListPanel({
   }
 
   function handleDrop(sourceId: string) {
-    if (!draggingSourceId || selectedCategoryFilter !== 'all') return;
+    if (!draggingSourceId || !canReorder) return;
     const fromId = draggingSourceId;
     setDraggingSourceId(null);
     setDragOverSourceId(null);
@@ -167,17 +201,82 @@ export function SourceListPanel({
         onClick={onToggleShowSourceList}
         className="flex w-full items-center justify-between text-left text-sm font-medium text-zinc-200"
       >
-        <span>Kaynak Listesi ({accessibleSourcesCount})</span>
+        <span>
+          Kaynak Listesi ({accessibleSourcesCount}
+          {isAdmin && disabledSourcesCount > 0 ? ` • ${disabledSourcesCount} pasif` : ''})
+        </span>
         <span className="text-xs text-zinc-400">{showSourceList ? 'Kapat' : 'Ac'}</span>
       </button>
 
       {showSourceList && (
         <>
+          {canViewContent && (
+            <div className="space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-2.5">
+              <div className="relative flex items-center gap-2">
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(event) => onChangeSearchQuery(event.target.value)}
+                  placeholder="Kanal ara (orn: TRT, Spor, Haber)..."
+                  className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-100 outline-none transition focus:border-cyan-400"
+                />
+                {hasActiveSearch && (
+                  <button
+                    type="button"
+                    onClick={() => onChangeSearchQuery('')}
+                    className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs text-zinc-300 transition hover:border-zinc-500 hover:text-white"
+                  >
+                    Temizle
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onSelectCategoryFilter(
+                        selectedCategoryFilter === 'favorites' ? 'all' : 'favorites',
+                      )
+                    }
+                    className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                      selectedCategoryFilter === 'favorites'
+                        ? 'border-amber-400 bg-amber-400/15 text-amber-200'
+                        : 'border-zinc-700 text-zinc-300 hover:border-amber-400/60 hover:text-amber-200'
+                    }`}
+                  >
+                    ★ Favoriler ({favoritesCount})
+                  </button>
+
+                  {isAdmin && (
+                    <select
+                      value={statusFilter}
+                      onChange={(event) =>
+                        onSelectStatusFilter(event.target.value as SourceStatusFilter)
+                      }
+                      className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                      title="Aktif / Pasif durum filtresi"
+                    >
+                      <option value="all">Durum: Tumu</option>
+                      <option value="enabled">Sadece Aktif</option>
+                      <option value="disabled">Sadece Pasif ({disabledSourcesCount})</option>
+                    </select>
+                  )}
+                </div>
+
+                <span className="text-[11px] text-zinc-400">
+                  Gosterilen: {visibleSources.length} / {accessibleSourcesCount}
+                </span>
+              </div>
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-zinc-500">
               {isAdmin
-                ? 'Kaynak sayisinda limit yok. Istedigin kadar kaynak ekleyebilir, surukle-birak ile sirayi degistirebilirsin.'
-                : 'Kategori secip kanali ac. Izleyici modunda sadece izleme kontrolleri gosterilir.'}
+                ? 'Kaynaklari silmeden Aktif/Pasif yapabilir, yildizla favorilere ekleyebilirsin.'
+                : 'Kanallari arayabilir veya yildiz ikonuyla favorilerine ekleyebilirsin.'}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -240,6 +339,7 @@ export function SourceListPanel({
                     className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs"
                   >
                     <option value="all">Tum kategoriler</option>
+                    <option value="favorites">★ Favoriler ({favoritesCount})</option>
                     <option value="sports">Mac Yayinlari</option>
                     {isAdmin && <option value="film">Film</option>}
                     <option value="tv">TV</option>
@@ -274,8 +374,8 @@ export function SourceListPanel({
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-zinc-500">
-                Oto tarama acikken sistem kaynaklari arka planda kontrol eder. Aktif oynatilan
-                kaynak taranmaz.
+                Oto tarama acikken sistem aktif kaynaklari arka planda kontrol eder. Oynatilan ve
+                pasif kaynaklar taranmaz.
               </p>
               {healthScanMessage && (
                 <p className="mt-1 text-xs text-emerald-300">{healthScanMessage}</p>
@@ -290,9 +390,10 @@ export function SourceListPanel({
               uygula.
             </p>
           )}
-          {isAdmin && selectedCategoryFilter !== 'all' && (
+          {isAdmin && !canReorder && (
             <p className="text-xs text-amber-300">
-              Siralama yapmak icin kategori filtresini &quot;Tum kategoriler&quot; yap.
+              Surukle-birak veya A-Z siralama icin kategori &quot;Tum kategoriler&quot;, durum
+              &quot;Tumu&quot; olmali ve arama kutusu bos birakilmalidir.
             </p>
           )}
           {isAdmin && storageMode === 'cloud' && !supportsCloudOrdering && (
@@ -316,6 +417,8 @@ export function SourceListPanel({
                 const isDragging = draggingSourceId === source.id;
                 const isDragOver = dragOverSourceId === source.id;
                 const isFocused = focusedSourceId === source.id;
+                const isFavorite = favoriteIds.has(source.id);
+                const isToggling = togglingEnabledId === source.id;
                 const sourceOrder = index + 1;
                 const health = sourceHealthById[source.id];
 
@@ -327,7 +430,7 @@ export function SourceListPanel({
                     }}
                     onClick={() => {
                       onSelectSource(source.id);
-                      if (isTvMode) {
+                      if (isTvMode && source.enabled) {
                         onTvFocusSource(source.id);
                       }
                     }}
@@ -340,21 +443,46 @@ export function SourceListPanel({
                     onDrop={() => handleDrop(source.id)}
                     className={`rounded-lg border p-3 transition ${
                       isActive ? 'border-cyan-400 bg-zinc-950' : 'border-zinc-800 bg-zinc-950/60'
-                    } ${isDragOver ? 'border-cyan-300 bg-cyan-400/5' : ''} ${
-                      isDragging ? 'opacity-60' : ''
-                    } ${isTvMode ? 'p-4' : ''} ${
+                    } ${!source.enabled ? 'border-dashed opacity-65' : ''} ${
+                      isDragOver ? 'border-cyan-300 bg-cyan-400/5' : ''
+                    } ${isDragging ? 'opacity-50' : ''} ${isTvMode ? 'p-4' : ''} ${
                       isTvMode && isFocused
                         ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-950'
                         : ''
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <div className="text-left">
-                        <p className={`font-medium ${isTvMode ? 'text-base' : 'text-sm'}`}>
-                          <span className="mr-2 text-zinc-400">{sourceOrder}.</span>
-                          {source.name}
+                      <div className="min-w-0 flex-1 text-left">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onToggleFavorite(source.id);
+                            }}
+                            className={`shrink-0 rounded px-1 py-0.5 text-sm leading-none transition ${
+                              isFavorite
+                                ? 'text-amber-400 hover:text-amber-300'
+                                : 'text-zinc-500 hover:text-amber-300'
+                            }`}
+                            title={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                            aria-label={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                          >
+                            {isFavorite ? '★' : '☆'}
+                          </button>
+                          <p className={`truncate font-medium ${isTvMode ? 'text-base' : 'text-sm'}`}>
+                            <span className="mr-1.5 text-zinc-400">{sourceOrder}.</span>
+                            {source.name}
+                          </p>
+                          {!source.enabled && (
+                            <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-300">
+                              Pasif
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-xs text-zinc-400">
+                          {categoryLabel(source.category)}
                         </p>
-                        <p className="text-xs text-zinc-400">{categoryLabel(source.category)}</p>
                         {isAdmin && health && (
                           <p
                             className={`text-[11px] ${
@@ -368,21 +496,41 @@ export function SourceListPanel({
                         )}
                       </div>
 
-                      <div className="flex items-center gap-2">
-                        {isAdmin && selectedCategoryFilter === 'all' && (
+                      {isAdmin && (
+                        <div className="flex flex-wrap items-center justify-end gap-1.5">
+                          {canReorder && (
+                            <button
+                              type="button"
+                              draggable
+                              onDragStart={(event) => handleDragStart(event, source.id)}
+                              onDragEnd={handleDragEnd}
+                              onClick={(event) => event.stopPropagation()}
+                              className="cursor-grab rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 active:cursor-grabbing"
+                              title="Siralamak icin surukle"
+                            >
+                              Surukle
+                            </button>
+                          )}
                           <button
                             type="button"
-                            draggable
-                            onDragStart={(event) => handleDragStart(event, source.id)}
-                            onDragEnd={handleDragEnd}
-                            onClick={(event) => event.stopPropagation()}
-                            className="cursor-grab rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 active:cursor-grabbing"
-                            title="Siralamak icin surukle"
+                            disabled={isToggling}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void handleToggleEnabledClick(source.id);
+                            }}
+                            className={`rounded border px-2 py-1 text-xs font-medium transition disabled:opacity-60 ${
+                              source.enabled
+                                ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
+                                : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:border-amber-400'
+                            }`}
+                            title={
+                              source.enabled
+                                ? 'Kaynagi silmeden pasife al (izleyicilerden gizlenir)'
+                                : 'Kaynagi tekrar aktif et'
+                            }
                           >
-                            Surukle
+                            {isToggling ? '...' : source.enabled ? 'Aktif' : 'Pasif'}
                           </button>
-                        )}
-                        {isAdmin && (
                           <button
                             type="button"
                             onClick={(event) => {
@@ -393,8 +541,6 @@ export function SourceListPanel({
                           >
                             Duzenle
                           </button>
-                        )}
-                        {isAdmin && (
                           <button
                             type="button"
                             onClick={(event) => {
@@ -405,8 +551,8 @@ export function SourceListPanel({
                           >
                             Sil
                           </button>
-                        )}
-                      </div>
+                        </div>
+                      )}
                     </div>
 
                     {isAdmin && editingId === source.id && (
@@ -462,7 +608,13 @@ export function SourceListPanel({
               })}
 
             {canViewContent && !isLoadingSources && visibleSources.length === 0 && (
-              <p className="text-sm text-zinc-400">Bu filtrede kaynak yok.</p>
+              <p className="text-sm text-zinc-400">
+                {hasActiveSearch
+                  ? `"${searchQuery}" aramasina uygun kanal bulunamadi.`
+                  : selectedCategoryFilter === 'favorites'
+                  ? 'Henuz favori kanal eklemedin. Kanallarin yanindaki ☆ yildiza tiklayarak ekleyebilirsin.'
+                  : 'Bu filtrede kaynak yok.'}
+              </p>
             )}
           </div>
         </>

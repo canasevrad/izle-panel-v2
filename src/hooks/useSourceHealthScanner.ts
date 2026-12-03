@@ -1,0 +1,184 @@
+import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { SourceHealthRecord, SourceHealthStatus, StreamSource } from '../types/stream';
+import {
+  AUTO_HEALTH_CHECK_INTERVAL_MS,
+  HEALTH_CHECK_SPACING_MS,
+  HEALTH_CHECK_TIMEOUT_MS,
+  wait,
+} from '../utils/streamHelpers';
+
+type UseSourceHealthScannerParams = {
+  sources: StreamSource[];
+  accessibleSources: StreamSource[];
+  activeSourceId: string;
+  isAdmin: boolean;
+  canViewContent: boolean;
+};
+
+type UseSourceHealthScannerResult = {
+  sourceHealthById: Record<string, SourceHealthRecord>;
+  healthSummary: { ok: number; failed: number };
+  isHealthScanRunning: boolean;
+  autoHealthCheckEnabled: boolean;
+  setAutoHealthCheckEnabled: Dispatch<SetStateAction<boolean>>;
+  healthScanMessage: string;
+  runSourceHealthScan: (origin?: 'auto' | 'manual') => Promise<void>;
+};
+
+export function useSourceHealthScanner({
+  sources,
+  accessibleSources,
+  activeSourceId,
+  isAdmin,
+  canViewContent,
+}: UseSourceHealthScannerParams): UseSourceHealthScannerResult {
+  const [sourceHealthById, setSourceHealthById] = useState<Record<string, SourceHealthRecord>>({});
+  const [isHealthScanRunning, setIsHealthScanRunning] = useState(false);
+  const [autoHealthCheckEnabled, setAutoHealthCheckEnabled] = useState(true);
+  const [healthScanMessage, setHealthScanMessage] = useState('');
+  const lastHealthScanAtRef = useRef(0);
+
+  useEffect(() => {
+    const sourceIds = new Set(sources.map((source) => source.id));
+    setSourceHealthById((prev) => {
+      let changed = false;
+      const next: Record<string, SourceHealthRecord> = {};
+      for (const [id, record] of Object.entries(prev)) {
+        if (sourceIds.has(id)) {
+          next[id] = record;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [sources]);
+
+  const runSourceHealthScan = useCallback(
+    async (origin: 'auto' | 'manual' = 'manual') => {
+      if (!isAdmin || !canViewContent || isHealthScanRunning) return;
+
+      const candidates = accessibleSources.filter(
+        (source) => source.enabled && source.id !== activeSourceId,
+      );
+      if (candidates.length === 0) {
+        if (origin === 'manual') {
+          setHealthScanMessage('Taranacak uygun aktif kaynak bulunamadi.');
+        }
+        return;
+      }
+
+      setIsHealthScanRunning(true);
+      if (origin === 'manual') {
+        setHealthScanMessage(`Saglik taramasi basladi (${candidates.length} kaynak)...`);
+      }
+
+      let okCount = 0;
+      let failCount = 0;
+
+      for (const source of candidates) {
+        let status: SourceHealthStatus = 'failed';
+        let detail = 'Yanit alinamadi';
+
+        if (window.location.protocol === 'https:' && source.url.startsWith('http://')) {
+          status = 'failed';
+          detail = 'HTTPS sayfada HTTP kaynak acilmaz';
+        } else {
+          const controller = new AbortController();
+          const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
+
+          try {
+            const response = await fetch(source.url, {
+              method: 'HEAD',
+              mode: 'no-cors',
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+
+            if (response.type === 'opaque' || response.ok) {
+              status = 'ok';
+              detail =
+                response.type === 'opaque'
+                  ? 'Erisim var (opaque response)'
+                  : `HTTP ${response.status}`;
+            } else {
+              status = 'failed';
+              detail = `HTTP ${response.status}`;
+            }
+          } catch (error) {
+            status = 'failed';
+            detail = error instanceof Error ? error.message : 'Ag hatasi';
+          } finally {
+            window.clearTimeout(timeoutId);
+          }
+        }
+
+        if (status === 'ok') {
+          okCount += 1;
+        } else {
+          failCount += 1;
+        }
+
+        setSourceHealthById((prev) => ({
+          ...prev,
+          [source.id]: {
+            status,
+            checkedAt: Date.now(),
+            detail,
+          },
+        }));
+
+        await wait(HEALTH_CHECK_SPACING_MS);
+      }
+
+      lastHealthScanAtRef.current = Date.now();
+      setIsHealthScanRunning(false);
+      setHealthScanMessage(`Saglik taramasi bitti: ${okCount} calisiyor, ${failCount} sorunlu.`);
+    },
+    [accessibleSources, activeSourceId, canViewContent, isAdmin, isHealthScanRunning],
+  );
+
+  useEffect(() => {
+    if (!isAdmin || !canViewContent || !autoHealthCheckEnabled) return;
+
+    const elapsed = Date.now() - lastHealthScanAtRef.current;
+    const initialDelay =
+      lastHealthScanAtRef.current === 0
+        ? 15000
+        : Math.max(10000, AUTO_HEALTH_CHECK_INTERVAL_MS - elapsed);
+
+    const kickoffTimer = window.setTimeout(() => {
+      void runSourceHealthScan('auto');
+    }, initialDelay);
+
+    const intervalId = window.setInterval(() => {
+      void runSourceHealthScan('auto');
+    }, AUTO_HEALTH_CHECK_INTERVAL_MS);
+
+    return () => {
+      window.clearTimeout(kickoffTimer);
+      window.clearInterval(intervalId);
+    };
+  }, [isAdmin, canViewContent, autoHealthCheckEnabled, runSourceHealthScan]);
+
+  const healthSummary = useMemo(() => {
+    let ok = 0;
+    let failed = 0;
+    for (const source of accessibleSources) {
+      const status = sourceHealthById[source.id]?.status;
+      if (status === 'ok') ok += 1;
+      if (status === 'failed') failed += 1;
+    }
+    return { ok, failed };
+  }, [accessibleSources, sourceHealthById]);
+
+  return {
+    sourceHealthById,
+    healthSummary,
+    isHealthScanRunning,
+    autoHealthCheckEnabled,
+    setAutoHealthCheckEnabled,
+    healthScanMessage,
+    runSourceHealthScan,
+  };
+}

@@ -4,6 +4,8 @@ import { AuthPanel } from './components/AuthPanel';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
 import { SourceManagementPanels } from './components/SourceManagementPanels';
+import { useSourceHealthScanner } from './hooks/useSourceHealthScanner';
+import { useTvNavigation } from './hooks/useTvNavigation';
 import {
   ADMIN_EMAIL,
   deleteCloudSource,
@@ -25,27 +27,23 @@ import type {
   MultiViewMode,
   PlayerState,
   SourceCategory,
-  SourceHealthRecord,
-  SourceHealthStatus,
+  SourceStatusFilter,
   StorageMode,
   StreamSource,
-  TvFocusArea,
   TvPlayerControl,
 } from './types/stream';
+import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
 import {
-  AUTO_HEALTH_CHECK_INTERVAL_MS,
   AUTO_SWITCH_MIN_SOURCE_WAIT_MS,
   buildReorderedList,
+  categoryLabel,
   getLocalSources,
-  HEALTH_CHECK_SPACING_MS,
-  HEALTH_CHECK_TIMEOUT_MS,
   isDirectMediaUrl,
   isValidUrl,
   LEFT_PANEL_CLOSE_DELAY_MS,
   LEFT_PANEL_OPEN_DELAY_MS,
   normalizeUrl,
   saveLocalSources,
-  wait,
 } from './utils/streamHelpers';
 
 export default function App() {
@@ -55,6 +53,10 @@ export default function App() {
   const [leftPanelMode, setLeftPanelMode] = useState<LeftPanelMode>('open');
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<CategoryFilter>('sports');
+  const [statusFilter, setStatusFilter] = useState<SourceStatusFilter>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [favoriteIdList, setFavoriteIdList] = useState<string[]>([]);
+
   const [iframeKey, setIframeKey] = useState(0);
   const [playerState, setPlayerState] = useState<PlayerState>('idle');
   const [playerMessage, setPlayerMessage] = useState('Kaynak secip yayini baslatin.');
@@ -72,19 +74,9 @@ export default function App() {
   const [accessLogsError, setAccessLogsError] = useState('');
   const [supportsCloudOrdering, setSupportsCloudOrdering] = useState(true);
 
-  const [isTvMode, setIsTvMode] = useState(false);
   const [multiViewMode, setMultiViewMode] = useState<MultiViewMode>('single');
   const [multiViewSourceIds, setMultiViewSourceIds] = useState<string[]>([]);
-  const [focusedSourceId, setFocusedSourceId] = useState('');
-  const [tvFocusArea, setTvFocusArea] = useState<TvFocusArea>('sources');
-  const [tvCategoryIndex, setTvCategoryIndex] = useState(0);
-  const [tvPlayerControlIndex, setTvPlayerControlIndex] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
-
-  const [sourceHealthById, setSourceHealthById] = useState<Record<string, SourceHealthRecord>>({});
-  const [isHealthScanRunning, setIsHealthScanRunning] = useState(false);
-  const [autoHealthCheckEnabled, setAutoHealthCheckEnabled] = useState(true);
-  const [healthScanMessage, setHealthScanMessage] = useState('');
 
   const isLeftPanelAuto = leftPanelMode === 'auto';
 
@@ -95,7 +87,6 @@ export default function App() {
   const sourceLoadStartedAtRef = useRef(0);
   const failedAutoOpenAttemptRef = useRef('');
   const wasAdminRef = useRef(false);
-  const lastHealthScanAtRef = useRef(0);
   const leftPanelCloseTimerRef = useRef<number | null>(null);
   const leftPanelOpenTimerRef = useRef<number | null>(null);
 
@@ -110,7 +101,6 @@ export default function App() {
 
   useEffect(() => {
     const doc = document as Document & { webkitFullscreenElement?: Element | null };
-
     const syncFullscreenState = () => {
       setIsFullscreen(Boolean(doc.fullscreenElement ?? doc.webkitFullscreenElement));
     };
@@ -130,17 +120,48 @@ export default function App() {
   const isViewerOnlyMode = canViewContent && !isAdmin;
   const cloudAuthReady = storageMode === 'local' || Boolean(authUserEmail);
 
+  const favoriteScope = storageMode === 'cloud' ? authUserEmail || 'guest' : 'local';
+
+  useEffect(() => {
+    setFavoriteIdList(loadFavoriteIds(favoriteScope));
+  }, [favoriteScope]);
+
+  const favoriteIds = useMemo(() => new Set(favoriteIdList), [favoriteIdList]);
+
+  const handleToggleFavorite = useCallback(
+    (sourceId: string) => {
+      setFavoriteIdList((prev) => {
+        const exists = prev.includes(sourceId);
+        const next = exists ? prev.filter((id) => id !== sourceId) : [...prev, sourceId];
+        saveFavoriteIds(favoriteScope, next);
+        return next;
+      });
+    },
+    [favoriteScope],
+  );
+
   const accessibleSources = useMemo(
     () =>
       isAdmin
         ? sources
         : sources.filter(
             (source) =>
+              source.enabled &&
               source.category !== 'film' &&
               source.category !== 'music' &&
               source.category !== 'hidden',
           ),
     [isAdmin, sources],
+  );
+
+  const disabledSourcesCount = useMemo(
+    () => (isAdmin ? accessibleSources.filter((source) => !source.enabled).length : 0),
+    [isAdmin, accessibleSources],
+  );
+
+  const favoritesCount = useMemo(
+    () => accessibleSources.filter((source) => favoriteIds.has(source.id)).length,
+    [accessibleSources, favoriteIds],
   );
 
   const activeSource = useMemo(
@@ -156,6 +177,7 @@ export default function App() {
   useEffect(() => {
     if (!isAdmin) {
       setShowSourceList(false);
+      setStatusFilter('all');
     }
   }, [isAdmin]);
 
@@ -178,26 +200,6 @@ export default function App() {
     clearLeftPanelCloseTimer();
     setIsLeftPanelOpen(true);
   }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer]);
-
-  const scheduleLeftPanelOpenFromEdge = useCallback(() => {
-    if (isTvMode || !isLeftPanelAuto || isLeftPanelOpen) return;
-    clearLeftPanelCloseTimer();
-    clearLeftPanelOpenTimer();
-    leftPanelOpenTimerRef.current = window.setTimeout(() => {
-      setIsLeftPanelOpen(true);
-      leftPanelOpenTimerRef.current = null;
-    }, LEFT_PANEL_OPEN_DELAY_MS);
-  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer, isLeftPanelAuto, isLeftPanelOpen, isTvMode]);
-
-  const scheduleLeftPanelClose = useCallback(() => {
-    if (isTvMode || !isLeftPanelAuto) return;
-    clearLeftPanelOpenTimer();
-    clearLeftPanelCloseTimer();
-    leftPanelCloseTimerRef.current = window.setTimeout(() => {
-      setIsLeftPanelOpen(false);
-      leftPanelCloseTimerRef.current = null;
-    }, LEFT_PANEL_CLOSE_DELAY_MS);
-  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer, isLeftPanelAuto, isTvMode]);
 
   useEffect(() => {
     clearLeftPanelOpenTimer();
@@ -223,12 +225,6 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (!isLeftPanelOpen && tvFocusArea !== 'playerControls') {
-      setTvFocusArea('playerControls');
-    }
-  }, [isLeftPanelOpen, tvFocusArea]);
-
-  useEffect(() => {
     if (isAdmin && !wasAdminRef.current) {
       setSelectedCategoryFilter('sports');
     }
@@ -247,9 +243,38 @@ export default function App() {
   }, [isAdmin, selectedCategoryFilter]);
 
   const visibleSources = useMemo(() => {
-    if (selectedCategoryFilter === 'all') return accessibleSources;
-    return accessibleSources.filter((source) => source.category === selectedCategoryFilter);
-  }, [selectedCategoryFilter, accessibleSources]);
+    let filtered = accessibleSources;
+
+    if (selectedCategoryFilter === 'favorites') {
+      filtered = filtered.filter((source) => favoriteIds.has(source.id));
+    } else if (selectedCategoryFilter !== 'all') {
+      filtered = filtered.filter((source) => source.category === selectedCategoryFilter);
+    }
+
+    if (isAdmin && statusFilter === 'enabled') {
+      filtered = filtered.filter((source) => source.enabled);
+    } else if (isAdmin && statusFilter === 'disabled') {
+      filtered = filtered.filter((source) => !source.enabled);
+    }
+
+    const normalizedQuery = normalizeSearchText(searchQuery);
+    if (normalizedQuery) {
+      filtered = filtered.filter(
+        (source) =>
+          normalizeSearchText(source.name).includes(normalizedQuery) ||
+          normalizeSearchText(categoryLabel(source.category)).includes(normalizedQuery),
+      );
+    }
+
+    return filtered;
+  }, [
+    accessibleSources,
+    selectedCategoryFilter,
+    favoriteIds,
+    isAdmin,
+    statusFilter,
+    searchQuery,
+  ]);
 
   const isMultiView = multiViewMode !== 'single';
   const multiViewSlotCount = multiViewMode === 'quad' ? 4 : multiViewMode === 'double' ? 2 : 1;
@@ -294,112 +319,34 @@ export default function App() {
     setActiveSourceId(primaryId);
   }, [isMultiView, multiViewSourceIds, activeSourceId]);
 
-  const runSourceHealthScan = useCallback(
-    async (origin: 'auto' | 'manual' = 'manual') => {
-      if (!isAdmin || !canViewContent || isHealthScanRunning) return;
-
-      const candidates = accessibleSources.filter(
-        (source) => source.enabled && source.id !== activeSourceId,
-      );
-      if (candidates.length === 0) {
-        if (origin === 'manual') {
-          setHealthScanMessage('Taranacak uygun kaynak bulunamadi.');
-        }
-        return;
-      }
-
-      setIsHealthScanRunning(true);
-      if (origin === 'manual') {
-        setHealthScanMessage(`Saglik taramasi basladi (${candidates.length} kaynak)...`);
-      }
-
-      let okCount = 0;
-      let failCount = 0;
-
-      for (const source of candidates) {
-        let status: SourceHealthStatus = 'failed';
-        let detail = 'Yanit alinamadi';
-
-        if (window.location.protocol === 'https:' && source.url.startsWith('http://')) {
-          status = 'failed';
-          detail = 'HTTPS sayfada HTTP kaynak acilmaz';
-        } else {
-          const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
-
-          try {
-            const response = await fetch(source.url, {
-              method: 'HEAD',
-              mode: 'no-cors',
-              cache: 'no-store',
-              signal: controller.signal,
-            });
-
-            if (response.type === 'opaque' || response.ok) {
-              status = 'ok';
-              detail =
-                response.type === 'opaque'
-                  ? 'Erisim var (opaque response)'
-                  : `HTTP ${response.status}`;
-            } else {
-              status = 'failed';
-              detail = `HTTP ${response.status}`;
-            }
-          } catch (error) {
-            status = 'failed';
-            detail = error instanceof Error ? error.message : 'Ag hatasi';
-          } finally {
-            window.clearTimeout(timeoutId);
-          }
-        }
-
-        if (status === 'ok') {
-          okCount += 1;
-        } else {
-          failCount += 1;
-        }
-
-        setSourceHealthById((prev) => ({
-          ...prev,
-          [source.id]: {
-            status,
-            checkedAt: Date.now(),
-            detail,
-          },
-        }));
-
-        await wait(HEALTH_CHECK_SPACING_MS);
-      }
-
-      lastHealthScanAtRef.current = Date.now();
-      setIsHealthScanRunning(false);
-      setHealthScanMessage(`Saglik taramasi bitti: ${okCount} calisiyor, ${failCount} sorunlu.`);
-    },
-    [accessibleSources, activeSourceId, canViewContent, isAdmin, isHealthScanRunning],
-  );
+  const {
+    sourceHealthById,
+    healthSummary,
+    isHealthScanRunning,
+    autoHealthCheckEnabled,
+    setAutoHealthCheckEnabled,
+    healthScanMessage,
+    runSourceHealthScan,
+  } = useSourceHealthScanner({
+    sources,
+    accessibleSources,
+    activeSourceId,
+    isAdmin,
+    canViewContent,
+  });
 
   const tvCategoryOptions = useMemo(
     () => [
       { value: 'all' as const, label: 'Tum kategoriler' },
+      { value: 'favorites' as const, label: `★ Favoriler (${favoritesCount})` },
       { value: 'sports' as const, label: 'Mac Yayinlari' },
       ...(isAdmin ? [{ value: 'film' as const, label: 'Film' }] : []),
       { value: 'tv' as const, label: 'TV' },
       ...(isAdmin ? [{ value: 'music' as const, label: 'Muzik' }] : []),
       ...(isAdmin ? [{ value: 'hidden' as const, label: 'Gizli' }] : []),
     ],
-    [isAdmin],
+    [isAdmin, favoritesCount],
   );
-
-  const healthSummary = useMemo(() => {
-    let ok = 0;
-    let failed = 0;
-    for (const source of accessibleSources) {
-      const status = sourceHealthById[source.id]?.status;
-      if (status === 'ok') ok += 1;
-      if (status === 'failed') failed += 1;
-    }
-    return { ok, failed };
-  }, [accessibleSources, sourceHealthById]);
 
   const tvPlayerControls = useMemo(() => {
     const controls = [
@@ -420,155 +367,6 @@ export default function App() {
     }
     return scoped;
   }, [autoSwitch, isFullscreen, isAdmin, isMultiView]);
-
-  const tvNavigableSources = useMemo(
-    () => visibleSources.filter((source) => source.enabled),
-    [visibleSources],
-  );
-
-  useEffect(() => {
-    if (!isTvMode) {
-      setFocusedSourceId('');
-      setTvFocusArea('sources');
-      return;
-    }
-
-    if (!showSourceList) {
-      setShowSourceList(true);
-    }
-
-    const activeInList = tvNavigableSources.some((source) => source.id === activeSourceId);
-    const firstId = tvNavigableSources[0]?.id ?? '';
-
-    setFocusedSourceId((prev) => {
-      if (prev && tvNavigableSources.some((source) => source.id === prev)) return prev;
-      if (activeInList) return activeSourceId;
-      return firstId;
-    });
-  }, [isTvMode, tvNavigableSources, activeSourceId, showSourceList]);
-
-  useEffect(() => {
-    const selectedIndex = tvCategoryOptions.findIndex(
-      (option) => option.value === selectedCategoryFilter,
-    );
-    if (selectedIndex >= 0) {
-      setTvCategoryIndex(selectedIndex);
-    }
-  }, [selectedCategoryFilter, tvCategoryOptions]);
-
-  useEffect(() => {
-    if (!isTvMode) return;
-    if (tvFocusArea === 'sources' && tvNavigableSources.length === 0) {
-      setTvFocusArea('categories');
-    }
-  }, [isTvMode, tvFocusArea, tvNavigableSources.length]);
-
-  useEffect(() => {
-    const sourceIds = new Set(sources.map((source) => source.id));
-    setSourceHealthById((prev) => {
-      let changed = false;
-      const next: Record<string, SourceHealthRecord> = {};
-      for (const [id, record] of Object.entries(prev)) {
-        if (sourceIds.has(id)) {
-          next[id] = record;
-        } else {
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [sources]);
-
-  useEffect(() => {
-    if (!isAdmin || !canViewContent || !autoHealthCheckEnabled) return;
-
-    const elapsed = Date.now() - lastHealthScanAtRef.current;
-    const initialDelay =
-      lastHealthScanAtRef.current === 0
-        ? 15000
-        : Math.max(10000, AUTO_HEALTH_CHECK_INTERVAL_MS - elapsed);
-
-    const kickoffTimer = window.setTimeout(() => {
-      void runSourceHealthScan('auto');
-    }, initialDelay);
-
-    const intervalId = window.setInterval(() => {
-      void runSourceHealthScan('auto');
-    }, AUTO_HEALTH_CHECK_INTERVAL_MS);
-
-    return () => {
-      window.clearTimeout(kickoffTimer);
-      window.clearInterval(intervalId);
-    };
-  }, [isAdmin, canViewContent, autoHealthCheckEnabled, runSourceHealthScan]);
-
-  const selectSource = useCallback(
-    (id: string) => {
-      triedInCycleRef.current = new Set([id]);
-      if (isTvMode) {
-        setFocusedSourceId(id);
-      }
-      if (isMultiView) {
-        setMultiViewSourceIds((prev) => {
-          const next = [...prev];
-          if (next.length === 0) {
-            next.push(id);
-          } else {
-            next[0] = id;
-          }
-          return next;
-        });
-      }
-      setActiveSourceId(id);
-    },
-    [isMultiView, isTvMode],
-  );
-
-  const switchToSourceByStep = useCallback(
-    (step: 1 | -1) => {
-      const enabledInActiveCategory = visibleSources.filter((source) => source.enabled);
-      if (enabledInActiveCategory.length === 0) {
-        setPlayerState('failed');
-        setPlayerMessage('Secili kategoride etkin kaynak yok.');
-        return;
-      }
-
-      const currentIndex = enabledInActiveCategory.findIndex(
-        (source) => source.id === activeSourceId,
-      );
-      const safeIndex = currentIndex >= 0 ? currentIndex : 0;
-      const target =
-        enabledInActiveCategory[
-          (safeIndex + step + enabledInActiveCategory.length) % enabledInActiveCategory.length
-        ];
-      triedInCycleRef.current = new Set([target.id]);
-      if (isTvMode) {
-        setFocusedSourceId(target.id);
-        setTvFocusArea('sources');
-      }
-      if (isMultiView) {
-        setMultiViewSourceIds((prev) => {
-          const next = [...prev];
-          if (next.length === 0) {
-            next.push(target.id);
-          } else {
-            next[0] = target.id;
-          }
-          return next;
-        });
-      }
-      setActiveSourceId(target.id);
-    },
-    [activeSourceId, isMultiView, isTvMode, visibleSources],
-  );
-
-  const switchToNextSource = useCallback(() => {
-    switchToSourceByStep(1);
-  }, [switchToSourceByStep]);
-
-  const switchToPreviousSource = useCallback(() => {
-    switchToSourceByStep(-1);
-  }, [switchToSourceByStep]);
 
   const toggleFullscreen = useCallback(async () => {
     if (!canViewContent || !activeSource?.enabled) return;
@@ -644,209 +442,137 @@ export default function App() {
     setPlayerMessage('Tarayici tam ekran API destegi vermiyor.');
   }, [activeSource?.enabled, canViewContent, playbackMode]);
 
-  useEffect(() => {
-    if (!isTvMode || !canViewContent) return;
-
-    function focusLeftPanel() {
-      openLeftPanel();
-      if (tvNavigableSources.length > 0) {
-        setTvFocusArea('sources');
-      } else {
-        setTvFocusArea('categories');
-      }
-    }
-
-    function focusRightPanel() {
-      setTvFocusArea('playerControls');
-    }
-
-    function moveArea(direction: 1 | -1) {
-      const areas: TvFocusArea[] = ['categories', 'sources', 'playerControls'];
-      const activeAreas = areas.filter((area) =>
-        area !== 'sources' ? true : tvNavigableSources.length > 0,
-      );
-      const currentIndex = Math.max(activeAreas.indexOf(tvFocusArea), 0);
-      const nextIndex = (currentIndex + direction + activeAreas.length) % activeAreas.length;
-      setTvFocusArea(activeAreas[nextIndex]);
-    }
-
-    function activateTvControl(control: TvPlayerControl) {
-      if (control === 'toggleAutoSwitch') {
-        setAutoSwitch((prev) => !prev);
-      }
-      if (control === 'previousSource') {
-        switchToPreviousSource();
-      }
-      if (control === 'nextSource') {
-        switchToNextSource();
-      }
-      if (control === 'toggleFullscreen') {
-        void toggleFullscreen();
-      }
-    }
-
-    function seekVideoBy(seconds: number) {
-      const video = videoRef.current;
-      if (!video || playbackMode !== 'video') return false;
-
-      const target = Math.max(0, video.currentTime + seconds);
-      try {
-        if (Number.isFinite(video.duration) && video.duration > 0) {
-          video.currentTime = Math.min(target, video.duration);
-        } else {
-          video.currentTime = target;
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
-    function handleTvKeyNavigation(event: KeyboardEvent) {
-      const target = event.target as HTMLElement | null;
-      const tagName = target?.tagName?.toLowerCase();
-      if (
-        tagName === 'input' ||
-        tagName === 'textarea' ||
-        tagName === 'select' ||
-        target?.isContentEditable
-      ) {
-        return;
-      }
-
-      const isNextChannelKey =
-        event.key === 'ChannelUp' || event.key === 'PageUp' || event.key === 'MediaTrackNext';
-      const isPreviousChannelKey =
-        event.key === 'ChannelDown' ||
-        event.key === 'PageDown' ||
-        event.key === 'MediaTrackPrevious';
-      const isSeekForwardKey = event.key === 'MediaFastForward';
-      const isSeekBackwardKey = event.key === 'MediaRewind';
-
-      if (isNextChannelKey || isPreviousChannelKey) {
-        event.preventDefault();
-        if (tvNavigableSources.length > 0) {
-          if (isNextChannelKey) {
-            switchToNextSource();
+  const selectSourceBase = useCallback(
+    (id: string) => {
+      triedInCycleRef.current = new Set([id]);
+      if (isMultiView) {
+        setMultiViewSourceIds((prev) => {
+          const next = [...prev];
+          if (next.length === 0) {
+            next.push(id);
           } else {
-            switchToPreviousSource();
+            next[0] = id;
           }
-          setTvFocusArea('sources');
-        }
-        return;
+          return next;
+        });
+      }
+      setActiveSourceId(id);
+    },
+    [isMultiView],
+  );
+
+  const computeStepTarget = useCallback(
+    (step: 1 | -1): StreamSource | null => {
+      if (enabledVisibleSources.length === 0) {
+        setPlayerState('failed');
+        setPlayerMessage('Secili listede etkin kaynak yok.');
+        return null;
       }
 
-      if (isSeekForwardKey || isSeekBackwardKey) {
-        event.preventDefault();
-        seekVideoBy(isSeekForwardKey ? 5 : -5);
-        return;
-      }
+      const currentIndex = enabledVisibleSources.findIndex(
+        (source) => source.id === activeSourceId,
+      );
+      const safeIndex = currentIndex >= 0 ? currentIndex : 0;
+      return enabledVisibleSources[
+        (safeIndex + step + enabledVisibleSources.length) % enabledVisibleSources.length
+      ];
+    },
+    [activeSourceId, enabledVisibleSources],
+  );
 
-      if (event.key === 'ArrowDown') {
-        event.preventDefault();
-        if (tvFocusArea === 'playerControls') {
-          setTvPlayerControlIndex((prev) => (prev + 1) % tvPlayerControls.length);
-        } else if (tvFocusArea === 'categories') {
-          setTvCategoryIndex((prev) => (prev + 1) % tvCategoryOptions.length);
-        } else if (tvFocusArea === 'sources' && tvNavigableSources.length > 0) {
-          const currentIndex = tvNavigableSources.findIndex(
-            (source) => source.id === focusedSourceId,
-          );
-          const safeIndex = currentIndex >= 0 ? currentIndex : 0;
-          const nextIndex = (safeIndex + 1) % tvNavigableSources.length;
-          setFocusedSourceId(tvNavigableSources[nextIndex].id);
-        } else {
-          moveArea(1);
-        }
-      }
-
-      if (event.key === 'ArrowUp') {
-        event.preventDefault();
-        if (tvFocusArea === 'playerControls') {
-          setTvPlayerControlIndex(
-            (prev) => (prev - 1 + tvPlayerControls.length) % tvPlayerControls.length,
-          );
-        } else if (tvFocusArea === 'categories') {
-          setTvCategoryIndex(
-            (prev) => (prev - 1 + tvCategoryOptions.length) % tvCategoryOptions.length,
-          );
-        } else if (tvFocusArea === 'sources' && tvNavigableSources.length > 0) {
-          const currentIndex = tvNavigableSources.findIndex(
-            (source) => source.id === focusedSourceId,
-          );
-          const safeIndex = currentIndex >= 0 ? currentIndex : 0;
-          const previousIndex =
-            (safeIndex - 1 + tvNavigableSources.length) % tvNavigableSources.length;
-          setFocusedSourceId(tvNavigableSources[previousIndex].id);
-        } else {
-          moveArea(-1);
-        }
-      }
-
-      if (event.key === 'ArrowRight') {
-        event.preventDefault();
-        if (tvFocusArea === 'playerControls' && seekVideoBy(5)) {
-          return;
-        }
-        focusRightPanel();
-      }
-
-      if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        if (tvFocusArea === 'playerControls' && seekVideoBy(-5)) {
-          return;
-        }
-        focusLeftPanel();
-      }
-
-      if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        if (tvFocusArea === 'categories') {
-          const option = tvCategoryOptions[tvCategoryIndex];
-          if (option) {
-            setSelectedCategoryFilter(option.value);
-          }
-          return;
-        }
-
-        if (tvFocusArea === 'sources') {
-          const currentIndex = tvNavigableSources.findIndex(
-            (source) => source.id === focusedSourceId,
-          );
-          const safeIndex = currentIndex >= 0 ? currentIndex : 0;
-          const targetSource = tvNavigableSources[safeIndex];
-          if (targetSource) {
-            selectSource(targetSource.id);
-          }
-          return;
-        }
-
-        const control = tvPlayerControls[tvPlayerControlIndex];
-        if (control) {
-          activateTvControl(control.key);
-        }
-      }
-    }
-
-    window.addEventListener('keydown', handleTvKeyNavigation);
-    return () => window.removeEventListener('keydown', handleTvKeyNavigation);
-  }, [
+  const {
     isTvMode,
-    canViewContent,
-    tvNavigableSources,
+    toggleTvMode,
     focusedSourceId,
+    setFocusedSourceId,
     tvFocusArea,
-    tvCategoryOptions,
+    setTvFocusArea,
     tvCategoryIndex,
-    tvPlayerControls,
+    setTvCategoryIndex,
     tvPlayerControlIndex,
-    playbackMode,
+    setTvPlayerControlIndex,
+  } = useTvNavigation({
+    canViewContent,
+    isLeftPanelOpen,
     openLeftPanel,
-    selectSource,
-    switchToNextSource,
-    switchToPreviousSource,
-    toggleFullscreen,
-  ]);
+    showSourceList,
+    setShowSourceList,
+    activeSourceId,
+    tvNavigableSources: enabledVisibleSources,
+    tvCategoryOptions,
+    selectedCategoryFilter,
+    onSelectCategoryFilter: setSelectedCategoryFilter,
+    tvPlayerControls,
+    playbackMode,
+    videoRef,
+    onSelectSource: selectSourceBase,
+    onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
+    onPreviousSource: () => {
+      const target = computeStepTarget(-1);
+      if (target) {
+        selectSourceBase(target.id);
+        setFocusedSourceId(target.id);
+      }
+    },
+    onNextSource: () => {
+      const target = computeStepTarget(1);
+      if (target) {
+        selectSourceBase(target.id);
+        setFocusedSourceId(target.id);
+      }
+    },
+    onToggleFullscreen: () => void toggleFullscreen(),
+  });
+
+  const selectSource = useCallback(
+    (id: string) => {
+      selectSourceBase(id);
+      if (isTvMode) {
+        setFocusedSourceId(id);
+      }
+    },
+    [isTvMode, selectSourceBase, setFocusedSourceId],
+  );
+
+  const switchToNextSource = useCallback(() => {
+    const target = computeStepTarget(1);
+    if (!target) return;
+    selectSourceBase(target.id);
+    if (isTvMode) {
+      setFocusedSourceId(target.id);
+      setTvFocusArea('sources');
+    }
+  }, [computeStepTarget, isTvMode, selectSourceBase, setFocusedSourceId, setTvFocusArea]);
+
+  const switchToPreviousSource = useCallback(() => {
+    const target = computeStepTarget(-1);
+    if (!target) return;
+    selectSourceBase(target.id);
+    if (isTvMode) {
+      setFocusedSourceId(target.id);
+      setTvFocusArea('sources');
+    }
+  }, [computeStepTarget, isTvMode, selectSourceBase, setFocusedSourceId, setTvFocusArea]);
+
+  const scheduleLeftPanelOpenFromEdge = useCallback(() => {
+    if (isTvMode || !isLeftPanelAuto || isLeftPanelOpen) return;
+    clearLeftPanelCloseTimer();
+    clearLeftPanelOpenTimer();
+    leftPanelOpenTimerRef.current = window.setTimeout(() => {
+      setIsLeftPanelOpen(true);
+      leftPanelOpenTimerRef.current = null;
+    }, LEFT_PANEL_OPEN_DELAY_MS);
+  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer, isLeftPanelAuto, isLeftPanelOpen, isTvMode]);
+
+  const scheduleLeftPanelClose = useCallback(() => {
+    if (isTvMode || !isLeftPanelAuto) return;
+    clearLeftPanelOpenTimer();
+    clearLeftPanelCloseTimer();
+    leftPanelCloseTimerRef.current = window.setTimeout(() => {
+      setIsLeftPanelOpen(false);
+      leftPanelCloseTimerRef.current = null;
+    }, LEFT_PANEL_CLOSE_DELAY_MS);
+  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer, isLeftPanelAuto, isTvMode]);
 
   useEffect(() => {
     if (!supabase) return;
@@ -986,13 +712,25 @@ export default function App() {
   }, [sources, storageMode, isLoadingSources]);
 
   useEffect(() => {
-    if (visibleSources.some((source) => source.id === activeSourceId)) return;
+    // Arama yaparken veya pasif kaynaklari incelerken su an acik olan aktif yayini kesme.
+    const isFilteringBySearchOrDisabled =
+      searchQuery.trim().length > 0 || statusFilter === 'disabled';
+    if (
+      isFilteringBySearchOrDisabled &&
+      accessibleSources.some((source) => source.id === activeSourceId && source.enabled)
+    ) {
+      return;
+    }
+
+    if (visibleSources.some((source) => source.id === activeSourceId && source.enabled)) {
+      return;
+    }
 
     const scopedList = visibleSources.length > 0 ? visibleSources : accessibleSources;
     const fallback = scopedList.find((source) => source.enabled) ?? scopedList[0];
     setActiveSourceId(fallback?.id ?? '');
     triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
-  }, [visibleSources, accessibleSources, activeSourceId]);
+  }, [visibleSources, accessibleSources, activeSourceId, searchQuery, statusFilter]);
 
   useEffect(() => {
     if (isMultiView) {
@@ -1009,7 +747,7 @@ export default function App() {
 
     if (!activeSource.enabled) {
       setPlayerState('failed');
-      setPlayerMessage('Secili kaynak pasif. Baska bir kaynak secin.');
+      setPlayerMessage('Secili kaynak pasif durumda. Tekrar izlemek icin Aktif butonuna basin veya baska kaynak secin.');
       return;
     }
 
@@ -1055,13 +793,14 @@ export default function App() {
     if (isMultiView || playerState !== 'failed' || !autoSwitch || !activeSource) return;
 
     triedInCycleRef.current.add(activeSource.id);
-    const enabled = visibleSources.filter((source) => source.enabled);
-    const currentIndex = enabled.findIndex((source) => source.id === activeSource.id);
+    const currentIndex = enabledVisibleSources.findIndex(
+      (source) => source.id === activeSource.id,
+    );
     if (currentIndex === -1) return;
 
     let nextSource: StreamSource | null = null;
-    for (let i = 1; i <= enabled.length; i += 1) {
-      const candidate = enabled[(currentIndex + i) % enabled.length];
+    for (let i = 1; i <= enabledVisibleSources.length; i += 1) {
+      const candidate = enabledVisibleSources[(currentIndex + i) % enabledVisibleSources.length];
       if (!triedInCycleRef.current.has(candidate.id)) {
         nextSource = candidate;
         break;
@@ -1081,7 +820,7 @@ export default function App() {
     }, switchDelay);
 
     return () => window.clearTimeout(switchTimer);
-  }, [playerState, autoSwitch, activeSource, visibleSources, isMultiView]);
+  }, [playerState, autoSwitch, activeSource, enabledVisibleSources, isMultiView]);
 
   useEffect(() => {
     if (playerState === 'failed') return;
@@ -1148,6 +887,49 @@ export default function App() {
     setSources((prev) => [...prev, ...addedSources]);
     setActiveSourceId(addedSources[0].id);
     triedInCycleRef.current = new Set([addedSources[0].id]);
+  }
+
+  async function handleToggleSourceEnabled(id: string) {
+    if (!requireAdmin()) return;
+
+    const target = sources.find((source) => source.id === id);
+    if (!target) return;
+
+    const nextEnabled = !target.enabled;
+
+    if (storageMode === 'cloud' && supabase) {
+      const result = await updateCloudSource(id, {
+        name: target.name,
+        url: target.url,
+        category: target.category,
+        enabled: nextEnabled,
+      });
+
+      if (result.errorMessage) {
+        setPlayerState('failed');
+        setPlayerMessage(`Kaynak durumu guncellenemedi: ${result.errorMessage}`);
+        return;
+      }
+    }
+
+    setSources((prev) =>
+      prev.map((source) => (source.id === id ? { ...source, enabled: nextEnabled } : source)),
+    );
+
+    if (!nextEnabled && activeSourceId === id) {
+      const nextFallback =
+        visibleSources.find((source) => source.id !== id && source.enabled) ??
+        accessibleSources.find((source) => source.id !== id && source.enabled);
+      setActiveSourceId(nextFallback?.id ?? '');
+      triedInCycleRef.current = new Set(nextFallback ? [nextFallback.id] : []);
+    }
+
+    setPlayerState('idle');
+    setPlayerMessage(
+      nextEnabled
+        ? `"${target.name}" tekrar aktif edildi.`
+        : `"${target.name}" pasife alindi (izleyicilerden gizlendi).`,
+    );
   }
 
   async function handleRemoveSource(id: string) {
@@ -1254,6 +1036,10 @@ export default function App() {
   }
 
   function handleReorderDrop(fromId: string, toId: string) {
+    if (selectedCategoryFilter !== 'all' || statusFilter !== 'all' || searchQuery.trim()) {
+      return;
+    }
+
     const ordered = buildReorderedList(sources, fromId, toId);
     setSources(ordered);
 
@@ -1270,9 +1056,11 @@ export default function App() {
 
   async function applyAlphabeticalSort() {
     if (!requireAdmin()) return;
-    if (selectedCategoryFilter !== 'all') {
+    if (selectedCategoryFilter !== 'all' || statusFilter !== 'all' || searchQuery.trim()) {
       setPlayerState('failed');
-      setPlayerMessage('A-Z siralama icin once kategori filtresini "Tum kategoriler" yap.');
+      setPlayerMessage(
+        'A-Z siralama icin kategori "Tum kategoriler", durum "Tumu" olmali ve arama kutusu bos birakilmalidir.',
+      );
       return;
     }
 
@@ -1398,6 +1186,7 @@ export default function App() {
 
             <SourceListPanel
               accessibleSourcesCount={accessibleSources.length}
+              disabledSourcesCount={disabledSourcesCount}
               visibleSources={visibleSources}
               activeSourceId={activeSourceId}
               isAdmin={isAdmin}
@@ -1408,18 +1197,16 @@ export default function App() {
               showSourceList={showSourceList}
               onToggleShowSourceList={() => setShowSourceList((prev) => !prev)}
               isTvMode={isTvMode}
-              onToggleTvMode={() => {
-                setIsTvMode((prev) => {
-                  const next = !prev;
-                  if (next) {
-                    setShowSourceList(true);
-                    setTvFocusArea('categories');
-                  }
-                  return next;
-                });
-              }}
+              onToggleTvMode={toggleTvMode}
               selectedCategoryFilter={selectedCategoryFilter}
               onSelectCategoryFilter={setSelectedCategoryFilter}
+              statusFilter={statusFilter}
+              onSelectStatusFilter={setStatusFilter}
+              searchQuery={searchQuery}
+              onChangeSearchQuery={setSearchQuery}
+              favoriteIds={favoriteIds}
+              favoritesCount={favoritesCount}
+              onToggleFavorite={handleToggleFavorite}
               tvCategoryOptions={tvCategoryOptions}
               tvFocusArea={tvFocusArea}
               tvCategoryIndex={tvCategoryIndex}
@@ -1443,6 +1230,7 @@ export default function App() {
               onSelectSource={selectSource}
               onReorderPreview={handleReorderPreview}
               onReorderDrop={handleReorderDrop}
+              onToggleSourceEnabled={handleToggleSourceEnabled}
               onUpdateSource={handleUpdateSource}
               onRemoveSource={handleRemoveSource}
             />
