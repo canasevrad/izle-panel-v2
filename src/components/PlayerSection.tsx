@@ -1,5 +1,4 @@
 import { RefObject, useEffect, useRef, useState } from 'react';
-import Hls from 'hls.js';
 import type {
   LeftPanelMode,
   MultiViewMode,
@@ -8,7 +7,19 @@ import type {
   TvFocusArea,
   TvPlayerControl,
 } from '../types/stream';
-import { formatResolution, isHlsUrl, readDecodedFrameCount } from '../utils/streamHelpers';
+import {
+  detectAutoPlaybackMode,
+  formatResolution,
+  getPlayerModeOverride,
+  readDecodedFrameCount,
+  setPlayerModeOverride,
+  type PlayerModeOverride,
+} from '../utils/streamHelpers';
+import {
+  attachStreamToVideo,
+  type AttachedStreamController,
+  type AudioTrackOption,
+} from '../utils/streamPlayerEngine';
 import { MultiViewPlayerTile } from './MultiViewPlayerTile';
 
 type PlayerSectionProps = {
@@ -82,87 +93,106 @@ export function PlayerSection({
 }: PlayerSectionProps) {
   const [videoResolution, setVideoResolution] = useState('-');
   const [videoFps, setVideoFps] = useState('-');
-  const hlsRef = useRef<Hls | null>(null);
+  const [engineLabel, setEngineLabel] = useState('');
+  const [modeOverride, setModeOverride] = useState<PlayerModeOverride>('auto');
+  const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
+  const [activeAudioTrack, setActiveAudioTrack] = useState(-1);
+  const [activeAudioSlot, setActiveAudioSlot] = useState<number | null>(0);
+  const [localIframeRevision, setLocalIframeRevision] = useState(0);
+
+  const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoPlayAttemptKeyRef = useRef('');
 
   const isMultiView = multiViewMode !== 'single';
 
   useEffect(() => {
-    autoPlayAttemptKeyRef.current = '';
+    if (!activeSource) {
+      setModeOverride('auto');
+      return;
+    }
+    setModeOverride(getPlayerModeOverride(activeSource.url));
   }, [activeSource?.id, activeSource?.url]);
 
   useEffect(() => {
+    if (activeAudioSlot !== null && activeAudioSlot >= multiViewSlotCount) {
+      setActiveAudioSlot(0);
+    }
+  }, [activeAudioSlot, multiViewSlotCount]);
+
+  const effectivePlaybackMode: 'video' | 'iframe' = !activeSource
+    ? playbackMode
+    : modeOverride === 'auto'
+    ? detectAutoPlaybackMode(activeSource.url)
+    : modeOverride;
+
+  useEffect(() => {
+    autoPlayAttemptKeyRef.current = '';
+    setAudioTracks([]);
+    setActiveAudioTrack(-1);
+    setEngineLabel('');
+  }, [activeSource?.id, activeSource?.url, effectivePlaybackMode]);
+
+  useEffect(() => {
     return () => {
-      hlsRef.current?.destroy();
-      hlsRef.current = null;
+      streamControllerRef.current?.destroy();
+      streamControllerRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    if (isMultiView || !activeSource || !canViewContent || !activeSource.enabled || playbackMode !== 'video') {
+    if (
+      isMultiView ||
+      !activeSource ||
+      !canViewContent ||
+      !activeSource.enabled ||
+      effectivePlaybackMode !== 'video'
+    ) {
+      streamControllerRef.current?.destroy();
+      streamControllerRef.current = null;
       return;
     }
 
     const video = videoRef.current;
     if (!video) return;
 
-    hlsRef.current?.destroy();
-    hlsRef.current = null;
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-
-    let localHls: Hls | null = null;
-
-    if (isHlsUrl(activeSource.url)) {
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = activeSource.url;
-        video.load();
-        return () => {
-          video.pause();
-          video.removeAttribute('src');
-          video.load();
-        };
-      }
-
-      if (Hls.isSupported()) {
-        const hls = new Hls({ enableWorker: true, lowLatencyMode: true });
-        localHls = hls;
-        hlsRef.current = hls;
-        hls.loadSource(activeSource.url);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          onStatusChange('failed', 'HLS oynatici bu yayini acamadi. Sonraki kaynagi deneyin.');
-        });
-        return () => {
-          localHls?.destroy();
-          if (hlsRef.current === localHls) {
-            hlsRef.current = null;
-          }
-          video.pause();
-          video.removeAttribute('src');
-          video.load();
-        };
-      }
-
-      onStatusChange('failed', 'Tarayici HLS destegi vermiyor. M3U8 icin farkli tarayici deneyin.');
-      return () => {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      };
+    if (window.location.protocol === 'https:' && activeSource.url.startsWith('http://')) {
+      onStatusChange(
+        'failed',
+        'HTTPS sitede HTTP medya (.ts/.m3u8) tarayici tarafindan engellenir. HTTPS link deneyin veya Yeni Sekmede Ac butonunu kullanin.',
+      );
+      return;
     }
 
-    video.src = activeSource.url;
-    video.load();
+    const controller = attachStreamToVideo(video, activeSource.url, {
+      onFatalError: (message) => {
+        onStatusChange('failed', message);
+      },
+      onAudioTracksChange: (tracks, currentIndex) => {
+        setAudioTracks(tracks);
+        setActiveAudioTrack(currentIndex);
+      },
+      onEngineResolved: (resolved) => {
+        setEngineLabel(resolved);
+      },
+    });
+    streamControllerRef.current = controller;
 
     return () => {
-      video.pause();
-      video.removeAttribute('src');
-      video.load();
+      controller.destroy();
+      if (streamControllerRef.current === controller) {
+        streamControllerRef.current = null;
+      }
     };
-  }, [activeSource, canViewContent, playbackMode, isMultiView, videoRef, onStatusChange]);
+  }, [
+    activeSource?.id,
+    activeSource?.url,
+    activeSource?.enabled,
+    canViewContent,
+    effectivePlaybackMode,
+    isMultiView,
+    videoRef,
+    onStatusChange,
+  ]);
 
   useEffect(() => {
     if (isMultiView || !activeSource) {
@@ -171,17 +201,9 @@ export function PlayerSection({
       return;
     }
 
-    if (playbackMode !== 'video') {
-      hlsRef.current?.destroy();
-      hlsRef.current = null;
+    if (effectivePlaybackMode !== 'video') {
       setVideoResolution('Iframe kaynagi');
       setVideoFps('Olcum yok');
-      const video = videoRef.current;
-      if (video) {
-        video.pause();
-        video.removeAttribute('src');
-        video.load();
-      }
       return;
     }
 
@@ -255,7 +277,26 @@ export function PlayerSection({
       video.removeEventListener('pause', onEndedOrPause);
       video.removeEventListener('ended', onEndedOrPause);
     };
-  }, [playbackMode, activeSource, canViewContent, isMultiView, videoRef]);
+  }, [effectivePlaybackMode, activeSource, canViewContent, isMultiView, videoRef]);
+
+  function handleChangePlayerModeOverride(nextMode: PlayerModeOverride) {
+    if (!activeSource) return;
+    setPlayerModeOverride(activeSource.url, nextMode);
+    setModeOverride(nextMode);
+    setLocalIframeRevision((prev) => prev + 1);
+    onStatusChange(
+      'loading',
+      nextMode === 'iframe'
+        ? `${activeSource.name} iframe modunda yeniden aciliyor...`
+        : nextMode === 'video'
+        ? `${activeSource.name} dahili oynaticida (HLS/MPEG-TS) yeniden aciliyor...`
+        : `${activeSource.name} otomatik algilama ile aciliyor...`,
+    );
+  }
+
+  function handleSelectMultiViewAudio(slotIndex: number) {
+    setActiveAudioSlot((prev) => (prev === slotIndex ? null : slotIndex));
+  }
 
   function onIframeLoaded() {
     onStatusChange('ready', 'Yayin aktif. Kaynak engellenirse sonraki kaynaga gecebilirsiniz.');
@@ -272,7 +313,7 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video || !activeSource) return;
 
-    const attemptKey = `${activeSource.id}:${activeSource.url}`;
+    const attemptKey = `${activeSource.id}:${activeSource.url}:${effectivePlaybackMode}`;
     if (autoPlayAttemptKeyRef.current === attemptKey && !video.paused) {
       onStatusChange('ready', 'Yayin aktif.');
       return;
@@ -313,9 +354,12 @@ export function PlayerSection({
   }
 
   function onVideoError() {
+    if (streamControllerRef.current?.isFallbackPending()) {
+      return;
+    }
     onStatusChange(
       'failed',
-      'Bu medya baglantisi oynatilmadi. Linki veya codec destegini kontrol edin.',
+      'Bu medya baglantisi oynatilmadi. Ustten Oynatici modunu degistirmeyi veya baska kaynagi deneyin.',
     );
   }
 
@@ -328,10 +372,89 @@ export function PlayerSection({
             <span className="font-medium text-white">{activeSource?.name ?? 'Secilmedi'}</span>
           </p>
           <p className="text-xs text-zinc-500">
-            Mod: {playbackMode === 'video' ? 'Dahili Oynatici' : 'Iframe'}
+            Mod:{' '}
+            {effectivePlaybackMode === 'video'
+              ? engineLabel
+                ? `Dahili (${engineLabel})`
+                : 'Dahili Oynatici'
+              : 'Iframe'}
           </p>
-          <p className="text-xs text-zinc-500">Cozunurluk: {videoResolution}</p>
-          <p className="text-xs text-zinc-500">FPS: {videoFps}</p>
+          {!isMultiView && (
+            <>
+              <p className="text-xs text-zinc-500">Cozunurluk: {videoResolution}</p>
+              <p className="text-xs text-zinc-500">FPS: {videoFps}</p>
+            </>
+          )}
+
+          {!isMultiView && activeSource && canViewContent && (
+            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+              <span>Oynatici:</span>
+              <select
+                value={modeOverride}
+                onChange={(event) =>
+                  handleChangePlayerModeOverride(event.target.value as PlayerModeOverride)
+                }
+                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                title="Uzantisiz IPTV linkleri veya ozel siteler icin oynatici modunu secin"
+              >
+                <option value="auto">Otomatik</option>
+                <option value="video">Video (HLS / .ts)</option>
+                <option value="iframe">Web Iframe</option>
+              </select>
+            </div>
+          )}
+
+          {!isMultiView && effectivePlaybackMode === 'video' && audioTracks.length > 1 && (
+            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
+              <span>Ses Dili:</span>
+              <select
+                value={activeAudioTrack}
+                onChange={(event) => {
+                  const idx = Number(event.target.value);
+                  setActiveAudioTrack(idx);
+                  streamControllerRef.current?.setAudioTrack(idx);
+                }}
+                className="rounded border border-cyan-500/50 bg-zinc-950 px-2 py-1 text-xs text-cyan-100"
+              >
+                {audioTracks.map((track) => (
+                  <option key={track.index} value={track.index}>
+                    {track.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {isMultiView && canViewContent && (
+            <div className="flex flex-wrap items-center gap-1 rounded-md border border-zinc-700 px-2 py-1 text-xs">
+              <span className="mr-1 text-zinc-400">Ses:</span>
+              {Array.from({ length: multiViewSlotCount }).map((_, idx) => (
+                <button
+                  key={`audio-btn-${idx}`}
+                  type="button"
+                  onClick={() => handleSelectMultiViewAudio(idx)}
+                  className={`rounded px-2 py-0.5 text-xs font-medium transition ${
+                    activeAudioSlot === idx
+                      ? 'bg-emerald-500 text-zinc-950'
+                      : 'text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                >
+                  P{idx + 1}
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setActiveAudioSlot(null)}
+                className={`rounded px-2 py-0.5 text-xs transition ${
+                  activeAudioSlot === null
+                    ? 'bg-amber-400 font-medium text-zinc-950'
+                    : 'text-zinc-400 hover:bg-zinc-800'
+                }`}
+              >
+                Sessiz
+              </button>
+            </div>
+          )}
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
             <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
@@ -540,15 +663,16 @@ export function PlayerSection({
                   sourceId={multiViewSourceIds[slotIndex] ?? ''}
                   sources={enabledVisibleSources}
                   onSourceChange={onUpdateMultiViewSource}
-                  allowAudio={slotIndex === 0}
+                  allowAudio={activeAudioSlot === slotIndex}
+                  onSelectAudio={handleSelectMultiViewAudio}
                   compact={multiViewMode === 'quad'}
                 />
               ))}
             </div>
           ) : activeSource?.enabled ? (
-            playbackMode === 'video' ? (
+            effectivePlaybackMode === 'video' ? (
               <video
-                key={`${activeSource.id}-${activeSource.url}`}
+                key={`${activeSource.id}-${activeSource.url}-video`}
                 ref={videoRef}
                 className="h-full w-full"
                 controls
@@ -559,7 +683,7 @@ export function PlayerSection({
               />
             ) : (
               <iframe
-                key={iframeKey}
+                key={`${iframeKey}-${localIframeRevision}`}
                 ref={iframeRef}
                 src={activeSource.url}
                 title="Canli Yayin"
@@ -580,8 +704,10 @@ export function PlayerSection({
         {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
           <div className="border-t border-zinc-800 bg-zinc-950/70 px-4 py-3">
             <p className="text-xs text-zinc-300">
-              Bu kaynak iframe icinde engellenmis olabilir. Dogrudan kaynak sayfasini yeni sekmede
-              acabilirsin.
+              Yayin acilmadiysa ustteki <span className="font-medium text-white">Oynatici</span>{' '}
+              seceneginden <span className="text-cyan-300">Video (HLS / .ts)</span> veya{' '}
+              <span className="text-cyan-300">Web Iframe</span> modunu deneyebilir ya da yeni
+              sekmede acabilirsin.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button

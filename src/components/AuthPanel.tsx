@@ -1,6 +1,7 @@
 import { FormEvent, useState } from 'react';
 import { loginWithEmailPassword } from '../lib/supabase';
 import type { StorageMode } from '../types/stream';
+import { PasswordChangeBox } from './PasswordChangeBox';
 
 type AuthPanelProps = {
   storageMode: StorageMode;
@@ -80,15 +81,38 @@ export function AuthPanel({
 
   if (isViewerOnlyMode) {
     return (
-      <div className="flex items-center justify-between rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-amber-100">
-        <span>Izleyici oturumu: {authUserEmail}</span>
-        <button
-          type="button"
-          onClick={() => void handleLogoutClick()}
-          className="rounded border border-amber-500/60 px-2 py-1 hover:border-amber-300"
-        >
-          Cikis Yap
-        </button>
+      <div className="space-y-2 rounded-xl border border-amber-500/40 bg-amber-500/5 p-3 text-xs text-amber-100">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="truncate">Izleyici oturumu: {authUserEmail}</span>
+          <button
+            type="button"
+            onClick={() => void handleLogoutClick()}
+            className="rounded border border-amber-500/60 px-2.5 py-1 hover:border-amber-300"
+          >
+            Cikis Yap
+          </button>
+        </div>
+        <PasswordChangeBox accent="amber" />
+      </div>
+    );
+  }
+
+  if (storageMode === 'cloud' && authUserEmail && isAdmin) {
+    return (
+      <div className="space-y-2 rounded-xl border border-cyan-500/40 bg-cyan-500/5 p-3 text-xs text-cyan-100">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="truncate font-medium text-emerald-300">
+            Admin oturumu: {authUserEmail}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleLogoutClick()}
+            className="rounded border border-cyan-500/60 px-2.5 py-1 text-cyan-100 hover:border-cyan-300"
+          >
+            Cikis Yap
+          </button>
+        </div>
+        <PasswordChangeBox accent="cyan" />
       </div>
     );
   }
@@ -101,7 +125,9 @@ export function AuthPanel({
         </p>
       )}
       {hasCloudConfigured && !adminEmail && (
-        <p className="text-xs text-amber-300">VITE_ADMIN_EMAIL ayari yok. Env degiskenini tanimlamalisin.</p>
+        <p className="text-xs text-amber-300">
+          VITE_ADMIN_EMAIL ayari yok. Env degiskenini tanimlamalisin.
+        </p>
       )}
 
       <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/5 p-2">
@@ -116,52 +142,39 @@ export function AuthPanel({
 
         {showAdminLoginPanel && (
           <div className="mt-2 space-y-2">
-            {storageMode === 'cloud' && authUserEmail && isAdmin ? (
-              <div className="space-y-2">
-                <p className="text-xs text-zinc-300">Admin oturumu acik: {authUserEmail}</p>
-                <button
-                  type="button"
-                  onClick={() => void handleLogoutClick()}
-                  className="rounded-md border border-cyan-500/50 px-3 py-2 text-xs text-cyan-100 hover:border-cyan-300"
-                >
-                  Cikis Yap
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleAdminLogin} className="space-y-2">
+            <form onSubmit={handleAdminLogin} className="space-y-2">
+              <input
+                value={adminAuthEmail}
+                onChange={(event) => setAdminAuthEmail(event.target.value)}
+                placeholder="Yonetici e-posta"
+                disabled={!hasCloudConfigured}
+                className="w-full rounded-md border border-cyan-500/40 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-300 disabled:opacity-60"
+              />
+              <input
+                type={showAdminPassword ? 'text' : 'password'}
+                value={adminAuthPassword}
+                onChange={(event) => setAdminAuthPassword(event.target.value)}
+                placeholder="Sifre"
+                disabled={!hasCloudConfigured}
+                className="w-full rounded-md border border-cyan-500/40 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-300 disabled:opacity-60"
+              />
+              <label className="flex items-center gap-2 text-xs text-cyan-200/80">
                 <input
-                  value={adminAuthEmail}
-                  onChange={(event) => setAdminAuthEmail(event.target.value)}
-                  placeholder="Yonetici e-posta"
-                  disabled={!hasCloudConfigured}
-                  className="w-full rounded-md border border-cyan-500/40 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-300 disabled:opacity-60"
+                  type="checkbox"
+                  checked={showAdminPassword}
+                  onChange={(event) => setShowAdminPassword(event.target.checked)}
+                  className="accent-cyan-400"
                 />
-                <input
-                  type={showAdminPassword ? 'text' : 'password'}
-                  value={adminAuthPassword}
-                  onChange={(event) => setAdminAuthPassword(event.target.value)}
-                  placeholder="Sifre"
-                  disabled={!hasCloudConfigured}
-                  className="w-full rounded-md border border-cyan-500/40 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-300 disabled:opacity-60"
-                />
-                <label className="flex items-center gap-2 text-xs text-cyan-200/80">
-                  <input
-                    type="checkbox"
-                    checked={showAdminPassword}
-                    onChange={(event) => setShowAdminPassword(event.target.checked)}
-                    className="accent-cyan-400"
-                  />
-                  Sifreyi goster
-                </label>
-                <button
-                  type="submit"
-                  disabled={isAdminAuthSubmitting || !adminEmail || !hasCloudConfigured}
-                  className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
-                >
-                  {isAdminAuthSubmitting ? 'Giris yapiliyor...' : 'Admin Girisi Yap'}
-                </button>
-              </form>
-            )}
+                Sifreyi goster
+              </label>
+              <button
+                type="submit"
+                disabled={isAdminAuthSubmitting || !adminEmail || !hasCloudConfigured}
+                className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
+              >
+                {isAdminAuthSubmitting ? 'Giris yapiliyor...' : 'Admin Girisi Yap'}
+              </button>
+            </form>
             {adminAuthMessage && <p className="text-xs text-cyan-100/90">{adminAuthMessage}</p>}
           </div>
         )}
@@ -226,11 +239,6 @@ export function AuthPanel({
               </form>
             )}
             {viewerAuthMessage && <p className="text-xs text-amber-100/90">{viewerAuthMessage}</p>}
-            {storageMode === 'cloud' && authUserEmail && (
-              <p className={`text-xs ${isAdmin ? 'text-emerald-300' : 'text-amber-300'}`}>
-                Aktif hesap: {authUserEmail} ({isAdmin ? 'Admin' : 'Izleyici'})
-              </p>
-            )}
           </div>
         )}
       </div>

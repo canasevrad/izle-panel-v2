@@ -6,6 +6,7 @@ import type {
 } from '../types/stream';
 
 export const STORAGE_KEY = 'stream-hub-sources-v1';
+export const PLAYER_MODE_STORAGE_KEY = 'stream-hub-player-mode-v2';
 export const LEGACY_FILM_PREFIX = '[FILM] ';
 export const MUSIC_CATEGORY_PREFIX = '[MUZIK] ';
 export const HIDDEN_CATEGORY_PREFIX = '[GIZLI] ';
@@ -16,6 +17,36 @@ export const HEALTH_CHECK_TIMEOUT_MS = 7000;
 export const HEALTH_CHECK_SPACING_MS = 450;
 export const LEFT_PANEL_OPEN_DELAY_MS = 70;
 export const LEFT_PANEL_CLOSE_DELAY_MS = 320;
+
+export type PlayerModeOverride = 'auto' | 'video' | 'iframe';
+
+const KNOWN_EMBED_HOST_PATTERNS = [
+  /(^|\.)youtube\.com$/i,
+  /(^|\.)youtu\.be$/i,
+  /(^|\.)youtube-nocookie\.com$/i,
+  /(^|\.)twitch\.tv$/i,
+  /(^|\.)dailymotion\.com$/i,
+  /(^|\.)vimeo\.com$/i,
+  /(^|\.)kick\.com$/i,
+  /(^|\.)facebook\.com$/i,
+  /(^|\.)instagram\.com$/i,
+  /(^|\.)twitter\.com$/i,
+  /(^|\.)x\.com$/i,
+];
+
+const IPTV_STREAM_PORTS = new Set([
+  '8080',
+  '8000',
+  '8880',
+  '25461',
+  '25462',
+  '2095',
+  '2086',
+  '2082',
+  '2052',
+]);
+
+const WEB_PAGE_EXTENSIONS = new Set(['html', 'htm', 'asp', 'aspx', 'jsp']);
 
 export const defaultSources: StreamSource[] = [
   {
@@ -141,23 +172,146 @@ export function getUrlPathExtension(url: string): string {
   }
 }
 
+export function isKnownEmbedHost(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return KNOWN_EMBED_HOST_PATTERNS.some((pattern) => pattern.test(host));
+  } catch {
+    return false;
+  }
+}
+
+export function isStaticDirectMediaUrl(url: string): boolean {
+  const ext = getUrlPathExtension(url);
+  return ['mp4', 'webm', 'ogg', 'mp3', 'aac'].includes(ext);
+}
+
 export function isHlsUrl(url: string): boolean {
   if (getUrlPathExtension(url) === 'm3u8') return true;
   try {
     const parsed = new URL(url);
     return (
-      /\.m3u8($|[?&])/i.test(parsed.search) ||
-      /(?:^|[?&])(output|type|format)=m3u8(?:&|$)/i.test(parsed.search)
+      /\.m3u8($|\/|[?&])/i.test(`${parsed.pathname}${parsed.search}`) ||
+      /(?:^|[?&])(output|type|format|extension)=(m3u8|hls)(?:&|$)/i.test(parsed.search)
     );
   } catch {
     return false;
   }
 }
 
+export function isMpegTsUrl(url: string): boolean {
+  if (isKnownEmbedHost(url)) return false;
+  if (getUrlPathExtension(url) === 'ts') return true;
+
+  try {
+    const parsed = new URL(url);
+    const path = parsed.pathname;
+    const search = parsed.search;
+
+    if (
+      /\.ts($|[?&])/i.test(search) ||
+      /(?:^|[?&])(output|type|format|extension)=(ts|mpegts)(?:&|$)/i.test(search)
+    ) {
+      return true;
+    }
+
+    // Xtream Codes uzantisiz canli yayin Kaliplari: /live/user/pass/12345 veya /user/pass/12345
+    if (/^\/live\/[^/]+\/[^/]+\/[^/.]+$/i.test(path)) {
+      return true;
+    }
+    if (/^\/[^/]+\/[^/]+\/\d+$/.test(path)) {
+      return true;
+    }
+
+    // Stalker / Ministra / Xtream live.php stream parametreli linkler
+    if (/\/live\.php$/i.test(path) && /(?:^|[?&])stream=\d+/i.test(search)) {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function isExtensionlessIptvUrl(url: string): boolean {
+  if (isKnownEmbedHost(url)) return false;
+  if (isMpegTsUrl(url)) return true;
+
+  try {
+    const parsed = new URL(url);
+    const ext = getUrlPathExtension(url);
+    if (ext && WEB_PAGE_EXTENSIONS.has(ext)) return false;
+
+    const path = parsed.pathname.toLowerCase();
+    if (
+      path.includes('/live2/play/') ||
+      path.includes('/play/live') ||
+      /^\/(hls|stream|iptv)\/[^/]+$/i.test(path)
+    ) {
+      return true;
+    }
+
+    if (parsed.port && IPTV_STREAM_PORTS.has(parsed.port) && ext !== 'php') {
+      return true;
+    }
+
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function readPlayerModeMap(): Record<string, PlayerModeOverride> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(PLAYER_MODE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, PlayerModeOverride>;
+  } catch {
+    return {};
+  }
+}
+
+export function getPlayerModeOverride(url: string): PlayerModeOverride {
+  const key = normalizeUrl(url).toLowerCase();
+  if (!key) return 'auto';
+  const mode = readPlayerModeMap()[key];
+  return mode === 'video' || mode === 'iframe' ? mode : 'auto';
+}
+
+export function setPlayerModeOverride(url: string, mode: PlayerModeOverride): void {
+  if (typeof window === 'undefined') return;
+  const key = normalizeUrl(url).toLowerCase();
+  if (!key) return;
+
+  try {
+    const current = readPlayerModeMap();
+    if (mode === 'auto') {
+      delete current[key];
+    } else {
+      current[key] = mode;
+    }
+    localStorage.setItem(PLAYER_MODE_STORAGE_KEY, JSON.stringify(current));
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function detectAutoPlaybackMode(url: string): 'video' | 'iframe' {
+  if (isHlsUrl(url) || isStaticDirectMediaUrl(url) || isExtensionlessIptvUrl(url)) {
+    return 'video';
+  }
+  return 'iframe';
+}
+
 export function isDirectMediaUrl(url: string): boolean {
-  if (isHlsUrl(url)) return true;
-  const ext = getUrlPathExtension(url);
-  return ['ts', 'mp4', 'webm', 'ogg', 'mp3', 'aac'].includes(ext);
+  const override = getPlayerModeOverride(url);
+  if (override === 'video') return true;
+  if (override === 'iframe') return false;
+  return detectAutoPlaybackMode(url) === 'video';
 }
 
 export function formatDateTime(value: string): string {
@@ -168,8 +322,8 @@ export function formatDateTime(value: string): string {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
-    minute: '2-digit',
     second: '2-digit',
+    minute: '2-digit',
   });
 }
 

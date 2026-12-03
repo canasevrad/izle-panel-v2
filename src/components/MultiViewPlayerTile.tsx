@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import Hls from 'hls.js';
 import type { StreamSource } from '../types/stream';
-import { isDirectMediaUrl, isHlsUrl } from '../utils/streamHelpers';
+import { isDirectMediaUrl } from '../utils/streamHelpers';
+import { attachStreamToVideo, type AttachedStreamController } from '../utils/streamPlayerEngine';
 
 type MultiViewPlayerTileProps = {
   slotIndex: number;
@@ -9,6 +9,7 @@ type MultiViewPlayerTileProps = {
   sources: StreamSource[];
   onSourceChange: (slotIndex: number, sourceId: string) => void;
   allowAudio: boolean;
+  onSelectAudio: (slotIndex: number) => void;
   compact: boolean;
 };
 
@@ -18,64 +19,61 @@ export function MultiViewPlayerTile({
   sources,
   onSourceChange,
   allowAudio,
+  onSelectAudio,
   compact,
 }: MultiViewPlayerTileProps) {
   const source = sources.find((item) => item.id === sourceId) ?? null;
   const playbackMode = source && isDirectMediaUrl(source.url) ? 'video' : 'iframe';
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const hlsRef = useRef<Hls | null>(null);
+  const controllerRef = useRef<AttachedStreamController | null>(null);
+  const allowAudioRef = useRef(allowAudio);
   const [tileState, setTileState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+
+  useEffect(() => {
+    allowAudioRef.current = allowAudio;
+    const video = videoRef.current;
+    if (!video || playbackMode !== 'video') return;
+
+    video.muted = !allowAudio;
+    if (allowAudio && video.paused && video.readyState >= 2) {
+      void video.play().catch(() => {
+        // Autoplay with audio may require user interaction; keep stream running muted if blocked.
+        video.muted = true;
+      });
+    }
+  }, [allowAudio, playbackMode]);
 
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !source || playbackMode !== 'video') return;
 
     setTileState('loading');
+    video.muted = !allowAudioRef.current;
 
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
-
-    video.pause();
-    video.removeAttribute('src');
-    video.load();
-
-    const startPlayback = async () => {
-      video.muted = !allowAudio;
-      try {
-        await video.play();
-        setTileState('ready');
-      } catch {
-        setTileState('ready');
-      }
-    };
-
-    if (isHlsUrl(source.url)) {
-      if (video.canPlayType('application/vnd.apple.mpegurl')) {
-        video.src = source.url;
-      } else if (Hls.isSupported()) {
-        const hls = new Hls();
-        hlsRef.current = hls;
-        hls.loadSource(source.url);
-        hls.attachMedia(video);
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal) {
-            setTileState('failed');
-          }
-        });
-      } else {
+    const controller = attachStreamToVideo(video, source.url, {
+      onFatalError: () => {
         setTileState('failed');
-      }
-    } else {
-      video.src = source.url;
-    }
+      },
+    });
+    controllerRef.current = controller;
 
     const onCanPlay = () => {
-      void startPlayback();
+      video.muted = !allowAudioRef.current;
+      void video
+        .play()
+        .then(() => {
+          setTileState('ready');
+        })
+        .catch(() => {
+          video.muted = true;
+          void video.play().finally(() => {
+            setTileState('ready');
+          });
+        });
     };
 
     const onError = () => {
+      if (controller.isFallbackPending()) return;
       setTileState('failed');
     };
 
@@ -85,37 +83,58 @@ export function MultiViewPlayerTile({
     return () => {
       video.removeEventListener('canplay', onCanPlay);
       video.removeEventListener('error', onError);
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
-      }
+      controller.destroy();
+      controllerRef.current = null;
     };
-  }, [source, playbackMode, allowAudio]);
+  }, [source?.id, source?.url, playbackMode]);
 
   useEffect(() => {
     if (!source || playbackMode !== 'iframe') {
       return;
     }
     setTileState('loading');
-  }, [source, playbackMode]);
+  }, [source?.id, source?.url, playbackMode]);
 
   return (
     <article
-      className={`space-y-2 rounded-lg border border-zinc-800 bg-zinc-950/60 p-2 ${
-        compact ? 'flex h-full min-h-0 flex-col p-1.5' : ''
-      }`}
+      className={`space-y-2 rounded-lg border bg-zinc-950/60 p-2 transition ${
+        allowAudio ? 'border-emerald-400/70' : 'border-zinc-800'
+      } ${compact ? 'flex h-full min-h-0 flex-col p-1.5' : ''}`}
     >
-      <div className={`flex items-center gap-2 ${compact ? 'gap-1.5' : ''}`}>
-        <p className={`font-medium text-zinc-300 ${compact ? 'text-[11px]' : 'text-xs'}`}>
-          Pencere {slotIndex + 1}
+      <div className={`flex flex-wrap items-center gap-2 ${compact ? 'gap-1.5' : ''}`}>
+        <p className={`font-medium text-zinc-200 ${compact ? 'text-[11px]' : 'text-xs'}`}>
+          P{slotIndex + 1}
         </p>
+
+        <button
+          type="button"
+          onClick={() => onSelectAudio(slotIndex)}
+          className={`rounded border px-2 py-0.5 font-medium transition ${
+            compact ? 'text-[10px]' : 'text-[11px]'
+          } ${
+            allowAudio
+              ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200 hover:border-emerald-300'
+              : 'border-zinc-700 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200'
+          }`}
+          title={
+            playbackMode === 'iframe'
+              ? 'Diger video pencerelerini susturur (Iframe sesi pencere icinden ayarlanir)'
+              : allowAudio
+              ? 'Bu pencerenin sesini kapat'
+              : 'Sadece bu pencerenin sesini ac'
+          }
+        >
+          {allowAudio ? 'Ses Acik' : 'Sessiz'}
+        </button>
+
         <span className={`${compact ? 'text-[10px]' : 'text-[11px]'} text-zinc-500`}>
           {tileState === 'failed' ? 'Sorunlu' : tileState === 'ready' ? 'Hazir' : 'Yukleniyor'}
         </span>
+
         <select
           value={sourceId}
           onChange={(event) => onSourceChange(slotIndex, event.target.value)}
-          className={`ml-auto min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-900 text-zinc-100 ${
+          className={`ml-auto min-w-[120px] flex-1 rounded border border-zinc-700 bg-zinc-900 text-zinc-100 ${
             compact ? 'px-1.5 py-0.5 text-[11px]' : 'px-2 py-1 text-xs'
           }`}
         >
