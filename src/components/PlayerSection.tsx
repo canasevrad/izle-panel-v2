@@ -1,4 +1,4 @@
-import { RefObject, useEffect, useRef, useState } from 'react';
+import { RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LeftPanelMode,
   MultiViewMode,
@@ -8,6 +8,13 @@ import type {
   TvPlayerControl,
 } from '../types/stream';
 import {
+  exitVideoPipIfActive,
+  isPipSupported,
+  isVideoInPip,
+  toggleVideoPip,
+} from '../utils/pipHelpers';
+import {
+  categoryLabel,
   detectAutoPlaybackMode,
   formatResolution,
   getPlayerModeOverride,
@@ -99,11 +106,33 @@ export function PlayerSection({
   const [activeAudioTrack, setActiveAudioTrack] = useState(-1);
   const [activeAudioSlot, setActiveAudioSlot] = useState<number | null>(0);
   const [localIframeRevision, setLocalIframeRevision] = useState(0);
+  const [isPipActive, setIsPipActive] = useState(false);
+  const [pipNotice, setPipNotice] = useState('');
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoPlayAttemptKeyRef = useRef('');
+  const pipNoticeTimerRef = useRef<number | null>(null);
 
   const isMultiView = multiViewMode !== 'single';
+
+  const showPipNotice = useCallback((text: string) => {
+    if (pipNoticeTimerRef.current !== null) {
+      window.clearTimeout(pipNoticeTimerRef.current);
+    }
+    setPipNotice(text);
+    pipNoticeTimerRef.current = window.setTimeout(() => {
+      setPipNotice('');
+      pipNoticeTimerRef.current = null;
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (pipNoticeTimerRef.current !== null) {
+        window.clearTimeout(pipNoticeTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeSource) {
@@ -125,6 +154,14 @@ export function PlayerSection({
     ? detectAutoPlaybackMode(activeSource.url)
     : modeOverride;
 
+  const browserSupportsPip = isPipSupported(videoRef.current);
+  const canTogglePip =
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    effectivePlaybackMode === 'video' &&
+    browserSupportsPip;
+
   useEffect(() => {
     autoPlayAttemptKeyRef.current = '';
     setAudioTracks([]);
@@ -138,6 +175,125 @@ export function PlayerSection({
       streamControllerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    if (
+      isMultiView ||
+      !canViewContent ||
+      !activeSource?.enabled ||
+      effectivePlaybackMode !== 'video'
+    ) {
+      setIsPipActive(false);
+      return;
+    }
+
+    const video = videoRef.current;
+    if (!video) {
+      setIsPipActive(false);
+      return;
+    }
+
+    const syncPipState = () => {
+      setIsPipActive(isVideoInPip(video));
+    };
+
+    syncPipState();
+    video.addEventListener('enterpictureinpicture', syncPipState);
+    video.addEventListener('leavepictureinpicture', syncPipState);
+    video.addEventListener('webkitpresentationmodechanged', syncPipState as EventListener);
+
+    return () => {
+      video.removeEventListener('enterpictureinpicture', syncPipState);
+      video.removeEventListener('leavepictureinpicture', syncPipState);
+      video.removeEventListener('webkitpresentationmodechanged', syncPipState as EventListener);
+      void exitVideoPipIfActive(video);
+    };
+  }, [isMultiView, canViewContent, activeSource?.enabled, effectivePlaybackMode, videoRef]);
+
+  useEffect(() => {
+    if (
+      isMultiView ||
+      !canViewContent ||
+      !activeSource?.enabled ||
+      effectivePlaybackMode !== 'video' ||
+      typeof navigator === 'undefined' ||
+      !('mediaSession' in navigator)
+    ) {
+      return;
+    }
+
+    const session = navigator.mediaSession;
+    if (typeof MediaMetadata !== 'undefined') {
+      session.metadata = new MediaMetadata({
+        title: activeSource.name,
+        artist: 'İzle Panel',
+        album: categoryLabel(activeSource.category),
+      });
+    }
+
+    try {
+      session.setActionHandler('previoustrack', () => {
+        onPreviousSource();
+      });
+      session.setActionHandler('nexttrack', () => {
+        onNextSource();
+      });
+    } catch {
+      // Ignore unsupported MediaSession actions on older browsers.
+    }
+
+    return () => {
+      try {
+        session.setActionHandler('previoustrack', null);
+        session.setActionHandler('nexttrack', null);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    };
+  }, [
+    isMultiView,
+    canViewContent,
+    activeSource?.id,
+    activeSource?.name,
+    activeSource?.category,
+    activeSource?.enabled,
+    effectivePlaybackMode,
+    onPreviousSource,
+    onNextSource,
+  ]);
+
+  const handleTogglePip = useCallback(async () => {
+    if (!canTogglePip) return;
+    const result = await toggleVideoPip(videoRef.current);
+    setIsPipActive(result.active);
+    showPipNotice(result.message);
+  }, [canTogglePip, videoRef, showPipNotice]);
+
+  useEffect(() => {
+    if (!canTogglePip) return;
+
+    function handlePipShortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key !== 'p' && event.key !== 'P') return;
+
+      const target = event.target as HTMLElement | null;
+      const tagName = target?.tagName?.toLowerCase();
+      if (
+        tagName === 'input' ||
+        tagName === 'textarea' ||
+        tagName === 'select' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      void handleTogglePip();
+    }
+
+    window.addEventListener('keydown', handlePipShortcut);
+    return () => window.removeEventListener('keydown', handlePipShortcut);
+  }, [canTogglePip, handleTogglePip]);
 
   useEffect(() => {
     if (
@@ -613,6 +769,28 @@ export function PlayerSection({
               );
             })}
 
+            {!isMultiView && browserSupportsPip && (
+              <button
+                type="button"
+                onClick={() => void handleTogglePip()}
+                disabled={!canTogglePip}
+                className={`rounded-md border px-3 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  isPipActive
+                    ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200 hover:border-emerald-300'
+                    : 'border-zinc-700 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
+                }`}
+                title={
+                  effectivePlaybackMode !== 'video'
+                    ? 'Kucuk Pencere (PiP) yalnizca dahili video (.m3u8 / .ts / IPTV) yayinlarinda kullanilabilir'
+                    : isPipActive
+                    ? 'Kucuk pencereyi kapat (Kisayol: P)'
+                    : 'Yayini ekran kosesinde kucuk pencere olarak ac (Kisayol: P)'
+                }
+              >
+                {isPipActive ? 'PiP Kapat' : 'Kucuk Pencere (PiP)'}
+              </button>
+            )}
+
             {isAdmin && (
               <button
                 type="button"
@@ -672,7 +850,6 @@ export function PlayerSection({
           ) : activeSource?.enabled ? (
             effectivePlaybackMode === 'video' ? (
               <video
-                key={`${activeSource.id}-${activeSource.url}-video`}
                 ref={videoRef}
                 className="h-full w-full"
                 controls
@@ -739,14 +916,16 @@ export function PlayerSection({
           <div className="border-t border-zinc-800 px-4 py-3">
             <p
               className={`text-sm ${
-                playerState === 'failed'
+                pipNotice
+                  ? 'text-cyan-300'
+                  : playerState === 'failed'
                   ? 'text-red-300'
                   : playerState === 'ready'
                   ? 'text-emerald-300'
                   : 'text-zinc-300'
               }`}
             >
-              {playerMessage}
+              {pipNotice || playerMessage}
             </p>
           </div>
         )}

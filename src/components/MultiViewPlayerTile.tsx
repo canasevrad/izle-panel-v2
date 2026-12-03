@@ -1,5 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { StreamSource } from '../types/stream';
+import {
+  exitVideoPipIfActive,
+  isPipSupported,
+  isVideoInPip,
+  toggleVideoPip,
+} from '../utils/pipHelpers';
 import { isDirectMediaUrl } from '../utils/streamHelpers';
 import { attachStreamToVideo, type AttachedStreamController } from '../utils/streamPlayerEngine';
 
@@ -28,6 +34,9 @@ export function MultiViewPlayerTile({
   const controllerRef = useRef<AttachedStreamController | null>(null);
   const allowAudioRef = useRef(allowAudio);
   const [tileState, setTileState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [isTilePipActive, setIsTilePipActive] = useState(false);
+
+  const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
 
   useEffect(() => {
     allowAudioRef.current = allowAudio;
@@ -37,11 +46,34 @@ export function MultiViewPlayerTile({
     video.muted = !allowAudio;
     if (allowAudio && video.paused && video.readyState >= 2) {
       void video.play().catch(() => {
-        // Autoplay with audio may require user interaction; keep stream running muted if blocked.
         video.muted = true;
       });
     }
   }, [allowAudio, playbackMode]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !source || playbackMode !== 'video') {
+      setIsTilePipActive(false);
+      return;
+    }
+
+    const syncPipState = () => {
+      setIsTilePipActive(isVideoInPip(video));
+    };
+
+    syncPipState();
+    video.addEventListener('enterpictureinpicture', syncPipState);
+    video.addEventListener('leavepictureinpicture', syncPipState);
+    video.addEventListener('webkitpresentationmodechanged', syncPipState as EventListener);
+
+    return () => {
+      video.removeEventListener('enterpictureinpicture', syncPipState);
+      video.removeEventListener('leavepictureinpicture', syncPipState);
+      video.removeEventListener('webkitpresentationmodechanged', syncPipState as EventListener);
+      void exitVideoPipIfActive(video);
+    };
+  }, [source?.id, playbackMode]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -95,6 +127,11 @@ export function MultiViewPlayerTile({
     setTileState('loading');
   }, [source?.id, source?.url, playbackMode]);
 
+  async function handleTilePipClick() {
+    const result = await toggleVideoPip(videoRef.current);
+    setIsTilePipActive(result.active);
+  }
+
   return (
     <article
       className={`space-y-2 rounded-lg border bg-zinc-950/60 p-2 transition ${
@@ -126,6 +163,27 @@ export function MultiViewPlayerTile({
         >
           {allowAudio ? 'Ses Acik' : 'Sessiz'}
         </button>
+
+        {canUsePip && (
+          <button
+            type="button"
+            onClick={() => void handleTilePipClick()}
+            className={`rounded border px-2 py-0.5 font-medium transition ${
+              compact ? 'text-[10px]' : 'text-[11px]'
+            } ${
+              isTilePipActive
+                ? 'border-cyan-400 bg-cyan-500/15 text-cyan-200 hover:border-cyan-300'
+                : 'border-zinc-700 text-zinc-300 hover:border-cyan-400 hover:text-cyan-200'
+            }`}
+            title={
+              isTilePipActive
+                ? 'Kucuk pencereyi (PiP) kapat'
+                : 'Bu pencereyi ekran kosesinde kucuk pencere (PiP) olarak ac'
+            }
+          >
+            {isTilePipActive ? 'PiP Kapat' : 'PiP'}
+          </button>
+        )}
 
         <span className={`${compact ? 'text-[10px]' : 'text-[11px]'} text-zinc-500`}>
           {tileState === 'failed' ? 'Sorunlu' : tileState === 'ready' ? 'Hazir' : 'Yukleniyor'}
