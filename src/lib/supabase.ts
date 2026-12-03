@@ -101,6 +101,35 @@ export async function fetchCloudSources(): Promise<FetchCloudSourcesResult> {
     };
   }
 
+  const { data: sessionData } = await supabase.auth.getSession();
+  const currentEmail = sessionData.session?.user.email?.trim().toLowerCase() ?? '';
+
+  if (!currentEmail) {
+    return {
+      sources: [],
+      supportsCloudOrdering: true,
+      errorMessage: 'Aktif oturum bulunamadi.',
+      isPermissionError: true,
+    };
+  }
+
+  if (!isAdminEmail(currentEmail)) {
+    const { data: viewerRow, error: viewerError } = await supabase
+      .from(SUPABASE_VIEWERS_TABLE)
+      .select('email')
+      .ilike('email', currentEmail)
+      .maybeSingle();
+
+    if (viewerError || !viewerRow) {
+      return {
+        sources: [],
+        supportsCloudOrdering: true,
+        errorMessage: viewerError?.message ?? 'Bu hesap izin listesinde yer almiyor.',
+        isPermissionError: true,
+      };
+    }
+  }
+
   const primaryQuery = await supabase
     .from(SUPABASE_TABLE)
     .select('id, name, url, category, enabled, sort_order, created_at')
