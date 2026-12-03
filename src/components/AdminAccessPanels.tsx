@@ -34,6 +34,8 @@ export function AdminAccessPanels({
   onReloadAccessLogs,
   onStatusMessage,
 }: AdminAccessPanelsProps) {
+  const [showPermissionsPanel, setShowPermissionsPanel] = useState(false);
+  const [showLogsPanel, setShowLogsPanel] = useState(false);
   const [viewerEmailInput, setViewerEmailInput] = useState('');
   const [viewerPasswordInput, setViewerPasswordInput] = useState('');
   const [showNewViewerPassword, setShowNewViewerPassword] = useState(false);
@@ -125,136 +127,164 @@ export function AdminAccessPanels({
 
   return (
     <>
-      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-        <h2 className="text-sm font-medium text-zinc-200">Izleme Izinleri</h2>
-        <p className="text-xs text-zinc-400">
-          Kullanici olusturup izleme yetkisi verebilir, mevcut izinleri kaldirabilirsin.
-        </p>
-
-        <form
-          onSubmit={handleCreateViewerAccount}
-          className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/50 p-3"
+      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+        <button
+          type="button"
+          onClick={() => setShowPermissionsPanel((prev) => !prev)}
+          className="flex w-full items-center justify-between text-left text-sm font-medium text-zinc-200"
         >
-          <p className="text-xs text-zinc-300">Yeni izleyici olustur</p>
-          <input
-            value={viewerEmailInput}
-            onChange={(event) => setViewerEmailInput(event.target.value)}
-            placeholder="izleyici@ornek.com"
-            disabled={isSavingViewer || isCreatingViewerUser}
-            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-          />
-          <input
-            type={showNewViewerPassword ? 'text' : 'password'}
-            value={viewerPasswordInput}
-            onChange={(event) => setViewerPasswordInput(event.target.value)}
-            placeholder="Sifre (min 6 karakter)"
-            disabled={isSavingViewer || isCreatingViewerUser}
-            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-          />
-          <label className="flex items-center gap-2 text-xs text-zinc-400">
-            <input
-              type="checkbox"
-              checked={showNewViewerPassword}
-              onChange={(event) => setShowNewViewerPassword(event.target.checked)}
-              className="accent-cyan-400"
-            />
-            Sifreyi goster
-          </label>
-          <button
-            type="submit"
-            disabled={isSavingViewer || isCreatingViewerUser}
-            className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
-          >
-            {isCreatingViewerUser ? 'Kullanici aciliyor...' : 'Kullanici Ac ve Izin Ver'}
-          </button>
-        </form>
+          <span>Izleme Izinleri ({viewerEmails.length})</span>
+          <span className="text-xs text-zinc-400">{showPermissionsPanel ? 'Kapat' : 'Ac'}</span>
+        </button>
 
-        <form onSubmit={handleAddViewerEmail} className="space-y-2">
-          <p className="text-xs text-zinc-300">Mevcut hesaba sadece izleme izni ver</p>
-          <input
-            value={grantViewerEmailInput}
-            onChange={(event) => setGrantViewerEmailInput(event.target.value)}
-            placeholder="izleyici@ornek.com"
-            disabled={isSavingViewer || isCreatingViewerUser}
-            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-          />
-          <button
-            type="submit"
-            disabled={isSavingViewer || isCreatingViewerUser}
-            className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
-          >
-            {isSavingViewer ? 'Kaydediliyor...' : 'Sadece Izin Ekle'}
-          </button>
-        </form>
+        {showPermissionsPanel && (
+          <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+            <p className="text-xs text-zinc-400">
+              Kullanici olusturup izleme yetkisi verebilir, mevcut izinleri kaldirabilirsin.
+            </p>
 
-        <div className="space-y-2 pr-1">
-          {isLoadingViewers && <p className="text-xs text-zinc-400">Izin listesi yukleniyor...</p>}
-          {!isLoadingViewers && viewerEmails.length === 0 && (
-            <p className="text-xs text-zinc-400">Henuz izinli izleyici yok. Sadece admin erisebilir.</p>
-          )}
-          {viewerEmails.map((email) => (
-            <div
-              key={email}
-              className="flex items-center justify-between rounded-md border border-zinc-800 px-2 py-1 text-xs"
+            <form
+              onSubmit={handleCreateViewerAccount}
+              className="space-y-2 rounded-md border border-zinc-800 bg-zinc-950/50 p-3"
             >
-              <span className="truncate text-zinc-300">{email}</span>
-              {email === adminEmail ? (
-                <span className="text-emerald-300">Admin</span>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleRemoveViewerEmail(email)}
-                  className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-red-400 hover:text-red-300"
-                >
-                  Kaldir
-                </button>
+              <p className="text-xs text-zinc-300">Yeni izleyici olustur</p>
+              <input
+                value={viewerEmailInput}
+                onChange={(event) => setViewerEmailInput(event.target.value)}
+                placeholder="izleyici@ornek.com"
+                disabled={isSavingViewer || isCreatingViewerUser}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+              />
+              <input
+                type={showNewViewerPassword ? 'text' : 'password'}
+                value={viewerPasswordInput}
+                onChange={(event) => setViewerPasswordInput(event.target.value)}
+                placeholder="Sifre (min 6 karakter)"
+                disabled={isSavingViewer || isCreatingViewerUser}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+              />
+              <label className="flex items-center gap-2 text-xs text-zinc-400">
+                <input
+                  type="checkbox"
+                  checked={showNewViewerPassword}
+                  onChange={(event) => setShowNewViewerPassword(event.target.checked)}
+                  className="accent-cyan-400"
+                />
+                Sifreyi goster
+              </label>
+              <button
+                type="submit"
+                disabled={isSavingViewer || isCreatingViewerUser}
+                className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
+              >
+                {isCreatingViewerUser ? 'Kullanici aciliyor...' : 'Kullanici Ac ve Izin Ver'}
+              </button>
+            </form>
+
+            <form onSubmit={handleAddViewerEmail} className="space-y-2">
+              <p className="text-xs text-zinc-300">Mevcut hesaba sadece izleme izni ver</p>
+              <input
+                value={grantViewerEmailInput}
+                onChange={(event) => setGrantViewerEmailInput(event.target.value)}
+                placeholder="izleyici@ornek.com"
+                disabled={isSavingViewer || isCreatingViewerUser}
+                className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+              />
+              <button
+                type="submit"
+                disabled={isSavingViewer || isCreatingViewerUser}
+                className="rounded-md bg-cyan-500 px-3 py-2 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
+              >
+                {isSavingViewer ? 'Kaydediliyor...' : 'Sadece Izin Ekle'}
+              </button>
+            </form>
+
+            <div className="space-y-2 pr-1">
+              {isLoadingViewers && (
+                <p className="text-xs text-zinc-400">Izin listesi yukleniyor...</p>
               )}
+              {!isLoadingViewers && viewerEmails.length === 0 && (
+                <p className="text-xs text-zinc-400">
+                  Henuz izinli izleyici yok. Sadece admin erisebilir.
+                </p>
+              )}
+              {viewerEmails.map((email) => (
+                <div
+                  key={email}
+                  className="flex items-center justify-between rounded-md border border-zinc-800 px-2 py-1 text-xs"
+                >
+                  <span className="truncate text-zinc-300">{email}</span>
+                  {email === adminEmail ? (
+                    <span className="text-emerald-300">Admin</span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => void handleRemoveViewerEmail(email)}
+                      className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:border-red-400 hover:text-red-300"
+                    >
+                      Kaldir
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
+          </div>
+        )}
       </div>
 
-      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4">
-        <div className="flex items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-medium text-zinc-200">Giris Gecmisi</h2>
-            <p className="text-xs text-zinc-400">
-              Kim ne zaman giris yapti veya cikis yapti goruntuleyebilirsin.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={() => void onReloadAccessLogs()}
-            disabled={isLoadingAccessLogs}
-            className="rounded-md border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-cyan-400 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            Yenile
-          </button>
-        </div>
+      <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+        <button
+          type="button"
+          onClick={() => setShowLogsPanel((prev) => !prev)}
+          className="flex w-full items-center justify-between text-left text-sm font-medium text-zinc-200"
+        >
+          <span>Giris Gecmisi ({accessLogs.length})</span>
+          <span className="text-xs text-zinc-400">{showLogsPanel ? 'Kapat' : 'Ac'}</span>
+        </button>
 
-        {isLoadingAccessLogs && <p className="text-xs text-zinc-400">Giris kayitlari yukleniyor...</p>}
-        {!isLoadingAccessLogs && accessLogsError && (
-          <p className="text-xs text-amber-300">{accessLogsError}</p>
-        )}
-        {!isLoadingAccessLogs && !accessLogsError && accessLogs.length === 0 && (
-          <p className="text-xs text-zinc-400">Henuz giris veya cikis kaydi yok.</p>
-        )}
-
-        {!accessLogsError && accessLogs.length > 0 && (
-          <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
-            {accessLogs.map((record) => (
-              <div
-                key={record.id}
-                className="rounded-md border border-zinc-800 bg-zinc-950/40 px-2 py-1.5 text-xs"
+        {showLogsPanel && (
+          <div className="space-y-3 border-t border-zinc-800/80 pt-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs text-zinc-400">
+                Kim ne zaman giris yapti veya cikis yapti goruntuleyebilirsin.
+              </p>
+              <button
+                type="button"
+                onClick={() => void onReloadAccessLogs()}
+                disabled={isLoadingAccessLogs}
+                className="rounded-md border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 transition hover:border-cyan-400 hover:text-cyan-300 disabled:cursor-not-allowed disabled:opacity-60"
               >
-                <p className="truncate text-zinc-200">{record.email}</p>
-                <p className="text-[11px] text-zinc-500">
-                  {record.event_type === 'login' ? 'Giris' : 'Cikis'} -{' '}
-                  {record.role === 'admin' ? 'Admin' : 'Izleyici'} -{' '}
-                  {formatDateTime(record.created_at)}
-                </p>
+                Yenile
+              </button>
+            </div>
+
+            {isLoadingAccessLogs && (
+              <p className="text-xs text-zinc-400">Giris kayitlari yukleniyor...</p>
+            )}
+            {!isLoadingAccessLogs && accessLogsError && (
+              <p className="text-xs text-amber-300">{accessLogsError}</p>
+            )}
+            {!isLoadingAccessLogs && !accessLogsError && accessLogs.length === 0 && (
+              <p className="text-xs text-zinc-400">Henuz giris veya cikis kaydi yok.</p>
+            )}
+
+            {!accessLogsError && accessLogs.length > 0 && (
+              <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                {accessLogs.map((record) => (
+                  <div
+                    key={record.id}
+                    className="rounded-md border border-zinc-800 bg-zinc-950/40 px-2 py-1.5 text-xs"
+                  >
+                    <p className="truncate text-zinc-200">{record.email}</p>
+                    <p className="text-[11px] text-zinc-500">
+                      {record.event_type === 'login' ? 'Giris' : 'Cikis'} -{' '}
+                      {record.role === 'admin' ? 'Admin' : 'Izleyici'} -{' '}
+                      {formatDateTime(record.created_at)}
+                    </p>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
           </div>
         )}
       </div>

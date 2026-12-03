@@ -176,7 +176,6 @@ export default function App() {
 
   useEffect(() => {
     if (!isAdmin) {
-      setShowSourceList(false);
       setStatusFilter('all');
     }
   }, [isAdmin]);
@@ -227,6 +226,7 @@ export default function App() {
   useEffect(() => {
     if (isAdmin && !wasAdminRef.current) {
       setSelectedCategoryFilter('sports');
+      setShowSourceList(true);
     }
     wasAdminRef.current = isAdmin;
   }, [isAdmin]);
@@ -694,6 +694,7 @@ export default function App() {
 
       setSources(result.sources);
       setHasSourceAccess(true);
+      setShowSourceList(true);
       setPlayerState('idle');
       setPlayerMessage('Kaynaklar buluttan yuklendi.');
       setIsLoadingSources(false);
@@ -746,7 +747,9 @@ export default function App() {
 
     if (!activeSource.enabled) {
       setPlayerState('failed');
-      setPlayerMessage('Secili kaynak pasif durumda. Tekrar izlemek icin Aktif butonuna basin veya baska kaynak secin.');
+      setPlayerMessage(
+        'Secili kaynak pasif durumda. Tekrar izlemek icin Aktif butonuna basin veya baska kaynak secin.',
+      );
       return;
     }
 
@@ -1086,7 +1089,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 lg:h-screen lg:overflow-hidden">
+    <div className="min-h-screen bg-zinc-950 text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
       {!isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
@@ -1096,7 +1099,7 @@ export default function App() {
         />
       )}
       <main
-        className="mx-auto w-full max-w-7xl space-y-6 px-4 py-6 lg:grid lg:h-full lg:gap-6 lg:space-y-0 lg:px-8 lg:py-6 lg:transition-[grid-template-columns] lg:duration-300"
+        className="mx-auto w-full max-w-7xl space-y-5 px-4 py-4 lg:grid lg:h-full lg:min-h-0 lg:grid-rows-[minmax(0,1fr)] lg:gap-5 lg:space-y-0 lg:px-6 lg:py-4 lg:transition-[grid-template-columns] lg:duration-300"
         style={{
           gridTemplateColumns: isLeftPanelOpen
             ? 'minmax(340px,430px) minmax(0,1fr)'
@@ -1104,35 +1107,36 @@ export default function App() {
         }}
       >
         <aside
-          className={`relative lg:h-full lg:overflow-hidden ${
+          className={`relative lg:h-full lg:min-h-0 lg:overflow-hidden ${
             isLeftPanelOpen ? '' : 'pointer-events-none'
           }`}
           onMouseEnter={clearLeftPanelCloseTimer}
           onMouseLeave={scheduleLeftPanelClose}
         >
           <section
-            className={`space-y-5 transition-all duration-300 lg:h-full lg:overflow-y-auto lg:pr-2 ${
+            className={`space-y-3 transition-all duration-300 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pb-8 lg:pr-2 ${
               isLeftPanelOpen
                 ? 'translate-x-0 opacity-100'
                 : 'pointer-events-none -translate-x-3 opacity-0'
             }`}
           >
-            <div>
-              <p className="text-sm uppercase tracking-[0.22em] text-cyan-300">Yayin Merkezi</p>
-              <h1 className="mt-2 text-3xl font-semibold tracking-tight">
+            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-3.5 py-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-300">
+                  İzle Panel
+                </p>
+                <span className="text-[11px] text-zinc-500">
+                  {storageMode === 'cloud' ? 'Bulut (Ortak Liste)' : 'Lokal (Bu Cihaz)'}
+                </span>
+              </div>
+              <h1 className="mt-1 text-lg font-semibold tracking-tight text-zinc-100">
                 Kaynak Yonetimi ve Hizli Gecis
               </h1>
-              <p className="mt-2 text-sm text-zinc-400">
-                {isViewerOnlyMode
-                  ? 'Kategori secip kanallari ac, kumandadan hizli gecis yap.'
-                  : 'Tum kaynaklarini tek panelden yonet. Bir kaynak acilmazsa tek tikla veya otomatik olarak digerine gec.'}
-              </p>
-              <p className="mt-2 text-xs text-zinc-500">
-                Depolama:{' '}
-                {storageMode === 'cloud'
-                  ? 'Bulut (tum cihazlardan ortak liste)'
-                  : 'Lokal (sadece bu cihaz)'}
-              </p>
+              {isViewerOnlyMode && (
+                <p className="mt-0.5 text-xs text-zinc-400">
+                  Kategori secip kanallari ac, kumandadan hizli gecis yap.
+                </p>
+              )}
             </div>
 
             <AuthPanel

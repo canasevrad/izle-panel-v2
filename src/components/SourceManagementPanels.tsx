@@ -30,6 +30,7 @@ export function SourceManagementPanels({
   onSourceAdded,
   onStatusMessage,
 }: SourceManagementPanelsProps) {
+  const [isOpen, setIsOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
   const [newCategory, setNewCategory] = useState<SourceCategory>('sports');
@@ -58,7 +59,9 @@ export function SourceManagementPanels({
       return;
     }
 
-    const hasSameName = sources.some((source) => source.name.trim().toLowerCase() === normalizedName);
+    const hasSameName = sources.some(
+      (source) => source.name.trim().toLowerCase() === normalizedName,
+    );
     const hasSameUrl = sources.some(
       (source) => source.url.trim().toLowerCase() === normalizedUrl.toLowerCase(),
     );
@@ -114,78 +117,90 @@ export function SourceManagementPanels({
   }
 
   return (
-    <form
-      onSubmit={handleAddSource}
-      className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-4"
-    >
-      <h2 className="text-sm font-medium text-zinc-200">Yeni Kaynak Ekle</h2>
-      <input
-        value={newName}
-        onChange={(event) => {
-          setNewName(event.target.value);
-          if (addSourceMessage) setAddSourceMessage('');
-        }}
-        placeholder="Kaynak adi"
-        disabled={isSaving || isLoadingSources}
-        className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-      />
-      <input
-        value={newUrl}
-        onChange={(event) => {
-          setNewUrl(event.target.value);
-          if (addSourceMessage) setAddSourceMessage('');
-        }}
-        placeholder="https://..."
-        disabled={isSaving || isLoadingSources}
-        className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-      />
-      <p className="text-[11px] text-zinc-500">
-        Not: .m3u8, .ts ve uzantisiz IPTV linkleri dahili oynaticida acilir. HTTPS sitede http://
-        medya linkleri tarayici tarafindan engellenebilir.
-      </p>
-      <div className="flex items-center gap-2">
-        <label className="text-xs text-zinc-400">Tur:</label>
-        <select
-          value={newCategory}
-          onChange={(event) => {
-            setNewCategory(event.target.value as SourceCategory);
-            if (addSourceMessage) setAddSourceMessage('');
-          }}
-          disabled={isSaving || isLoadingSources}
-          className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm disabled:opacity-60"
+    <div className="space-y-3 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+      <button
+        type="button"
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="flex w-full items-center justify-between text-left text-sm font-medium text-zinc-200"
+      >
+        <span>Yeni Kaynak Ekle</span>
+        <span className="text-xs text-zinc-400">{isOpen ? 'Kapat' : 'Ac'}</span>
+      </button>
+
+      {isOpen && (
+        <form
+          onSubmit={handleAddSource}
+          className="space-y-3 border-t border-zinc-800/80 pt-3"
         >
-          <option value="sports">Mac Yayinlari</option>
-          <option value="film">Film</option>
-          <option value="tv">TV</option>
-          <option value="music">Muzik</option>
-          <option value="hidden">Gizli (Sadece Admin)</option>
-        </select>
-        <button
-          type="submit"
-          disabled={isSaving || isLoadingSources}
-          className="ml-auto rounded-md bg-cyan-500 px-3 py-2 text-sm font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
-        >
-          {isSaving ? 'Kaydediliyor...' : 'Ekle'}
-        </button>
-      </div>
-      {addSourceMessage && (
-        <p
-          className={`text-xs ${
-            addSourceMessageType === 'error'
-              ? 'text-rose-300'
-              : addSourceMessageType === 'success'
-              ? 'text-emerald-300'
-              : 'text-zinc-400'
-          }`}
-        >
-          {addSourceMessage}
-        </p>
+          <input
+            value={newName}
+            onChange={(event) => {
+              setNewName(event.target.value);
+              if (addSourceMessage) setAddSourceMessage('');
+            }}
+            placeholder="Kaynak adi"
+            disabled={isSaving || isLoadingSources}
+            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+          />
+          <input
+            value={newUrl}
+            onChange={(event) => {
+              setNewUrl(event.target.value);
+              if (addSourceMessage) setAddSourceMessage('');
+            }}
+            placeholder="https://..."
+            disabled={isSaving || isLoadingSources}
+            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+          />
+          <p className="text-[11px] text-zinc-500">
+            Not: .m3u8, .ts ve uzantisiz IPTV linkleri dahili oynaticida acilir. HTTPS sitede
+            http:// medya linkleri tarayici tarafindan engellenebilir.
+          </p>
+          <div className="flex items-center gap-2">
+            <label className="text-xs text-zinc-400">Tur:</label>
+            <select
+              value={newCategory}
+              onChange={(event) => {
+                setNewCategory(event.target.value as SourceCategory);
+                if (addSourceMessage) setAddSourceMessage('');
+              }}
+              disabled={isSaving || isLoadingSources}
+              className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm disabled:opacity-60"
+            >
+              <option value="sports">Mac Yayinlari</option>
+              <option value="film">Film</option>
+              <option value="tv">TV</option>
+              <option value="music">Muzik</option>
+              <option value="hidden">Gizli (Sadece Admin)</option>
+            </select>
+            <button
+              type="submit"
+              disabled={isSaving || isLoadingSources}
+              className="ml-auto rounded-md bg-cyan-500 px-3 py-2 text-sm font-medium text-zinc-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-70"
+            >
+              {isSaving ? 'Kaydediliyor...' : 'Ekle'}
+            </button>
+          </div>
+          {addSourceMessage && (
+            <p
+              className={`text-xs ${
+                addSourceMessageType === 'error'
+                  ? 'text-rose-300'
+                  : addSourceMessageType === 'success'
+                  ? 'text-emerald-300'
+                  : 'text-zinc-400'
+              }`}
+            >
+              {addSourceMessage}
+            </p>
+          )}
+          {!canViewContent && storageMode === 'cloud' && (
+            <p className="text-xs text-zinc-500">
+              Yayin listesi icin once izinli e-postayla giris yapmalisin.
+            </p>
+          )}
+        </form>
       )}
-      {!canViewContent && storageMode === 'cloud' && (
-        <p className="text-xs text-zinc-500">
-          Yayin listesi icin once izinli e-postayla giris yapmalisin.
-        </p>
-      )}
-    </form>
+    </div>
   );
 }

@@ -520,9 +520,9 @@ export function PlayerSection({
   }
 
   return (
-    <section className="space-y-5 lg:sticky lg:top-0 lg:h-full lg:self-start">
+    <section className="space-y-4 lg:h-full lg:min-h-0">
       <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 lg:flex lg:h-full lg:min-h-0 lg:flex-col">
-        <div className="flex flex-wrap items-center gap-3 border-b border-zinc-800 px-4 py-3">
+        <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-zinc-800 px-4 py-2.5">
           <p className="text-sm text-zinc-300">
             Aktif Kaynak:{' '}
             <span className="font-medium text-white">{activeSource?.name ?? 'Secilmedi'}</span>
@@ -700,7 +700,7 @@ export function PlayerSection({
                         onTvSelectPlayerControl(index);
                       }
                     }}
-                    className={`rounded-md border border-zinc-700 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 ${
+                    className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
@@ -720,7 +720,7 @@ export function PlayerSection({
                         onTvSelectPlayerControl(index);
                       }
                     }}
-                    className={`rounded-md border border-zinc-700 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 ${
+                    className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
@@ -740,7 +740,7 @@ export function PlayerSection({
                         onTvSelectPlayerControl(index);
                       }
                     }}
-                    className={`rounded-md bg-cyan-500 px-3 py-2 text-sm font-medium text-zinc-950 transition hover:bg-cyan-400 ${
+                    className={`rounded-md bg-cyan-500 px-2.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
@@ -760,7 +760,7 @@ export function PlayerSection({
                     }
                   }}
                   disabled={!activeSource || !canViewContent}
-                  className={`rounded-md border border-zinc-700 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60 ${
+                  className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60 ${
                     isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                   }`}
                 >
@@ -774,7 +774,7 @@ export function PlayerSection({
                 type="button"
                 onClick={() => void handleTogglePip()}
                 disabled={!canTogglePip}
-                className={`rounded-md border px-3 py-2 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
                   isPipActive
                     ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200 hover:border-emerald-300'
                     : 'border-zinc-700 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
@@ -795,7 +795,7 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={onToggleAutoOpenInNewTabOnFail}
-                className="rounded-md border border-zinc-700 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500"
+                className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
               >
                 Acilmazsa Yeni Sekme: {autoOpenInNewTabOnFail ? 'Acik' : 'Kapali'}
               </button>
@@ -806,7 +806,7 @@ export function PlayerSection({
                 type="button"
                 onClick={onOpenActiveSourceInNewTab}
                 disabled={!activeSource}
-                className="rounded-md border border-zinc-700 px-3 py-2 text-sm font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60"
+                className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 Yeni Sekmede Ac
               </button>
@@ -819,7 +819,7 @@ export function PlayerSection({
           className={
             isMultiView
               ? 'w-full bg-black p-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto'
-              : 'aspect-video w-full bg-black'
+              : 'aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
           }
         >
           {!canViewContent ? (
@@ -830,7 +830,7 @@ export function PlayerSection({
             <div
               className={`grid gap-3 ${
                 multiViewMode === 'quad'
-                  ? 'grid-cols-1 md:grid-cols-2 lg:grid-cols-2 lg:auto-rows-[minmax(230px,1fr)]'
+                  ? 'grid-cols-1 md:grid-cols-2 lg:grid-cols-2 lg:auto-rows-[minmax(200px,1fr)]'
                   : 'grid-cols-1 md:grid-cols-2 lg:h-full'
               }`}
             >
@@ -851,7 +851,7 @@ export function PlayerSection({
             effectivePlaybackMode === 'video' ? (
               <video
                 ref={videoRef}
-                className="h-full w-full"
+                className="h-full w-full object-contain"
                 controls
                 autoPlay
                 playsInline
@@ -879,7 +879,7 @@ export function PlayerSection({
         </div>
 
         {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
-          <div className="border-t border-zinc-800 bg-zinc-950/70 px-4 py-3">
+          <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2.5">
             <p className="text-xs text-zinc-300">
               Yayin acilmadiysa ustteki <span className="font-medium text-white">Oynatici</span>{' '}
               seceneginden <span className="text-cyan-300">Video (HLS / .ts)</span> veya{' '}
@@ -890,21 +890,21 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={onOpenActiveSourceInNewTab}
-                className="rounded-md bg-zinc-100 px-3 py-2 text-xs font-medium text-zinc-900 transition hover:bg-white"
+                className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-900 transition hover:bg-white"
               >
                 Kaynagi Yeni Sekmede Ac
               </button>
               <button
                 type="button"
                 onClick={onPreviousSource}
-                className="rounded-md border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-500"
+                className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500"
               >
                 Onceki Kaynaga Gec
               </button>
               <button
                 type="button"
                 onClick={onNextSource}
-                className="rounded-md border border-zinc-700 px-3 py-2 text-xs text-zinc-200 hover:border-zinc-500"
+                className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500"
               >
                 Sonraki Kaynaga Gec
               </button>
@@ -913,7 +913,7 @@ export function PlayerSection({
         )}
 
         {!isMultiView && (
-          <div className="border-t border-zinc-800 px-4 py-3">
+          <div className="shrink-0 border-t border-zinc-800 px-4 py-2.5">
             <p
               className={`text-sm ${
                 pipNotice
