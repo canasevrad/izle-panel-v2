@@ -22,6 +22,7 @@ type UseTvNavigationParams = {
   videoRef: RefObject<HTMLVideoElement | null>;
   onSelectSource: (id: string) => void;
   onToggleAutoSwitch: () => void;
+  onReloadSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
   onToggleFullscreen: () => void;
@@ -56,6 +57,7 @@ export function useTvNavigation({
   videoRef,
   onSelectSource,
   onToggleAutoSwitch,
+  onReloadSource,
   onPreviousSource,
   onNextSource,
   onToggleFullscreen,
@@ -76,6 +78,12 @@ export function useTvNavigation({
       return next;
     });
   }, [setShowSourceList]);
+
+  useEffect(() => {
+    if (tvPlayerControls.length > 0 && tvPlayerControlIndex >= tvPlayerControls.length) {
+      setTvPlayerControlIndex(0);
+    }
+  }, [tvPlayerControlIndex, tvPlayerControls.length]);
 
   useEffect(() => {
     if (!isLeftPanelOpen && tvFocusArea !== 'playerControls') {
@@ -149,6 +157,9 @@ export function useTvNavigation({
     function activateTvControl(control: TvPlayerControl) {
       if (control === 'toggleAutoSwitch') {
         onToggleAutoSwitch();
+      }
+      if (control === 'reloadSource') {
+        onReloadSource();
       }
       if (control === 'previousSource') {
         onPreviousSource();
@@ -322,6 +333,7 @@ export function useTvNavigation({
     onSelectCategoryFilter,
     onSelectSource,
     onToggleAutoSwitch,
+    onReloadSource,
     onNextSource,
     onPreviousSource,
     onToggleFullscreen,

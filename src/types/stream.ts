@@ -38,6 +38,7 @@ export type TvFocusArea = 'categories' | 'sources' | 'playerControls';
 
 export type TvPlayerControl =
   | 'toggleAutoSwitch'
+  | 'reloadSource'
   | 'previousSource'
   | 'nextSource'
   | 'toggleFullscreen';

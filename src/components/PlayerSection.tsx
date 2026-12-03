@@ -33,6 +33,7 @@ type PlayerSectionProps = {
   activeSource: StreamSource | null;
   playbackMode: 'iframe' | 'video';
   iframeKey: number;
+  reloadNonce: number;
   canViewContent: boolean;
   isAdmin: boolean;
   isTvMode: boolean;
@@ -51,6 +52,7 @@ type PlayerSectionProps = {
   autoOpenInNewTabOnFail: boolean;
   onToggleAutoOpenInNewTabOnFail: () => void;
   onToggleAutoSwitch: () => void;
+  onReloadActiveSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
   onToggleFullscreen: () => void;
@@ -68,6 +70,7 @@ export function PlayerSection({
   activeSource,
   playbackMode,
   iframeKey,
+  reloadNonce,
   canViewContent,
   isAdmin,
   isTvMode,
@@ -86,6 +89,7 @@ export function PlayerSection({
   autoOpenInNewTabOnFail,
   onToggleAutoOpenInNewTabOnFail,
   onToggleAutoSwitch,
+  onReloadActiveSource,
   onPreviousSource,
   onNextSource,
   onToggleFullscreen,
@@ -108,10 +112,13 @@ export function PlayerSection({
   const [localIframeRevision, setLocalIframeRevision] = useState(0);
   const [isPipActive, setIsPipActive] = useState(false);
   const [pipNotice, setPipNotice] = useState('');
+  const [recoveryNotice, setRecoveryNotice] = useState('');
+  const [isReconnecting, setIsReconnecting] = useState(false);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoPlayAttemptKeyRef = useRef('');
   const pipNoticeTimerRef = useRef<number | null>(null);
+  const recoveryClearTimerRef = useRef<number | null>(null);
 
   const isMultiView = multiViewMode !== 'single';
 
@@ -126,13 +133,21 @@ export function PlayerSection({
     }, 4000);
   }, []);
 
+  const clearRecoveryTimer = useCallback(() => {
+    if (recoveryClearTimerRef.current !== null) {
+      window.clearTimeout(recoveryClearTimerRef.current);
+      recoveryClearTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     return () => {
       if (pipNoticeTimerRef.current !== null) {
         window.clearTimeout(pipNoticeTimerRef.current);
       }
+      clearRecoveryTimer();
     };
-  }, []);
+  }, [clearRecoveryTimer]);
 
   useEffect(() => {
     if (!activeSource) {
@@ -167,7 +182,10 @@ export function PlayerSection({
     setAudioTracks([]);
     setActiveAudioTrack(-1);
     setEngineLabel('');
-  }, [activeSource?.id, activeSource?.url, effectivePlaybackMode]);
+    setIsReconnecting(false);
+    setRecoveryNotice('');
+    clearRecoveryTimer();
+  }, [activeSource?.id, activeSource?.url, effectivePlaybackMode, reloadNonce, clearRecoveryTimer]);
 
   useEffect(() => {
     return () => {
@@ -270,11 +288,10 @@ export function PlayerSection({
   }, [canTogglePip, videoRef, showPipNotice]);
 
   useEffect(() => {
-    if (!canTogglePip) return;
+    if (!canViewContent) return;
 
-    function handlePipShortcut(event: KeyboardEvent) {
+    function handlePlayerShortcuts(event: KeyboardEvent) {
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
-      if (event.key !== 'p' && event.key !== 'P') return;
 
       const target = event.target as HTMLElement | null;
       const tagName = target?.tagName?.toLowerCase();
@@ -287,13 +304,21 @@ export function PlayerSection({
         return;
       }
 
-      event.preventDefault();
-      void handleTogglePip();
+      if ((event.key === 'p' || event.key === 'P') && canTogglePip) {
+        event.preventDefault();
+        void handleTogglePip();
+        return;
+      }
+
+      if ((event.key === 'r' || event.key === 'R') && (isMultiView || activeSource?.enabled)) {
+        event.preventDefault();
+        onReloadActiveSource();
+      }
     }
 
-    window.addEventListener('keydown', handlePipShortcut);
-    return () => window.removeEventListener('keydown', handlePipShortcut);
-  }, [canTogglePip, handleTogglePip]);
+    window.addEventListener('keydown', handlePlayerShortcuts);
+    return () => window.removeEventListener('keydown', handlePlayerShortcuts);
+  }, [canViewContent, canTogglePip, handleTogglePip, isMultiView, activeSource?.enabled, onReloadActiveSource]);
 
   useEffect(() => {
     if (
@@ -321,6 +346,9 @@ export function PlayerSection({
 
     const controller = attachStreamToVideo(video, activeSource.url, {
       onFatalError: (message) => {
+        clearRecoveryTimer();
+        setIsReconnecting(false);
+        setRecoveryNotice('');
         onStatusChange('failed', message);
       },
       onAudioTracksChange: (tracks, currentIndex) => {
@@ -329,6 +357,22 @@ export function PlayerSection({
       },
       onEngineResolved: (resolved) => {
         setEngineLabel(resolved);
+      },
+      onReconnecting: (attempt, maxAttempts, reason) => {
+        clearRecoveryTimer();
+        setIsReconnecting(true);
+        setRecoveryNotice(`${reason} (${attempt}/${maxAttempts})...`);
+      },
+      onReconnected: () => {
+        clearRecoveryTimer();
+        setIsReconnecting(false);
+        setRecoveryNotice('Yayin baglantisi otomatik kurtarildi.');
+        onStatusChange('ready', 'Yayin aktif.');
+        onPlaybackReadyResetCycle(activeSource.id);
+        recoveryClearTimerRef.current = window.setTimeout(() => {
+          setRecoveryNotice('');
+          recoveryClearTimerRef.current = null;
+        }, 3500);
       },
     });
     streamControllerRef.current = controller;
@@ -345,9 +389,12 @@ export function PlayerSection({
     activeSource?.enabled,
     canViewContent,
     effectivePlaybackMode,
+    reloadNonce,
     isMultiView,
     videoRef,
     onStatusChange,
+    onPlaybackReadyResetCycle,
+    clearRecoveryTimer,
   ]);
 
   useEffect(() => {
@@ -469,8 +516,14 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video || !activeSource) return;
 
-    const attemptKey = `${activeSource.id}:${activeSource.url}:${effectivePlaybackMode}`;
-    if (autoPlayAttemptKeyRef.current === attemptKey && !video.paused) {
+    const attemptKey = `${activeSource.id}:${activeSource.url}:${effectivePlaybackMode}:${reloadNonce}`;
+    if (autoPlayAttemptKeyRef.current === attemptKey) {
+      if (video.paused) {
+        void video.play().catch(() => {
+          video.muted = true;
+          void video.play().catch(() => undefined);
+        });
+      }
       onStatusChange('ready', 'Yayin aktif.');
       return;
     }
@@ -483,7 +536,7 @@ export function PlayerSection({
         await video.play();
         onStatusChange(
           'ready',
-          'Yayin otomatik baslatildi. Takilma olursa sonraki kaynagi deneyin.',
+          'Yayin otomatik baslatildi. Takilma olursa Yayini Yenile (R) veya sonraki kaynagi deneyin.',
         );
         onPlaybackReadyResetCycle(activeSource.id);
         return;
@@ -500,7 +553,7 @@ export function PlayerSection({
         } catch {
           onStatusChange(
             'failed',
-            'Tarayici otomatik oynatmayi engelledi. Oynat tusuna basin veya baska kaynak deneyin.',
+            'Tarayici otomatik oynatmayi engelledi. Oynat tusuna basin veya Yayini Yenile deneyin.',
           );
         }
       }
@@ -510,12 +563,13 @@ export function PlayerSection({
   }
 
   function onVideoError() {
-    if (streamControllerRef.current?.isFallbackPending()) {
+    const controller = streamControllerRef.current;
+    if (controller?.isFallbackPending() || controller?.isRecovering()) {
       return;
     }
     onStatusChange(
       'failed',
-      'Bu medya baglantisi oynatilmadi. Ustten Oynatici modunu degistirmeyi veya baska kaynagi deneyin.',
+      'Bu medya baglantisi oynatilmadi. Yayini Yenile butonunu, Oynatici modunu veya baska kaynagi deneyin.',
     );
   }
 
@@ -709,6 +763,32 @@ export function PlayerSection({
                 );
               }
 
+              if (control.key === 'reloadSource') {
+                return (
+                  <button
+                    key={control.key}
+                    type="button"
+                    onClick={() => {
+                      onReloadActiveSource();
+                      if (isTvMode) {
+                        onTvSelectPlayerControl(index);
+                      }
+                    }}
+                    disabled={!canViewContent || (!isMultiView && !activeSource?.enabled)}
+                    title={
+                      isMultiView
+                        ? 'Acik olan tum pencereleri yenile (Kisayol: R)'
+                        : 'Sayfayi yenilemeden sadece aktif yayini tazele (Kisayol: R)'
+                    }
+                    className={`rounded-md border border-cyan-500/50 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50 ${
+                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
+                    }`}
+                  >
+                    ↻ {control.label}
+                  </button>
+                );
+              }
+
               if (control.key === 'previousSource') {
                 return (
                   <button
@@ -843,6 +923,7 @@ export function PlayerSection({
                   onSourceChange={onUpdateMultiViewSource}
                   allowAudio={activeAudioSlot === slotIndex}
                   onSelectAudio={handleSelectMultiViewAudio}
+                  reloadSignal={reloadNonce}
                   compact={multiViewMode === 'quad'}
                 />
               ))}
@@ -860,7 +941,7 @@ export function PlayerSection({
               />
             ) : (
               <iframe
-                key={`${iframeKey}-${localIframeRevision}`}
+                key={`${iframeKey}-${localIframeRevision}-${reloadNonce}`}
                 ref={iframeRef}
                 src={activeSource.url}
                 title="Canli Yayin"
@@ -881,12 +962,18 @@ export function PlayerSection({
         {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
           <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2.5">
             <p className="text-xs text-zinc-300">
-              Yayin acilmadiysa ustteki <span className="font-medium text-white">Oynatici</span>{' '}
-              seceneginden <span className="text-cyan-300">Video (HLS / .ts)</span> veya{' '}
-              <span className="text-cyan-300">Web Iframe</span> modunu deneyebilir ya da yeni
-              sekmede acabilirsin.
+              Yayin acilmadiysa once <span className="font-medium text-cyan-300">Yayini Yenile</span>{' '}
+              butonunu deneyebilir, ustteki <span className="font-medium text-white">Oynatici</span>{' '}
+              modunu degistirebilir ya da baska kaynaga gecebilirsin.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={onReloadActiveSource}
+                className="rounded-md bg-cyan-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400"
+              >
+                ↻ Yayini Yenile
+              </button>
               <button
                 type="button"
                 onClick={onOpenActiveSourceInNewTab}
@@ -916,7 +1003,11 @@ export function PlayerSection({
           <div className="shrink-0 border-t border-zinc-800 px-4 py-2.5">
             <p
               className={`text-sm ${
-                pipNotice
+                isReconnecting
+                  ? 'animate-pulse text-amber-300'
+                  : recoveryNotice
+                  ? 'text-emerald-300'
+                  : pipNotice
                   ? 'text-cyan-300'
                   : playerState === 'failed'
                   ? 'text-red-300'
@@ -925,7 +1016,7 @@ export function PlayerSection({
                   : 'text-zinc-300'
               }`}
             >
-              {pipNotice || playerMessage}
+              {recoveryNotice || pipNotice || playerMessage}
             </p>
           </div>
         )}

@@ -16,6 +16,7 @@ type MultiViewPlayerTileProps = {
   onSourceChange: (slotIndex: number, sourceId: string) => void;
   allowAudio: boolean;
   onSelectAudio: (slotIndex: number) => void;
+  reloadSignal: number;
   compact: boolean;
 };
 
@@ -26,6 +27,7 @@ export function MultiViewPlayerTile({
   onSourceChange,
   allowAudio,
   onSelectAudio,
+  reloadSignal,
   compact,
 }: MultiViewPlayerTileProps) {
   const source = sources.find((item) => item.id === sourceId) ?? null;
@@ -33,9 +35,14 @@ export function MultiViewPlayerTile({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controllerRef = useRef<AttachedStreamController | null>(null);
   const allowAudioRef = useRef(allowAudio);
-  const [tileState, setTileState] = useState<'idle' | 'loading' | 'ready' | 'failed'>('idle');
+  const [tileState, setTileState] = useState<
+    'idle' | 'loading' | 'reconnecting' | 'ready' | 'failed'
+  >('idle');
+  const [reconnectBadge, setReconnectBadge] = useState('');
+  const [localReloadCount, setLocalReloadCount] = useState(0);
   const [isTilePipActive, setIsTilePipActive] = useState(false);
 
+  const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
 
   useEffect(() => {
@@ -80,11 +87,21 @@ export function MultiViewPlayerTile({
     if (!video || !source || playbackMode !== 'video') return;
 
     setTileState('loading');
+    setReconnectBadge('');
     video.muted = !allowAudioRef.current;
 
     const controller = attachStreamToVideo(video, source.url, {
       onFatalError: () => {
+        setReconnectBadge('');
         setTileState('failed');
+      },
+      onReconnecting: (attempt, maxAttempts) => {
+        setTileState('reconnecting');
+        setReconnectBadge(`Kurtariliyor ${attempt}/${maxAttempts}`);
+      },
+      onReconnected: () => {
+        setReconnectBadge('');
+        setTileState('ready');
       },
     });
     controllerRef.current = controller;
@@ -94,18 +111,21 @@ export function MultiViewPlayerTile({
       void video
         .play()
         .then(() => {
+          setReconnectBadge('');
           setTileState('ready');
         })
         .catch(() => {
           video.muted = true;
           void video.play().finally(() => {
+            setReconnectBadge('');
             setTileState('ready');
           });
         });
     };
 
     const onError = () => {
-      if (controller.isFallbackPending()) return;
+      if (controller.isFallbackPending() || controller.isRecovering()) return;
+      setReconnectBadge('');
       setTileState('failed');
     };
 
@@ -118,18 +138,24 @@ export function MultiViewPlayerTile({
       controller.destroy();
       controllerRef.current = null;
     };
-  }, [source?.id, source?.url, playbackMode]);
+  }, [source?.id, source?.url, playbackMode, effectiveReloadKey]);
 
   useEffect(() => {
     if (!source || playbackMode !== 'iframe') {
       return;
     }
+    setReconnectBadge('');
     setTileState('loading');
-  }, [source?.id, source?.url, playbackMode]);
+  }, [source?.id, source?.url, playbackMode, effectiveReloadKey]);
 
   async function handleTilePipClick() {
     const result = await toggleVideoPip(videoRef.current);
     setIsTilePipActive(result.active);
+  }
+
+  function handleTileReloadClick() {
+    if (!source) return;
+    setLocalReloadCount((prev) => prev + 1);
   }
 
   return (
@@ -164,6 +190,18 @@ export function MultiViewPlayerTile({
           {allowAudio ? 'Ses Acik' : 'Sessiz'}
         </button>
 
+        <button
+          type="button"
+          onClick={handleTileReloadClick}
+          disabled={!source}
+          className={`rounded border border-zinc-700 px-2 py-0.5 font-medium text-zinc-300 transition hover:border-cyan-400 hover:text-cyan-200 disabled:cursor-not-allowed disabled:opacity-50 ${
+            compact ? 'text-[10px]' : 'text-[11px]'
+          }`}
+          title="Sadece bu penceredeki yayini yenile"
+        >
+          ↻ Yenile
+        </button>
+
         {canUsePip && (
           <button
             type="button"
@@ -185,8 +223,24 @@ export function MultiViewPlayerTile({
           </button>
         )}
 
-        <span className={`${compact ? 'text-[10px]' : 'text-[11px]'} text-zinc-500`}>
-          {tileState === 'failed' ? 'Sorunlu' : tileState === 'ready' ? 'Hazir' : 'Yukleniyor'}
+        <span
+          className={`${compact ? 'text-[10px]' : 'text-[11px]'} ${
+            tileState === 'reconnecting'
+              ? 'text-amber-300'
+              : tileState === 'failed'
+              ? 'text-rose-300'
+              : tileState === 'ready'
+              ? 'text-emerald-300/90'
+              : 'text-zinc-500'
+          }`}
+        >
+          {tileState === 'reconnecting'
+            ? reconnectBadge || 'Kurtariliyor...'
+            : tileState === 'failed'
+            ? 'Sorunlu'
+            : tileState === 'ready'
+            ? 'Hazir'
+            : 'Yukleniyor'}
         </span>
 
         <select
@@ -217,6 +271,7 @@ export function MultiViewPlayerTile({
           <video ref={videoRef} className="h-full w-full" controls playsInline autoPlay />
         ) : (
           <iframe
+            key={`tile-iframe-${source.id}-${effectiveReloadKey}`}
             title={`Coklu Yayin ${slotIndex + 1}`}
             src={source.url}
             className="h-full w-full"

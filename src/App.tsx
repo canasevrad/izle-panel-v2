@@ -58,6 +58,7 @@ export default function App() {
   const [favoriteIdList, setFavoriteIdList] = useState<string[]>([]);
 
   const [iframeKey, setIframeKey] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [playerState, setPlayerState] = useState<PlayerState>('idle');
   const [playerMessage, setPlayerMessage] = useState('Kaynak secip yayini baslatin.');
   const [autoSwitch, setAutoSwitch] = useState(false);
@@ -351,6 +352,10 @@ export default function App() {
   const tvPlayerControls = useMemo(() => {
     const controls = [
       { key: 'toggleAutoSwitch' as const, label: `Oto Gecis: ${autoSwitch ? 'Acik' : 'Kapali'}` },
+      {
+        key: 'reloadSource' as const,
+        label: isMultiView ? 'Tumunu Yenile' : 'Yayini Yenile',
+      },
       { key: 'previousSource' as const, label: 'Onceki Kaynak' },
       { key: 'nextSource' as const, label: 'Sonraki Kaynak' },
       {
@@ -367,6 +372,31 @@ export default function App() {
     }
     return scoped;
   }, [autoSwitch, isFullscreen, isAdmin, isMultiView]);
+
+  const reloadActiveSource = useCallback(() => {
+    if (!canViewContent) return;
+
+    if (isMultiView) {
+      setReloadNonce((prev) => prev + 1);
+      setPlayerState('idle');
+      setPlayerMessage('Coklu izleme pencereleri yenilendi.');
+      return;
+    }
+
+    if (!activeSource || !activeSource.enabled) return;
+
+    triedInCycleRef.current = new Set([activeSource.id]);
+    failedAutoOpenAttemptRef.current = '';
+    sourceLoadStartedAtRef.current = Date.now();
+    setReloadNonce((prev) => prev + 1);
+
+    if (playbackMode === 'iframe') {
+      setIframeKey((prev) => prev + 1);
+    }
+
+    setPlayerState('loading');
+    setPlayerMessage(`${activeSource.name} yeniden yukleniyor...`);
+  }, [activeSource, canViewContent, isMultiView, playbackMode]);
 
   const toggleFullscreen = useCallback(async () => {
     if (!canViewContent || !activeSource?.enabled) return;
@@ -507,6 +537,7 @@ export default function App() {
     videoRef,
     onSelectSource: selectSourceBase,
     onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
+    onReloadSource: reloadActiveSource,
     onPreviousSource: () => {
       const target = computeStepTarget(-1);
       if (target) {
@@ -784,12 +815,12 @@ export default function App() {
     const timeoutId = window.setTimeout(() => {
       setPlayerState('failed');
       setPlayerMessage(
-        'Yayin yuklenemedi veya iframe engellendi. Sonraki kaynaga gecebilirsiniz.',
+        'Yayin yuklenemedi veya iframe engellendi. Yayini Yenile butonunu veya sonraki kaynagi deneyebilirsiniz.',
       );
-    }, 8000);
+    }, 12000);
 
     return () => window.clearTimeout(timeoutId);
-  }, [playerState, iframeKey, activeSource?.id, activeSource?.url, isMultiView]);
+  }, [playerState, iframeKey, reloadNonce, activeSource?.id, activeSource?.url, isMultiView]);
 
   useEffect(() => {
     if (isMultiView || playerState !== 'failed' || !autoSwitch || !activeSource) return;
@@ -1261,6 +1292,7 @@ export default function App() {
           activeSource={activeSource}
           playbackMode={playbackMode}
           iframeKey={iframeKey}
+          reloadNonce={reloadNonce}
           canViewContent={canViewContent}
           isAdmin={isAdmin}
           isTvMode={isTvMode}
@@ -1282,6 +1314,7 @@ export default function App() {
           autoOpenInNewTabOnFail={autoOpenInNewTabOnFail}
           onToggleAutoOpenInNewTabOnFail={() => setAutoOpenInNewTabOnFail((prev) => !prev)}
           onToggleAutoSwitch={() => setAutoSwitch((prev) => !prev)}
+          onReloadActiveSource={reloadActiveSource}
           onPreviousSource={switchToPreviousSource}
           onNextSource={switchToNextSource}
           onToggleFullscreen={() => void toggleFullscreen()}

@@ -16,15 +16,31 @@ export type StreamEngineCallbacks = {
   onFatalError: (message: string) => void;
   onAudioTracksChange?: (tracks: AudioTrackOption[], activeIndex: number) => void;
   onEngineResolved?: (engineLabel: string) => void;
+  onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
+  onReconnected?: () => void;
 };
 
 export type AttachedStreamController = {
   destroy: () => void;
   setAudioTrack: (trackIndex: number) => void;
   isFallbackPending: () => boolean;
+  isRecovering: () => boolean;
 };
 
 type EngineKind = 'native' | 'hls' | 'mpegts';
+
+type StartEngineOptions = {
+  isReconnect: boolean;
+  savedMuted: boolean;
+  savedVolume: number;
+};
+
+const MAX_LIVE_RECONNECT_ATTEMPTS = 3;
+const INITIAL_FALLBACK_TIMEOUT_MS = 4500;
+const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000;
+const WATCHDOG_INTERVAL_MS = 2000;
+const STALL_THRESHOLD_MS = 8000;
+const HEALTHY_RESET_MS = 8000;
 
 function resetVideoElement(video: HTMLVideoElement): void {
   try {
@@ -56,14 +72,38 @@ export function attachStreamToVideo(
   let disposed = false;
   let hasMediaLoaded = false;
   let fallbackPending = false;
+  let recovering = false;
+  let reconnectAttempt = 0;
+  let mediaErrorRecoveryCount = 0;
+  let desiredMuted = video.muted;
+  let desiredVolume = Number.isFinite(video.volume) ? video.volume : 1;
+
   let hlsInstance: Hls | null = null;
   let mpegtsInstance: mpegts.Player | null = null;
   let fallbackTimerId: number | null = null;
+  let reconnectDelayTimerId: number | null = null;
+  let reconnectAttemptTimerId: number | null = null;
+  let watchdogIntervalId: number | null = null;
+
+  let lastObservedTime = -1;
+  let stalledMs = 0;
+  let healthyPlayMs = 0;
 
   const clearFallbackTimer = () => {
     if (fallbackTimerId !== null) {
       window.clearTimeout(fallbackTimerId);
       fallbackTimerId = null;
+    }
+  };
+
+  const clearReconnectTimers = () => {
+    if (reconnectDelayTimerId !== null) {
+      window.clearTimeout(reconnectDelayTimerId);
+      reconnectDelayTimerId = null;
+    }
+    if (reconnectAttemptTimerId !== null) {
+      window.clearTimeout(reconnectAttemptTimerId);
+      reconnectAttemptTimerId = null;
     }
   };
 
@@ -78,17 +118,6 @@ export function attachStreamToVideo(
       mpegtsInstance = null;
     }
   };
-
-  const markMediaLoaded = () => {
-    hasMediaLoaded = true;
-    fallbackPending = false;
-    clearFallbackTimer();
-  };
-
-  video.addEventListener('loadedmetadata', markMediaLoaded);
-  video.addEventListener('canplay', markMediaLoaded);
-
-  callbacks.onAudioTracksChange?.([], -1);
 
   let engineOrder: EngineKind[];
   if (isStaticDirectMediaUrl(url)) {
@@ -105,24 +134,131 @@ export function attachStreamToVideo(
 
   let currentStepIndex = 0;
 
-  const tryNextOrFail = (failMessage: string) => {
+  const markMediaLoaded = () => {
+    hasMediaLoaded = true;
+    fallbackPending = false;
+    clearFallbackTimer();
+  };
+
+  const handleCanPlayDuringRecovery = () => {
+    markMediaLoaded();
+    if (!recovering || disposed) return;
+
+    video.volume = desiredVolume;
+    video.muted = desiredMuted;
+    void video.play().catch(() => {
+      video.muted = true;
+      void video.play().catch(() => undefined);
+    });
+  };
+
+  const handlePlaying = () => {
+    markMediaLoaded();
+    stalledMs = 0;
+    lastObservedTime = video.currentTime;
+
+    if (recovering && !disposed) {
+      if (reconnectAttemptTimerId !== null) {
+        window.clearTimeout(reconnectAttemptTimerId);
+        reconnectAttemptTimerId = null;
+      }
+      recovering = false;
+      callbacks.onReconnected?.();
+    }
+  };
+
+  const handleVolumeChange = () => {
+    if (recovering) return;
+    desiredMuted = video.muted;
+    if (Number.isFinite(video.volume)) {
+      desiredVolume = video.volume;
+    }
+  };
+
+  video.addEventListener('loadedmetadata', markMediaLoaded);
+  video.addEventListener('canplay', handleCanPlayDuringRecovery);
+  video.addEventListener('playing', handlePlaying);
+  video.addEventListener('volumechange', handleVolumeChange);
+
+  callbacks.onAudioTracksChange?.([], -1);
+
+  const scheduleAutoReconnect = (reason: string, failMessage: string) => {
     if (disposed) return;
+
     if (!hasMediaLoaded && currentStepIndex + 1 < engineOrder.length) {
       fallbackPending = true;
       currentStepIndex += 1;
-      startEngine(engineOrder[currentStepIndex]);
+      startEngine(engineOrder[currentStepIndex], {
+        isReconnect: false,
+        savedMuted: desiredMuted,
+        savedVolume: desiredVolume,
+      });
       return;
     }
+
+    if (reconnectDelayTimerId !== null) {
+      return;
+    }
+
+    const maxAttempts = hasMediaLoaded ? MAX_LIVE_RECONNECT_ATTEMPTS : 1;
+    if (reconnectAttempt >= maxAttempts) {
+      recovering = false;
+      fallbackPending = false;
+      clearReconnectTimers();
+      cleanupEngines();
+      callbacks.onFatalError(failMessage);
+      return;
+    }
+
+    reconnectAttempt += 1;
+    recovering = true;
     fallbackPending = false;
-    callbacks.onFatalError(failMessage);
+    stalledMs = 0;
+    healthyPlayMs = 0;
+
+    desiredMuted = video.muted;
+    if (Number.isFinite(video.volume)) {
+      desiredVolume = video.volume;
+    }
+
+    clearReconnectTimers();
+    cleanupEngines();
+
+    callbacks.onReconnecting?.(reconnectAttempt, maxAttempts, reason);
+
+    const delayMs = reason.toLowerCase().includes('dondu') ? 600 : reconnectAttempt * 1200;
+    const targetKind = hasMediaLoaded ? engineOrder[currentStepIndex] : engineOrder[0];
+    if (!hasMediaLoaded) {
+      currentStepIndex = 0;
+    }
+
+    reconnectDelayTimerId = window.setTimeout(() => {
+      reconnectDelayTimerId = null;
+      if (disposed) return;
+
+      reconnectAttemptTimerId = window.setTimeout(() => {
+        reconnectAttemptTimerId = null;
+        if (disposed || !recovering) return;
+        scheduleAutoReconnect('Yeniden baglanti zaman asimina ugradi', failMessage);
+      }, RECONNECT_ATTEMPT_TIMEOUT_MS);
+
+      startEngine(targetKind, {
+        isReconnect: true,
+        savedMuted: desiredMuted,
+        savedVolume: desiredVolume,
+      });
+    }, delayMs);
   };
 
-  const startEngine = (kind: EngineKind) => {
+  function startEngine(kind: EngineKind, options: StartEngineOptions) {
     if (disposed) return;
     cleanupEngines();
     resetVideoElement(video);
 
-    const hasFallbackEngine = currentStepIndex + 1 < engineOrder.length;
+    video.volume = options.savedVolume;
+    video.muted = options.savedMuted;
+
+    const hasFallbackEngine = !options.isReconnect && currentStepIndex + 1 < engineOrder.length;
     fallbackPending = hasFallbackEngine;
 
     if (kind === 'native') {
@@ -136,7 +272,13 @@ export function attachStreamToVideo(
     if (kind === 'hls') {
       if (Hls.isSupported()) {
         callbacks.onEngineResolved?.('HLS');
-        const hls = new Hls({ enableWorker: true, lowLatencyMode: true });
+        const hls = new Hls({
+          enableWorker: true,
+          lowLatencyMode: true,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingMaxRetry: 2,
+          fragLoadingMaxRetry: 3,
+        });
         hlsInstance = hls;
         hls.loadSource(url);
         hls.attachMedia(video);
@@ -158,24 +300,51 @@ export function attachStreamToVideo(
           if (disposed || hlsInstance !== hls || !data.fatal) return;
 
           if (!hasMediaLoaded && hasFallbackEngine) {
-            tryNextOrFail('HLS yayini acilamadi.');
+            scheduleAutoReconnect('Alternatif motor deneniyor', 'HLS yayini acilamadi.');
             return;
           }
 
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-            hls.recoverMediaError();
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && hasMediaLoaded && mediaErrorRecoveryCount < 2) {
+            mediaErrorRecoveryCount += 1;
+            recovering = true;
+            callbacks.onReconnecting?.(
+              mediaErrorRecoveryCount,
+              2,
+              'Goruntu/ses akisi onariliyor',
+            );
+            if (reconnectAttemptTimerId !== null) {
+              window.clearTimeout(reconnectAttemptTimerId);
+            }
+            reconnectAttemptTimerId = window.setTimeout(() => {
+              reconnectAttemptTimerId = null;
+              if (disposed || !recovering) return;
+              scheduleAutoReconnect(
+                'Yayin akisi yeniden baslatiliyor',
+                'HLS oynatici bu yayini kurtaramadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.',
+              );
+            }, RECONNECT_ATTEMPT_TIMEOUT_MS);
+
+            if (mediaErrorRecoveryCount === 1) {
+              hls.recoverMediaError();
+            } else {
+              hls.swapAudioCodec();
+              hls.recoverMediaError();
+            }
             return;
           }
 
-          tryNextOrFail('HLS oynatici bu yayini acamadi. Sonraki kaynagi deneyin.');
+          scheduleAutoReconnect(
+            hasMediaLoaded ? 'Yayin kesildi, otomatik yeniden baglaniliyor' : 'Baglanti tekrar deneniyor',
+            'HLS oynatici bu yayini acamadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.',
+          );
         });
 
         if (hasFallbackEngine) {
           fallbackTimerId = window.setTimeout(() => {
             if (!disposed && !hasMediaLoaded && hlsInstance === hls) {
-              tryNextOrFail('HLS zaman asimi.');
+              scheduleAutoReconnect('HLS zaman asimi', 'HLS yayini zaman asimina ugradi.');
             }
-          }, 4000);
+          }, INITIAL_FALLBACK_TIMEOUT_MS);
         }
         return;
       }
@@ -188,11 +357,10 @@ export function attachStreamToVideo(
         return;
       }
 
-      tryNextOrFail('Tarayici HLS destegi vermiyor.');
+      scheduleAutoReconnect('HLS desteklenmiyor', 'Tarayici HLS destegi vermiyor.');
       return;
     }
 
-    // kind === 'mpegts'
     if (mpegts.isSupported()) {
       callbacks.onEngineResolved?.('MPEG-TS');
       const player = mpegts.createPlayer(
@@ -212,7 +380,8 @@ export function attachStreamToVideo(
 
       player.on(mpegts.Events.ERROR, () => {
         if (disposed || mpegtsInstance !== player) return;
-        tryNextOrFail(
+        scheduleAutoReconnect(
+          hasMediaLoaded ? 'TS yayini kesildi, otomatik yeniden baglaniliyor' : 'TS baglantisi tekrar deneniyor',
           'MPEG-TS (.ts) yayini acilamadi. Kaynak aktif olmayabilir veya CORS engeli var.',
         );
       });
@@ -220,26 +389,85 @@ export function attachStreamToVideo(
       if (hasFallbackEngine) {
         fallbackTimerId = window.setTimeout(() => {
           if (!disposed && !hasMediaLoaded && mpegtsInstance === player) {
-            tryNextOrFail('MPEG-TS zaman asimi.');
+            scheduleAutoReconnect('MPEG-TS zaman asimi', 'MPEG-TS yayini zaman asimina ugradi.');
           }
-        }, 4000);
+        }, INITIAL_FALLBACK_TIMEOUT_MS);
       }
       return;
     }
 
-    tryNextOrFail(
+    scheduleAutoReconnect(
+      'MPEG-TS desteklenmiyor',
       'Bu tarayici .ts (MPEG-TS) yayinlarini desteklemiyor. Chrome, Edge veya masaustu tarayici deneyin.',
     );
-  };
+  }
 
-  startEngine(engineOrder[0]);
+  // Donma algilayici (Silent Freeze Watchdog): Yayin hata vermeden donarsa 8 sn sonra otomatik yeniler.
+  watchdogIntervalId = window.setInterval(() => {
+    if (disposed) return;
+    const activeKind = engineOrder[currentStepIndex];
+    if (activeKind === 'native') return;
+
+    if (!hasMediaLoaded || fallbackPending || recovering || reconnectDelayTimerId !== null) {
+      stalledMs = 0;
+      lastObservedTime = video.currentTime;
+      return;
+    }
+
+    if (video.paused || video.ended || video.seeking) {
+      stalledMs = 0;
+      lastObservedTime = video.currentTime;
+      return;
+    }
+
+    const currentTime = video.currentTime;
+    if (lastObservedTime >= 0 && Math.abs(currentTime - lastObservedTime) < 0.04) {
+      stalledMs += WATCHDOG_INTERVAL_MS;
+      healthyPlayMs = 0;
+
+      if (stalledMs >= STALL_THRESHOLD_MS) {
+        stalledMs = 0;
+        scheduleAutoReconnect(
+          'Yayin dondu, otomatik yenileniyor',
+          'Yayin uzun sure yanit vermedi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.',
+        );
+      }
+      return;
+    }
+
+    lastObservedTime = currentTime;
+    stalledMs = 0;
+
+    if (reconnectAttempt > 0 || mediaErrorRecoveryCount > 0) {
+      healthyPlayMs += WATCHDOG_INTERVAL_MS;
+      if (healthyPlayMs >= HEALTHY_RESET_MS) {
+        reconnectAttempt = 0;
+        mediaErrorRecoveryCount = 0;
+        healthyPlayMs = 0;
+      }
+    }
+  }, WATCHDOG_INTERVAL_MS);
+
+  startEngine(engineOrder[0], {
+    isReconnect: false,
+    savedMuted: desiredMuted,
+    savedVolume: desiredVolume,
+  });
 
   return {
     destroy: () => {
       disposed = true;
       fallbackPending = false;
+      recovering = false;
+      if (watchdogIntervalId !== null) {
+        window.clearInterval(watchdogIntervalId);
+        watchdogIntervalId = null;
+      }
+      clearReconnectTimers();
       video.removeEventListener('loadedmetadata', markMediaLoaded);
-      video.removeEventListener('canplay', markMediaLoaded);
+      video.removeEventListener('canplay', handleCanPlayDuringRecovery);
+      video.removeEventListener('playing', handlePlaying);
+      video.removeEventListener('volumechange', handleVolumeChange);
       cleanupEngines();
       resetVideoElement(video);
     },
@@ -248,5 +476,6 @@ export function attachStreamToVideo(
       hlsInstance.audioTrack = trackIndex;
     },
     isFallbackPending: () => fallbackPending && !hasMediaLoaded,
+    isRecovering: () => recovering || reconnectDelayTimerId !== null,
   };
 }
