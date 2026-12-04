@@ -7,6 +7,7 @@ import {
   HEALTH_CHECK_TIMEOUT_MS,
   wait,
 } from '../utils/streamHelpers';
+import { isSmartTvBrowser } from '../utils/tvEnvironment';
 
 type UseSourceHealthScannerParams = {
   sources: StreamSource[];
@@ -71,7 +72,7 @@ export function useSourceHealthScanner({
 }: UseSourceHealthScannerParams): UseSourceHealthScannerResult {
   const [sourceHealthById, setSourceHealthById] = useState<Record<string, SourceHealthRecord>>({});
   const [isHealthScanRunning, setIsHealthScanRunning] = useState(false);
-  const [autoHealthCheckEnabled, setAutoHealthCheckEnabled] = useState(true);
+  const [autoHealthCheckEnabled, setAutoHealthCheckEnabled] = useState<boolean>(() => !isSmartTvBrowser());
   const [healthScanMessage, setHealthScanMessage] = useState('');
   const lastHealthScanAtRef = useRef(0);
 

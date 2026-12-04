@@ -45,6 +45,7 @@ export type TvPlayerControl =
   | 'reloadSource'
   | 'previousSource'
   | 'nextSource'
+  | 'toggleOledStage'
   | 'toggleFullscreen';
 
 export type MultiViewMode = 'single' | 'double' | 'quad';

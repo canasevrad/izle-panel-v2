@@ -14,4 +14,8 @@ export default defineConfig({
       "@": path.resolve(__dirname, "src"),
     },
   },
+  build: {
+    target: "chrome94",
+    cssTarget: "chrome94",
+  },
 });

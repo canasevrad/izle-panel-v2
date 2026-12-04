@@ -371,13 +371,13 @@ export function SourceListPanel({
                           onSelectCategoryFilter(option.value);
                           onTvFocusCategory(index);
                         }}
-                        className={`rounded-md border px-2 py-1 text-xs transition ${
+                        className={`rounded-md border px-3 py-1.5 text-sm font-medium transition ${
                           isSelected
-                            ? 'border-cyan-400 bg-cyan-400/10 text-cyan-200'
-                            : 'border-zinc-700 text-zinc-300 hover:border-zinc-500'
+                            ? 'border-cyan-400 bg-cyan-400/15 text-cyan-100'
+                            : 'border-zinc-700 bg-black text-zinc-200 hover:border-zinc-500'
                         } ${
                           isTvFocused
-                            ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900'
+                            ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
                             : ''
                         }`}
                       >
@@ -441,11 +441,15 @@ export function SourceListPanel({
           )}
 
           {isTvMode && (
-            <p className="text-xs text-emerald-300">
-              TV modu aktif: Sol ile sol panele, Sag ile yayin paneline gec. CH+/CH- (veya
-              PageUp/PageDown) ile kanal degistir. Yukari/Asagi ile secimi degistir, Enter ile
-              uygula.
-            </p>
+            <div className="space-y-1 rounded-md border border-emerald-500/30 bg-black/90 px-2.5 py-2 text-xs text-emerald-200">
+              <p className="font-medium text-emerald-300">
+                LG webOS / Sihirli Kumanda Modu Aktif
+              </p>
+              <p className="text-[11px] leading-relaxed text-zinc-300">
+                CH+/CH- kanal degistirir • 1-9 rakamlarla kanala atla • 0 onceki kanala doner (Zap)
+                • Kirmizi: Yenile • Yesil: Yedek Link • Sari: Liste • Mavi: OLED Sahne
+              </p>
+            </div>
           )}
           {isAdmin && !canReorder && (
             <p className="text-xs text-amber-300">
@@ -504,13 +508,15 @@ export function SourceListPanel({
                     }}
                     onDragOver={(event) => handleDragOver(event, source.id)}
                     onDrop={() => handleDrop(source.id)}
-                    className={`rounded-lg border p-3 transition ${
-                      isActive ? 'border-cyan-400 bg-zinc-950' : 'border-zinc-800 bg-zinc-950/60'
+                    className={`cursor-pointer rounded-lg border p-3 transition ${
+                      isActive
+                        ? 'border-cyan-400/80 bg-black'
+                        : 'border-zinc-800 bg-black/75 hover:border-zinc-600'
                     } ${!source.enabled ? 'border-dashed opacity-65' : ''} ${
                       isDragOver ? 'border-cyan-300 bg-cyan-400/5' : ''
                     } ${isDragging ? 'opacity-50' : ''} ${isTvMode ? 'p-4' : ''} ${
                       isTvMode && isFocused
-                        ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-950'
+                        ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
                         : ''
                     }`}
                   >

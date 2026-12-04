@@ -6,6 +6,7 @@ import {
   isMpegTsUrl,
   isStaticDirectMediaUrl,
 } from './streamHelpers';
+import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
   index: number;
@@ -45,7 +46,10 @@ export function getPreferredQualityMode(): PreferredQualityMode {
   if (typeof window === 'undefined') return 'auto';
   try {
     const saved = localStorage.getItem(PREFERRED_QUALITY_STORAGE_KEY);
-    return saved === 'highest' ? 'highest' : 'auto';
+    if (saved === 'highest' || saved === 'auto') {
+      return saved;
+    }
+    return isSmartTvBrowser() ? 'highest' : 'auto';
   } catch {
     return 'auto';
   }
@@ -190,6 +194,7 @@ export function attachStreamToVideo(
 ): AttachedStreamController {
   const persistGlobalPreference = engineOptions?.persistGlobalPreference ?? true;
   const initialMode = engineOptions?.initialQualityMode ?? getPreferredQualityMode();
+  const isTv = isSmartTvBrowser();
 
   let disposed = false;
   let hasMediaLoaded = false;
@@ -463,7 +468,11 @@ export function attachStreamToVideo(
         callbacks.onEngineResolved?.('HLS');
         const hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
+          lowLatencyMode: !isTv,
+          backBufferLength: isTv ? 25 : 60,
+          maxBufferLength: isTv ? 30 : 45,
+          maxMaxBufferLength: isTv ? 60 : 90,
+          capLevelToPlayerSize: false,
           manifestLoadingMaxRetry: 2,
           levelLoadingMaxRetry: 2,
           fragLoadingMaxRetry: 3,
@@ -585,6 +594,10 @@ export function attachStreamToVideo(
         {
           enableWorker: true,
           enableStashBuffer: true,
+          stashInitialSize: isTv ? 512 * 1024 : 384 * 1024,
+          autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: isTv ? 25 : 60,
+          autoCleanupMinBackwardDuration: isTv ? 12 : 30,
         },
       );
       mpegtsInstance = player;

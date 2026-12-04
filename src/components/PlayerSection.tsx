@@ -64,6 +64,10 @@ type PlayerSectionProps = {
   onReloadActiveSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
+  isOledStageMode: boolean;
+  onToggleOledStageMode: () => void;
+  onOpenChannelsFromStage: () => void;
+  channelNumberOsd: string;
   onToggleFullscreen: () => void;
   onOpenActiveSourceInNewTab: () => void;
   playerState: PlayerState;
@@ -105,6 +109,10 @@ export function PlayerSection({
   onReloadActiveSource,
   onPreviousSource,
   onNextSource,
+  isOledStageMode,
+  onToggleOledStageMode,
+  onOpenChannelsFromStage,
+  channelNumberOsd,
   onToggleFullscreen,
   onOpenActiveSourceInNewTab,
   playerState,
@@ -128,11 +136,62 @@ export function PlayerSection({
   const [actionNotice, setActionNotice] = useState('');
   const [recoveryNotice, setRecoveryNotice] = useState('');
   const [isReconnecting, setIsReconnecting] = useState(false);
+  const [isAutoplayMuted, setIsAutoplayMuted] = useState(false);
+  const [isStageUiVisible, setIsStageUiVisible] = useState(true);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoPlayAttemptKeyRef = useRef('');
   const actionNoticeTimerRef = useRef<number | null>(null);
   const recoveryClearTimerRef = useRef<number | null>(null);
+  const stageIdleTimerRef = useRef<number | null>(null);
+
+  const wakeStageUi = useCallback(() => {
+    setIsStageUiVisible(true);
+    if (stageIdleTimerRef.current !== null) {
+      window.clearTimeout(stageIdleTimerRef.current);
+      stageIdleTimerRef.current = null;
+    }
+    if (!isOledStageMode) return;
+    stageIdleTimerRef.current = window.setTimeout(() => {
+      setIsStageUiVisible(false);
+      stageIdleTimerRef.current = null;
+    }, 4000);
+  }, [isOledStageMode]);
+
+  useEffect(() => {
+    if (!isOledStageMode) {
+      setIsStageUiVisible(true);
+      if (stageIdleTimerRef.current !== null) {
+        window.clearTimeout(stageIdleTimerRef.current);
+        stageIdleTimerRef.current = null;
+      }
+      return;
+    }
+
+    wakeStageUi();
+
+    const handleActivity = () => {
+      wakeStageUi();
+    };
+
+    window.addEventListener('mousemove', handleActivity, { passive: true });
+    window.addEventListener('mousedown', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleActivity);
+    window.addEventListener('wheel', handleActivity, { passive: true });
+    window.addEventListener('touchstart', handleActivity, { passive: true });
+
+    return () => {
+      window.removeEventListener('mousemove', handleActivity);
+      window.removeEventListener('mousedown', handleActivity);
+      window.removeEventListener('keydown', handleActivity);
+      window.removeEventListener('wheel', handleActivity);
+      window.removeEventListener('touchstart', handleActivity);
+      if (stageIdleTimerRef.current !== null) {
+        window.clearTimeout(stageIdleTimerRef.current);
+        stageIdleTimerRef.current = null;
+      }
+    };
+  }, [isOledStageMode, wakeStageUi]);
 
   const isMultiView = multiViewMode !== 'single';
 
@@ -206,6 +265,7 @@ export function PlayerSection({
       selection: getPreferredQualityMode(),
     });
     setEngineLabel('');
+    setIsAutoplayMuted(false);
     setIsReconnecting(false);
     setRecoveryNotice('');
     clearRecoveryTimer();
@@ -380,6 +440,30 @@ export function PlayerSection({
         return;
       }
 
+      if ((event.key === 'f' || event.key === 'F') && !isMultiView && activeSource?.enabled) {
+        event.preventDefault();
+        onToggleOledStageMode();
+        return;
+      }
+
+      if (
+        (event.key === 'm' || event.key === 'M') &&
+        !isMultiView &&
+        effectivePlaybackMode === 'video' &&
+        videoRef.current
+      ) {
+        event.preventDefault();
+        const video = videoRef.current;
+        const nextMuted = !video.muted;
+        video.muted = nextMuted;
+        if (!nextMuted && video.volume === 0) {
+          video.volume = 1;
+        }
+        setIsAutoplayMuted(false);
+        showActionNotice(nextMuted ? 'Ses kapatildi (M).' : 'Ses acildi (M).');
+        return;
+      }
+
       if ((event.key === 'q' || event.key === 'Q') && hasMultipleQualities) {
         event.preventDefault();
         const cycleOrder: QualitySelectionValue[] = [
@@ -411,6 +495,9 @@ export function PlayerSection({
     qualityState.levels,
     qualityState.selection,
     applyQualitySelection,
+    onToggleOledStageMode,
+    effectivePlaybackMode,
+    videoRef,
   ]);
 
   useEffect(() => {
@@ -515,34 +602,33 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video) return;
 
-    let rafId = 0;
     let lastFrameCount = readDecodedFrameCount(video);
     let lastFrameTimestamp = performance.now();
-    let lastUiUpdate = performance.now();
 
     const updateResolution = () => {
       setVideoResolution(formatResolution(video.videoWidth, video.videoHeight));
     };
 
-    const tick = (now: number) => {
+    const sampleFps = () => {
+      if (isOledStageMode && !isStageUiVisible) return;
+      if (video.paused || video.ended) {
+        setVideoFps('-');
+        return;
+      }
+      const now = performance.now();
       const currentFrames = readDecodedFrameCount(video);
-
       if (currentFrames !== null && lastFrameCount !== null) {
         const elapsed = now - lastFrameTimestamp;
-        if (elapsed >= 1000) {
+        if (elapsed >= 500) {
           const deltaFrames = currentFrames - lastFrameCount;
           const fps = deltaFrames / (elapsed / 1000);
           setVideoFps(Number.isFinite(fps) && fps >= 0 ? `${fps.toFixed(1)} FPS` : '-');
           lastFrameCount = currentFrames;
           lastFrameTimestamp = now;
-          lastUiUpdate = now;
         }
-      } else if (now - lastUiUpdate >= 1500) {
+      } else {
         setVideoFps('Tarayici olcemiyor');
-        lastUiUpdate = now;
       }
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
     const onLoadedMetadata = () => {
@@ -559,24 +645,40 @@ export function PlayerSection({
       setVideoFps('-');
     };
 
+    const onVolumeSync = () => {
+      if (!video.muted && video.volume > 0) {
+        setIsAutoplayMuted(false);
+      }
+    };
+
     video.addEventListener('loadedmetadata', onLoadedMetadata);
     video.addEventListener('resize', onLoadedMetadata);
     video.addEventListener('playing', onPlaying);
     video.addEventListener('pause', onEndedOrPause);
     video.addEventListener('ended', onEndedOrPause);
+    video.addEventListener('volumechange', onVolumeSync);
 
     updateResolution();
-    rafId = window.requestAnimationFrame(tick);
+    const intervalId = window.setInterval(sampleFps, 2000);
 
     return () => {
-      window.cancelAnimationFrame(rafId);
+      window.clearInterval(intervalId);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
       video.removeEventListener('resize', onLoadedMetadata);
       video.removeEventListener('playing', onPlaying);
       video.removeEventListener('pause', onEndedOrPause);
       video.removeEventListener('ended', onEndedOrPause);
+      video.removeEventListener('volumechange', onVolumeSync);
     };
-  }, [effectivePlaybackMode, activeSource, canViewContent, isMultiView, videoRef]);
+  }, [
+    effectivePlaybackMode,
+    activeSource,
+    canViewContent,
+    isMultiView,
+    isOledStageMode,
+    isStageUiVisible,
+    videoRef,
+  ]);
 
   function handleChangePlayerModeOverride(nextMode: PlayerModeOverride) {
     if (!activeSource) return;
@@ -636,6 +738,7 @@ export function PlayerSection({
       try {
         video.muted = false;
         await video.play();
+        setIsAutoplayMuted(false);
         onStatusChange(
           'ready',
           'Yayin otomatik baslatildi. Takilma olursa Yayini Yenile (R) veya yedek link deneyin.',
@@ -646,9 +749,10 @@ export function PlayerSection({
         try {
           video.muted = true;
           await video.play();
+          setIsAutoplayMuted(true);
           onStatusChange(
             'ready',
-            'Tarayici sesli autoplayi engelledi. Yayin sessiz baslatildi; sesi playerdan acabilirsiniz.',
+            'Tarayici sesli baslatmayi kisitladi. Ekrandaki "Sesi Acmak Icin Tiklayin" butonuna basabilirsiniz.',
           );
           onPlaybackReadyResetCycle(activeSource.id);
           return;
@@ -675,16 +779,75 @@ export function PlayerSection({
     );
   }
 
+  function handleUnmuteOverlayClick() {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = false;
+    if (video.volume === 0) {
+      video.volume = 1;
+    }
+    setIsAutoplayMuted(false);
+    void video.play().catch(() => undefined);
+    onStatusChange('ready', 'Yayin aktif.');
+  }
+
   const nextVariantIndex =
     activeVariantCount > 1 ? (activeVariantIndex + 1) % activeVariantCount : 0;
 
+  const shouldHideStageChrome =
+    isOledStageMode && !isStageUiVisible && playerState !== 'failed';
+
   return (
-    <section className="space-y-4 lg:h-full lg:min-h-0">
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/70 lg:flex lg:h-full lg:min-h-0 lg:flex-col">
-        <div className="flex shrink-0 flex-wrap items-center gap-2.5 border-b border-zinc-800 px-4 py-2.5">
-          <p className="text-sm text-zinc-300">
+    <section
+      className={
+        isOledStageMode
+          ? `fixed inset-0 z-50 flex flex-col bg-black ${
+              shouldHideStageChrome ? 'oled-hide-cursor' : ''
+            }`
+          : 'space-y-4 lg:h-full lg:min-h-0'
+      }
+    >
+      <div
+        className={
+          isOledStageMode
+            ? 'relative flex h-full w-full min-h-0 flex-col overflow-hidden bg-black'
+            : `overflow-hidden rounded-xl border lg:flex lg:h-full lg:min-h-0 lg:flex-col ${
+                isTvMode ? 'border-zinc-900 bg-black' : 'border-zinc-800 bg-zinc-950/90'
+              }`
+        }
+      >
+        {isOledStageMode && shouldHideStageChrome && (
+          <div
+            className="absolute inset-x-0 top-0 z-30 h-7 bg-transparent"
+            onMouseEnter={wakeStageUi}
+            onClick={wakeStageUi}
+            aria-hidden="true"
+          />
+        )}
+
+        <div
+          onMouseMove={isOledStageMode ? wakeStageUi : undefined}
+          className={
+            isOledStageMode
+              ? `absolute inset-x-0 top-0 z-30 flex flex-wrap items-center gap-2.5 border-b border-zinc-800/60 bg-black/85 px-5 py-3 backdrop-blur-sm transition-opacity duration-300 ${
+                  shouldHideStageChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
+                }`
+              : 'flex shrink-0 flex-wrap items-center gap-2.5 border-b border-zinc-800 px-4 py-2.5'
+          }
+        >
+          {isOledStageMode && (
+            <button
+              type="button"
+              onClick={onOpenChannelsFromStage}
+              className="rounded-md border border-cyan-400/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25"
+              title="Kanal listesini ac (Kumanda Sari Tus)"
+            >
+              ☰ Kanallar
+            </button>
+          )}
+          <p className={isTvMode ? 'text-base text-zinc-200' : 'text-sm text-zinc-300'}>
             Aktif Kaynak:{' '}
-            <span className="font-medium text-white">{activeSource?.name ?? 'Secilmedi'}</span>
+            <span className="font-semibold text-white">{activeSource?.name ?? 'Secilmedi'}</span>
           </p>
 
           {!isMultiView && canViewContent && activeSource && activeVariantCount > 1 && (
@@ -856,7 +1019,8 @@ export function PlayerSection({
           )}
 
           <div className="ml-auto flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
+            {!isOledStageMode && (
+              <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
               <button
                 type="button"
                 onClick={() => onChangeLeftPanelMode('closed')}
@@ -890,9 +1054,11 @@ export function PlayerSection({
               >
                 Otomatik
               </button>
-            </div>
+              </div>
+            )}
 
-            <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
+            {!isOledStageMode && (
+              <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
               <button
                 type="button"
                 onClick={() => onChangeMultiViewMode('single')}
@@ -926,7 +1092,8 @@ export function PlayerSection({
               >
                 4&apos;lu
               </button>
-            </div>
+              </div>
+            )}
 
             {tvPlayerControls.map((control, index) => {
               const isTvFocused =
@@ -1038,6 +1205,32 @@ export function PlayerSection({
                 );
               }
 
+              if (control.key === 'toggleOledStage') {
+                return (
+                  <button
+                    key={control.key}
+                    type="button"
+                    onClick={() => {
+                      onToggleOledStageMode();
+                      if (isTvMode) {
+                        onTvSelectPlayerControl(index);
+                      }
+                    }}
+                    disabled={!activeSource || !canViewContent}
+                    title="OLED piksel korumali tam sahne modu — 4 sn hareketsizlikte tum cubuklari ve imleci gizler (Kisayol: F veya Mavi Tus)"
+                    className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      isOledStageMode
+                        ? 'border-amber-400/70 bg-amber-400/15 text-amber-100 hover:border-amber-300'
+                        : 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200 hover:border-emerald-400'
+                    } ${
+                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-black' : ''
+                    }`}
+                  >
+                    {control.label}
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={control.key}
@@ -1058,7 +1251,7 @@ export function PlayerSection({
               );
             })}
 
-            {!isMultiView && browserSupportsPip && (
+            {!isMultiView && !isTvMode && browserSupportsPip && (
               <button
                 type="button"
                 onClick={() => void handleTogglePip()}
@@ -1080,7 +1273,7 @@ export function PlayerSection({
               </button>
             )}
 
-            {isAdmin && (
+            {isAdmin && !isTvMode && !isOledStageMode && (
               <button
                 type="button"
                 onClick={onToggleAutoOpenInNewTabOnFail}
@@ -1105,12 +1298,45 @@ export function PlayerSection({
 
         <div
           ref={playerContainerRef}
+          onDoubleClick={() => {
+            if (!isMultiView && activeSource?.enabled) {
+              onToggleOledStageMode();
+            }
+          }}
           className={
             isMultiView
-              ? 'w-full bg-black p-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto'
-              : 'aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
+              ? 'relative w-full bg-black p-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto'
+              : isOledStageMode
+              ? 'relative h-full w-full flex-1 min-h-0 bg-black'
+              : 'relative aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
           }
         >
+          {channelNumberOsd && (
+            <div className="pointer-events-none absolute right-6 top-16 z-40 rounded-xl border border-cyan-400/50 bg-black/90 px-5 py-2.5 text-lg font-semibold tracking-wide text-cyan-200 shadow-2xl">
+              {channelNumberOsd}
+            </div>
+          )}
+
+          {!isMultiView &&
+            canViewContent &&
+            activeSource?.enabled &&
+            effectivePlaybackMode === 'video' &&
+            isAutoplayMuted && (
+              <button
+                type="button"
+                onClick={handleUnmuteOverlayClick}
+                className="absolute bottom-16 left-6 z-30 flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-black/90 px-5 py-3 text-base font-semibold text-amber-200 shadow-2xl transition hover:scale-[1.02] hover:border-amber-300 hover:bg-amber-400 hover:text-zinc-950"
+              >
+                <span>🔇</span>
+                <span>Sesi Acmak Icin Tiklayin (OK)</span>
+              </button>
+            )}
+
+          {isOledStageMode && (isReconnecting || recoveryNotice || actionNotice) && (
+            <div className="pointer-events-none absolute bottom-6 right-6 z-30 rounded-lg border border-zinc-800 bg-black/85 px-4 py-2 text-sm text-cyan-200">
+              {recoveryNotice || actionNotice}
+            </div>
+          )}
           {!canViewContent ? (
             <div className="flex h-full items-center justify-center px-4 text-center text-sm text-zinc-400">
               Yayinlari gormek icin izinli e-posta ile giris yapmalisin.
@@ -1219,7 +1445,7 @@ export function PlayerSection({
           </div>
         )}
 
-        {!isMultiView && (
+        {!isMultiView && !isOledStageMode && (
           <div className="shrink-0 border-t border-zinc-800 px-4 py-2.5">
             <p
               className={`text-sm ${

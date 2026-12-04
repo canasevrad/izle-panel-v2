@@ -40,6 +40,7 @@ import type {
   TvPlayerControl,
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
+import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
   AUTO_SWITCH_MIN_SOURCE_WAIT_MS,
   buildReorderedList,
@@ -90,6 +91,7 @@ export default function App() {
   const [multiViewMode, setMultiViewMode] = useState<MultiViewMode>('single');
   const [multiViewSourceIds, setMultiViewSourceIds] = useState<string[]>([]);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isOledStageMode, setIsOledStageMode] = useState(false);
 
   const isLeftPanelAuto = leftPanelMode === 'auto';
 
@@ -110,6 +112,8 @@ export default function App() {
   const activeSourceIdRef = useRef(activeSourceId);
   const playerStateRef = useRef<PlayerState>(playerState);
   const lastDragPreviewAtRef = useRef(0);
+  const committedSourceIdRef = useRef('');
+  const previousWatchedSourceIdRef = useRef('');
 
   sourcesRef.current = sources;
   hasSourceAccessRef.current = hasSourceAccess;
@@ -268,6 +272,31 @@ export default function App() {
     setIsLeftPanelOpen(true);
   }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer]);
 
+  const closeLeftPanel = useCallback(() => {
+    clearLeftPanelOpenTimer();
+    clearLeftPanelCloseTimer();
+    setLeftPanelMode('closed');
+    setIsLeftPanelOpen(false);
+  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer]);
+
+  const toggleLeftPanel = useCallback(() => {
+    clearLeftPanelOpenTimer();
+    clearLeftPanelCloseTimer();
+    setIsLeftPanelOpen((prev) => {
+      const next = !prev;
+      setLeftPanelMode(next ? 'open' : 'closed');
+      return next;
+    });
+  }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer]);
+
+  const toggleOledStageMode = useCallback(() => {
+    setIsOledStageMode((prev) => !prev);
+  }, []);
+
+  const exitOledStageMode = useCallback(() => {
+    setIsOledStageMode(false);
+  }, []);
+
   useEffect(() => {
     clearLeftPanelOpenTimer();
     clearLeftPanelCloseTimer();
@@ -293,11 +322,13 @@ export default function App() {
 
   useEffect(() => {
     if (isAdmin && !wasAdminRef.current) {
-      setSelectedCategoryFilter('sports');
+      if (!loadLastWatchedState(favoriteScope)) {
+        setSelectedCategoryFilter('sports');
+      }
       setShowSourceList(true);
     }
     wasAdminRef.current = isAdmin;
-  }, [isAdmin]);
+  }, [isAdmin, favoriteScope]);
 
   useEffect(() => {
     if (
@@ -350,6 +381,12 @@ export default function App() {
     () => visibleSources.filter((source) => source.enabled),
     [visibleSources],
   );
+
+  useEffect(() => {
+    if (isMultiView && isOledStageMode) {
+      setIsOledStageMode(false);
+    }
+  }, [isMultiView, isOledStageMode]);
 
   useEffect(() => {
     if (!isMultiView) return;
@@ -435,6 +472,14 @@ export default function App() {
       },
       { key: 'previousSource', label: 'Onceki Kaynak' },
       { key: 'nextSource', label: 'Sonraki Kaynak' },
+      ...(!isMultiView
+        ? [
+            {
+              key: 'toggleOledStage' as const,
+              label: isOledStageMode ? '✕ Sahneyi Kapat' : 'OLED Sahne',
+            },
+          ]
+        : []),
       {
         key: 'toggleFullscreen',
         label: isFullscreen ? 'Tam Ekrandan Cik' : 'Tam Ekran',
@@ -455,6 +500,7 @@ export default function App() {
     isMultiView,
     activeVariantUrls.length,
     safeActiveVariantIndex,
+    isOledStageMode,
   ]);
 
   const reloadActiveSource = useCallback(() => {
@@ -641,6 +687,26 @@ export default function App() {
     [activeSourceId, enabledVisibleSources],
   );
 
+  useEffect(() => {
+    if (!activeSourceId) return;
+    if (!accessibleSources.some((item) => item.id === activeSourceId && item.enabled)) return;
+    if (committedSourceIdRef.current && committedSourceIdRef.current !== activeSourceId) {
+      previousWatchedSourceIdRef.current = committedSourceIdRef.current;
+    }
+    committedSourceIdRef.current = activeSourceId;
+  }, [activeSourceId, accessibleSources]);
+
+  const zapToPreviousChannel = useCallback(() => {
+    const prevId = previousWatchedSourceIdRef.current;
+    if (!prevId || prevId === activeSourceId) return;
+    const target = accessibleSources.find((item) => item.id === prevId && item.enabled);
+    if (!target) return;
+    if (!visibleSources.some((item) => item.id === target.id)) {
+      setSelectedCategoryFilter('all');
+    }
+    selectSourceBase(target.id);
+  }, [accessibleSources, activeSourceId, selectSourceBase, visibleSources]);
+
   const {
     isTvMode,
     toggleTvMode,
@@ -652,10 +718,16 @@ export default function App() {
     setTvCategoryIndex,
     tvPlayerControlIndex,
     setTvPlayerControlIndex,
+    channelNumberOsd,
   } = useTvNavigation({
     canViewContent,
     isLeftPanelOpen,
     openLeftPanel,
+    toggleLeftPanel,
+    closeLeftPanel,
+    isOledStageMode,
+    toggleOledStageMode,
+    exitOledStageMode,
     showSourceList,
     setShowSourceList,
     activeSourceId,
@@ -667,6 +739,7 @@ export default function App() {
     playbackMode,
     videoRef,
     onSelectSource: selectSourceBase,
+    onZapPreviousChannel: zapToPreviousChannel,
     onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
     onCycleVariant: cycleActiveVariant,
     onReloadSource: reloadActiveSource,
@@ -697,6 +770,16 @@ export default function App() {
     },
     [activeSourceId, isTvMode, selectSourceBase, setFocusedSourceId],
   );
+
+  const handleOpenChannelsFromStage = useCallback(() => {
+    setIsOledStageMode(false);
+    setLeftPanelMode('open');
+    openLeftPanel();
+    setShowSourceList(true);
+    if (isTvMode) {
+      setTvFocusArea('sources');
+    }
+  }, [isTvMode, openLeftPanel, setTvFocusArea]);
 
   const handleSelectSourceVariant = useCallback(
     (sourceId: string, variantIdx: number) => {
@@ -914,8 +997,44 @@ export default function App() {
       if (!isMounted) return;
       setIsLoadingSources(true);
 
+      const applyRestoredChannel = (loadedList: StreamSource[], scope: string, adminFlag: boolean) => {
+        const saved = loadLastWatchedState(scope);
+        if (!saved?.sourceId) return;
+        const accessible = adminFlag
+          ? loadedList
+          : loadedList.filter(
+              (item) =>
+                item.enabled &&
+                item.category !== 'film' &&
+                item.category !== 'music' &&
+                item.category !== 'hidden',
+            );
+        const matched = accessible.find((item) => item.id === saved.sourceId && item.enabled);
+        if (!matched) return;
+
+        if (saved.category === 'all') {
+          setSelectedCategoryFilter('all');
+        } else if (
+          saved.category === 'favorites' &&
+          loadFavoriteIds(scope).includes(matched.id)
+        ) {
+          setSelectedCategoryFilter('favorites');
+        } else {
+          setSelectedCategoryFilter(matched.category);
+        }
+
+        prevActiveSourceIdRef.current = matched.id;
+        committedSourceIdRef.current = matched.id;
+        triedInCycleRef.current = new Set([matched.id]);
+        triedVariantsInSourceRef.current = new Set([0]);
+        setActiveVariantIndex(0);
+        setActiveSourceId(matched.id);
+      };
+
       if (!supabase) {
-        setSources(getLocalSources());
+        const localList = getLocalSources();
+        setSources(localList);
+        applyRestoredChannel(localList, 'local', true);
         setStorageMode('local');
         setHasSourceAccess(true);
         setIsLoadingSources(false);
@@ -952,6 +1071,7 @@ export default function App() {
       }
 
       setSources(result.sources);
+      applyRestoredChannel(result.sources, authUserEmail, isAdminEmail(authUserEmail));
       setHasSourceAccess(true);
       setShowSourceList(true);
       setPlayerState('idle');
@@ -970,6 +1090,22 @@ export default function App() {
     if (isLoadingSources || storageMode !== 'local') return;
     saveLocalSources(sources);
   }, [sources, storageMode, isLoadingSources]);
+
+  useEffect(() => {
+    if (isLoadingSources || !canViewContent || !activeSourceId) return;
+    if (!accessibleSources.some((item) => item.id === activeSourceId && item.enabled)) return;
+    saveLastWatchedState(favoriteScope, {
+      sourceId: activeSourceId,
+      category: selectedCategoryFilter,
+    });
+  }, [
+    activeSourceId,
+    selectedCategoryFilter,
+    canViewContent,
+    isLoadingSources,
+    accessibleSources,
+    favoriteScope,
+  ]);
 
   useEffect(() => {
     const isFilteringBySearchOrDisabled =
@@ -1564,7 +1700,7 @@ export default function App() {
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
+    <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
       {!isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
@@ -1804,6 +1940,10 @@ export default function App() {
           onReloadActiveSource={reloadActiveSource}
           onPreviousSource={switchToPreviousSource}
           onNextSource={switchToNextSource}
+          isOledStageMode={isOledStageMode}
+          onToggleOledStageMode={toggleOledStageMode}
+          onOpenChannelsFromStage={handleOpenChannelsFromStage}
+          channelNumberOsd={channelNumberOsd}
           onToggleFullscreen={() => void toggleFullscreen()}
           onOpenActiveSourceInNewTab={openActiveSourceInNewTab}
           playerState={playerState}
