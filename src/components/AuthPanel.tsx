@@ -1,7 +1,15 @@
 import { FormEvent, useState } from 'react';
+import type { TvPairingReceiverController } from '../hooks/useTvPairing';
 import { loginWithEmailPassword } from '../lib/supabase';
 import type { StorageMode } from '../types/stream';
+import {
+  clearPairingVault,
+  formatPairingCodeDisplay,
+  savePairingVaultCredential,
+} from '../utils/tvPairingCrypto';
 import { PasswordChangeBox } from './PasswordChangeBox';
+import { TvCodeApproverBox } from './TvCodeApproverBox';
+import { TvCodeReceiverCard } from './TvCodeReceiverCard';
 
 type AuthPanelProps = {
   storageMode: StorageMode;
@@ -10,6 +18,9 @@ type AuthPanelProps = {
   authUserEmail: string;
   isAdmin: boolean;
   isViewerOnlyMode: boolean;
+  tvPairingReceiver: TvPairingReceiverController;
+  initialPairCodeFromUrl: string;
+  onClearUrlPairCode: () => void;
   onLoginSuccess: (email: string) => Promise<void>;
   onLogout: () => Promise<void>;
 };
@@ -21,6 +32,9 @@ export function AuthPanel({
   authUserEmail,
   isAdmin,
   isViewerOnlyMode,
+  tvPairingReceiver,
+  initialPairCodeFromUrl,
+  onClearUrlPairCode,
   onLoginSuccess,
   onLogout,
 }: AuthPanelProps) {
@@ -32,7 +46,9 @@ export function AuthPanel({
   const [viewerAuthMessage, setViewerAuthMessage] = useState('');
   const [isAdminAuthSubmitting, setIsAdminAuthSubmitting] = useState(false);
   const [isViewerAuthSubmitting, setIsViewerAuthSubmitting] = useState(false);
-  const [showAdminLoginPanel, setShowAdminLoginPanel] = useState(false);
+  const [showAdminLoginPanel, setShowAdminLoginPanel] = useState<boolean>(() =>
+    Boolean(initialPairCodeFromUrl),
+  );
   const [showViewerLoginPanel, setShowViewerLoginPanel] = useState(false);
   const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [showViewerPassword, setShowViewerPassword] = useState(false);
@@ -45,14 +61,16 @@ export function AuthPanel({
       return;
     }
 
+    const submittedPassword = adminAuthPassword;
     setIsAdminAuthSubmitting(true);
     setViewerAuthMessage('');
 
-    const result = await loginWithEmailPassword(adminAuthEmail, adminAuthPassword);
+    const result = await loginWithEmailPassword(adminAuthEmail, submittedPassword);
 
     setIsAdminAuthSubmitting(false);
     setAdminAuthMessage(result.message);
     if (result.ok) {
+      await savePairingVaultCredential(result.email, submittedPassword);
       await onLoginSuccess(result.email);
       setAdminAuthPassword('');
     }
@@ -60,20 +78,23 @@ export function AuthPanel({
 
   async function handleViewerLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const submittedPassword = viewerAuthPassword;
     setIsViewerAuthSubmitting(true);
     setAdminAuthMessage('');
 
-    const result = await loginWithEmailPassword(viewerAuthEmail, viewerAuthPassword);
+    const result = await loginWithEmailPassword(viewerAuthEmail, submittedPassword);
 
     setIsViewerAuthSubmitting(false);
     setViewerAuthMessage(result.message);
     if (result.ok) {
+      await savePairingVaultCredential(result.email, submittedPassword);
       await onLoginSuccess(result.email);
       setViewerAuthPassword('');
     }
   }
 
   async function handleLogoutClick() {
+    clearPairingVault();
     await onLogout();
     setAdminAuthMessage('Cikis yapildi.');
     setViewerAuthMessage('Cikis yapildi.');
@@ -92,7 +113,15 @@ export function AuthPanel({
             Cikis Yap
           </button>
         </div>
-        <PasswordChangeBox accent="amber" />
+        <div className="flex flex-wrap items-start gap-2 pt-0.5">
+          <TvCodeApproverBox
+            authUserEmail={authUserEmail}
+            accent="amber"
+            initialCodeFromUrl={initialPairCodeFromUrl}
+            onClearUrlCode={onClearUrlPairCode}
+          />
+          <PasswordChangeBox accent="amber" userEmail={authUserEmail} />
+        </div>
       </div>
     );
   }
@@ -112,13 +141,21 @@ export function AuthPanel({
             Cikis Yap
           </button>
         </div>
-        <PasswordChangeBox accent="cyan" />
+        <div className="space-y-2 pt-0.5">
+          <TvCodeApproverBox
+            authUserEmail={authUserEmail}
+            accent="cyan"
+            initialCodeFromUrl={initialPairCodeFromUrl}
+            onClearUrlCode={onClearUrlPairCode}
+          />
+          <PasswordChangeBox accent="cyan" userEmail={authUserEmail} />
+        </div>
       </div>
     );
   }
 
   return (
-    <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
+    <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/70 p-3">
       {!hasCloudConfigured && (
         <p className="text-xs text-amber-300">
           Supabase baglantisi kapali. VITE_SUPABASE_URL ve VITE_SUPABASE_ANON_KEY olmadan giris acilmaz.
@@ -128,6 +165,17 @@ export function AuthPanel({
         <p className="text-xs text-amber-300">
           VITE_ADMIN_EMAIL ayari yok. Env degiskenini tanimlamalisin.
         </p>
+      )}
+
+      {hasCloudConfigured && initialPairCodeFromUrl && !authUserEmail && (
+        <div className="rounded-lg border border-emerald-500/50 bg-emerald-500/10 p-2.5 text-xs text-emerald-100">
+          📺 TV Kodu Algilandi (<strong>{formatPairingCodeDisplay(initialPairCodeFromUrl)}</strong>
+          ). Once bu telefonda hesabiniza giris yapin; ardindan tek dokunusla TV acilacaktir.
+        </div>
+      )}
+
+      {hasCloudConfigured && !initialPairCodeFromUrl && !authUserEmail && (
+        <TvCodeReceiverCard receiver={tvPairingReceiver} variant="compact" />
       )}
 
       <div className="rounded-lg border border-cyan-500/40 bg-cyan-500/5 p-2">
@@ -144,6 +192,8 @@ export function AuthPanel({
           <div className="mt-2 space-y-2">
             <form onSubmit={handleAdminLogin} className="space-y-2">
               <input
+                type="email"
+                autoComplete="username"
                 value={adminAuthEmail}
                 onChange={(event) => setAdminAuthEmail(event.target.value)}
                 placeholder="Yonetici e-posta"
@@ -152,6 +202,7 @@ export function AuthPanel({
               />
               <input
                 type={showAdminPassword ? 'text' : 'password'}
+                autoComplete="current-password"
                 value={adminAuthPassword}
                 onChange={(event) => setAdminAuthPassword(event.target.value)}
                 placeholder="Sifre"
@@ -206,6 +257,8 @@ export function AuthPanel({
             ) : (
               <form onSubmit={handleViewerLogin} className="space-y-2">
                 <input
+                  type="email"
+                  autoComplete="username"
                   value={viewerAuthEmail}
                   onChange={(event) => setViewerAuthEmail(event.target.value)}
                   placeholder="Izleyici e-posta"
@@ -214,6 +267,7 @@ export function AuthPanel({
                 />
                 <input
                   type={showViewerPassword ? 'text' : 'password'}
+                  autoComplete="current-password"
                   value={viewerAuthPassword}
                   onChange={(event) => setViewerAuthPassword(event.target.value)}
                   placeholder="Sifre"

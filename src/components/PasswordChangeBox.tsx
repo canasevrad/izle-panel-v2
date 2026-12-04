@@ -1,11 +1,13 @@
 import { FormEvent, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import { savePairingVaultCredential } from '../utils/tvPairingCrypto';
 
 type PasswordChangeBoxProps = {
   accent?: 'cyan' | 'amber';
+  userEmail?: string;
 };
 
-export function PasswordChangeBox({ accent = 'cyan' }: PasswordChangeBoxProps) {
+export function PasswordChangeBox({ accent = 'cyan', userEmail = '' }: PasswordChangeBoxProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -42,6 +44,10 @@ export function PasswordChangeBox({ accent = 'cyan' }: PasswordChangeBoxProps) {
     if (error) {
       setStatusMessage(`Sifre degistirilemedi: ${error.message}`);
       return;
+    }
+
+    if (userEmail) {
+      await savePairingVaultCredential(userEmail, trimmed);
     }
 
     setIsSuccess(true);

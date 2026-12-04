@@ -235,6 +235,109 @@ export async function signOutCloudSession(): Promise<void> {
   await supabase.auth.signOut();
 }
 
+export async function mintIndependentTvSession(
+  email: string,
+  password: string,
+): Promise<{
+  ok: boolean;
+  accessToken: string;
+  refreshToken: string;
+  email: string;
+  errorMessage: string | null;
+}> {
+  if (!hasCloudConfigured || !SUPABASE_URL || !SUPABASE_ANON_KEY) {
+    return {
+      ok: false,
+      accessToken: '',
+      refreshToken: '',
+      email: '',
+      errorMessage: 'Supabase baglantisi yapilandirilmamis.',
+    };
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const trimmedPassword = password.trim();
+  if (!normalizedEmail || !trimmedPassword) {
+    return {
+      ok: false,
+      accessToken: '',
+      refreshToken: '',
+      email: normalizedEmail,
+      errorMessage: 'Onay icin hesap sifresi gerekli.',
+    };
+  }
+
+  // Telefonun kendi oturumunu (localStorage ve refresh_token zincirini) hic etkilemeden
+  // yalnizca TV icin tamamen bagimsiz bir Supabase oturumu (session_id) uretir.
+  const isolatedMemoryStorage = {
+    getItem: () => null,
+    setItem: () => undefined,
+    removeItem: () => undefined,
+  };
+
+  const ephemeralClient = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+      storageKey: `izle-ephemeral-tv-mint-${Date.now()}`,
+      storage: isolatedMemoryStorage,
+    },
+  });
+
+  const { data, error } = await ephemeralClient.auth.signInWithPassword({
+    email: normalizedEmail,
+    password: trimmedPassword,
+  });
+
+  if (error || !data.session?.access_token || !data.session?.refresh_token) {
+    return {
+      ok: false,
+      accessToken: '',
+      refreshToken: '',
+      email: normalizedEmail,
+      errorMessage: error?.message ?? 'TV icin bagimsiz oturum uretilemedi.',
+    };
+  }
+
+  return {
+    ok: true,
+    accessToken: data.session.access_token,
+    refreshToken: data.session.refresh_token,
+    email: normalizedEmail,
+    errorMessage: null,
+  };
+}
+
+export async function applyPairedTvSession(
+  accessToken: string,
+  refreshToken: string,
+): Promise<{ ok: boolean; email: string; errorMessage: string | null }> {
+  if (!supabase) {
+    return { ok: false, email: '', errorMessage: 'Supabase baglantisi yok.' };
+  }
+
+  const { data, error } = await supabase.auth.setSession({
+    access_token: accessToken,
+    refresh_token: refreshToken,
+  });
+
+  const resolvedEmail = data.session?.user?.email?.trim().toLowerCase() ?? '';
+  if (error || !resolvedEmail) {
+    return {
+      ok: false,
+      email: '',
+      errorMessage: error?.message ?? 'TV oturumu etkinlestirilemedi.',
+    };
+  }
+
+  return {
+    ok: true,
+    email: resolvedEmail,
+    errorMessage: null,
+  };
+}
+
 export type FetchCloudSourcesResult = {
   sources: StreamSource[];
   supportsCloudOrdering: boolean;

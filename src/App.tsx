@@ -12,6 +12,11 @@ import {
 } from './hooks/useRealtimeSourcesSync';
 import { useSourceHealthScanner } from './hooks/useSourceHealthScanner';
 import { useTvNavigation } from './hooks/useTvNavigation';
+import {
+  clearUrlPairingCodeParam,
+  readUrlPairingCode,
+  useTvPairingReceiver,
+} from './hooks/useTvPairing';
 import { useTvRemoteCast } from './hooks/useTvRemoteCast';
 import {
   ADMIN_EMAIL,
@@ -83,6 +88,9 @@ export default function App() {
   const [hasSourceAccess, setHasSourceAccess] = useState(!hasCloudConfigured);
 
   const [authUserEmail, setAuthUserEmail] = useState('');
+  const [initialPairCodeFromUrl, setInitialPairCodeFromUrl] = useState<string>(() =>
+    readUrlPairingCode(),
+  );
   const [viewerEmails, setViewerEmails] = useState<string[]>([]);
   const [isLoadingViewers, setIsLoadingViewers] = useState(false);
   const [accessLogs, setAccessLogs] = useState<AccessLogRecord[]>([]);
@@ -1479,12 +1487,27 @@ export default function App() {
     return true;
   }
 
-  async function handleLoginSuccess(email: string) {
-    await insertAccessLog('login', email);
-    if (isAdminEmail(email)) {
-      await loadAccessLogs();
-    }
-  }
+  const handleLoginSuccess = useCallback(
+    async (email: string) => {
+      await insertAccessLog('login', email);
+      if (isAdminEmail(email)) {
+        await loadAccessLogs();
+      }
+    },
+    [loadAccessLogs],
+  );
+
+  const handleClearUrlPairCode = useCallback(() => {
+    setInitialPairCodeFromUrl('');
+    clearUrlPairingCodeParam();
+  }, []);
+
+  const tvPairingReceiver = useTvPairingReceiver({
+    storageMode,
+    authUserEmail,
+    isTvMode,
+    onLoginSuccess: handleLoginSuccess,
+  });
 
   async function handleLogout() {
     if (storageMode === 'cloud' && authUserEmail) {
@@ -1925,6 +1948,9 @@ export default function App() {
               authUserEmail={authUserEmail}
               isAdmin={isAdmin}
               isViewerOnlyMode={isViewerOnlyMode}
+              tvPairingReceiver={tvPairingReceiver}
+              initialPairCodeFromUrl={initialPairCodeFromUrl}
+              onClearUrlPairCode={handleClearUrlPairCode}
               onLoginSuccess={handleLoginSuccess}
               onLogout={handleLogout}
             />
@@ -2071,6 +2097,9 @@ export default function App() {
           iframeKey={iframeKey}
           reloadNonce={reloadNonce}
           canViewContent={canViewContent}
+          hasCloudConfigured={hasCloudConfigured}
+          isAuthenticated={Boolean(authUserEmail)}
+          tvPairingReceiver={tvPairingReceiver}
           isAdmin={isAdmin}
           isTvMode={isTvMode}
           tvFocusArea={tvFocusArea}

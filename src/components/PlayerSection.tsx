@@ -32,7 +32,9 @@ import {
   type QualitySelectionValue,
   type QualityStateSnapshot,
 } from '../utils/streamPlayerEngine';
+import type { TvPairingReceiverController } from '../hooks/useTvPairing';
 import { MultiViewPlayerTile } from './MultiViewPlayerTile';
+import { TvCodeReceiverCard } from './TvCodeReceiverCard';
 
 type PlayerSectionProps = {
   activeSource: StreamSource | null;
@@ -43,6 +45,9 @@ type PlayerSectionProps = {
   iframeKey: number;
   reloadNonce: number;
   canViewContent: boolean;
+  hasCloudConfigured: boolean;
+  isAuthenticated: boolean;
+  tvPairingReceiver: TvPairingReceiverController;
   isAdmin: boolean;
   isTvMode: boolean;
   tvFocusArea: TvFocusArea;
@@ -90,6 +95,9 @@ export function PlayerSection({
   iframeKey,
   reloadNonce,
   canViewContent,
+  hasCloudConfigured,
+  isAuthenticated,
+  tvPairingReceiver,
   isAdmin,
   isTvMode,
   tvFocusArea,
@@ -1353,9 +1361,13 @@ export function PlayerSection({
             </div>
           )}
           {!canViewContent ? (
-            <div className="flex h-full items-center justify-center px-4 text-center text-sm text-zinc-400">
-              Yayinlari gormek icin izinli e-posta ile giris yapmalisin.
-            </div>
+            hasCloudConfigured && !isAuthenticated ? (
+              <TvCodeReceiverCard receiver={tvPairingReceiver} variant="hero" />
+            ) : (
+              <div className="flex h-full items-center justify-center px-4 text-center text-sm text-zinc-400">
+                Bu hesapla izleme izni yok veya giris bekleniyor.
+              </div>
+            )
           ) : isMultiView ? (
             <div
               className={`grid gap-3 ${
