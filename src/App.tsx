@@ -4,6 +4,11 @@ import { AuthPanel } from './components/AuthPanel';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
 import { SourceManagementPanels } from './components/SourceManagementPanels';
+import {
+  areSourceListsEqual,
+  describeSourceDiff,
+  useRealtimeSourcesSync,
+} from './hooks/useRealtimeSourcesSync';
 import { useSourceHealthScanner } from './hooks/useSourceHealthScanner';
 import { useTvNavigation } from './hooks/useTvNavigation';
 import {
@@ -19,6 +24,8 @@ import {
   signOutCloudSession,
   supabase,
   updateCloudSource,
+  type FetchCloudSourcesResult,
+  type RealtimeSyncKind,
 } from './lib/supabase';
 import type {
   AccessLogRecord,
@@ -98,6 +105,16 @@ export default function App() {
   const wasAdminRef = useRef(false);
   const leftPanelCloseTimerRef = useRef<number | null>(null);
   const leftPanelOpenTimerRef = useRef<number | null>(null);
+  const sourcesRef = useRef<StreamSource[]>(sources);
+  const hasSourceAccessRef = useRef(hasSourceAccess);
+  const activeSourceIdRef = useRef(activeSourceId);
+  const playerStateRef = useRef<PlayerState>(playerState);
+  const lastDragPreviewAtRef = useRef(0);
+
+  sourcesRef.current = sources;
+  hasSourceAccessRef.current = hasSourceAccess;
+  activeSourceIdRef.current = activeSourceId;
+  playerStateRef.current = playerState;
 
   const handleStatusMessage = useCallback((state: PlayerState, message: string) => {
     setPlayerState(state);
@@ -815,6 +832,81 @@ export default function App() {
     void loadAccessLogs();
   }, [storageMode, isAdmin, loadAccessLogs]);
 
+  const handleApplyCloudSync = useCallback(
+    (result: FetchCloudSourcesResult, kind: RealtimeSyncKind): string | null => {
+      if (Date.now() - lastDragPreviewAtRef.current < 3000) {
+        return null;
+      }
+
+      setSupportsCloudOrdering(result.supportsCloudOrdering);
+
+      if (result.errorMessage) {
+        if (result.isPermissionError && hasSourceAccessRef.current) {
+          setSources([]);
+          setHasSourceAccess(false);
+          setPlayerState('failed');
+          setPlayerMessage('Bu hesapla izleme izni yok. Admin seni izin listesine eklemeli.');
+          return 'Izleme izni guncellendi.';
+        }
+        return null;
+      }
+
+      if (!hasSourceAccessRef.current) {
+        setSources(result.sources);
+        setHasSourceAccess(true);
+        setShowSourceList(true);
+        setPlayerState('idle');
+        setPlayerMessage('Izleme izni tanimlandi. Kaynaklar buluttan yuklendi.');
+        return 'Canli senkron: Izleme izni aktiflesti.';
+      }
+
+      const currentSources = sourcesRef.current;
+      if (areSourceListsEqual(currentSources, result.sources)) {
+        return null;
+      }
+
+      const currentActiveId = activeSourceIdRef.current;
+      if (currentActiveId && playerStateRef.current === 'failed') {
+        const prevActive = currentSources.find((item) => item.id === currentActiveId);
+        const nextActive = result.sources.find((item) => item.id === currentActiveId);
+        if (prevActive && nextActive && nextActive.enabled) {
+          const prevUrls = prevActive.urls?.length ? prevActive.urls : [prevActive.url];
+          const nextUrls = nextActive.urls?.length ? nextActive.urls : [nextActive.url];
+          let freshIdx = nextUrls.findIndex(
+            (u, idx) => u !== prevUrls[idx] && !prevUrls.includes(u),
+          );
+          if (freshIdx === -1) {
+            freshIdx = nextUrls.findIndex((u, idx) => u !== prevUrls[idx]);
+          }
+          if (freshIdx >= 0) {
+            triedInCycleRef.current = new Set([nextActive.id]);
+            triedVariantsInSourceRef.current = new Set([freshIdx]);
+            failedAutoOpenAttemptRef.current = '';
+            sourceLoadStartedAtRef.current = Date.now();
+            if (freshIdx === activeVariantIndexRef.current) {
+              setReloadNonce((prev) => prev + 1);
+            } else {
+              setActiveVariantIndex(freshIdx);
+            }
+          }
+        }
+      }
+
+      const summary = describeSourceDiff(currentSources, result.sources);
+      setSources(result.sources);
+      return kind === 'viewers' ? null : summary;
+    },
+    [],
+  );
+
+  const { realtimeStatus, syncBanner } = useRealtimeSourcesSync({
+    storageMode,
+    authUserEmail,
+    isAdmin,
+    onApplyCloudSync: handleApplyCloudSync,
+    onSyncViewersForAdmin: loadViewerEmails,
+  });
+
   useEffect(() => {
     let isMounted = true;
 
@@ -906,6 +998,16 @@ export default function App() {
   const activeSourceName = activeSource?.name ?? '';
   const activeSourceEnabled = activeSource?.enabled ?? false;
   const hasActiveSource = Boolean(activeSource);
+  const activeDisplayMetaRef = useRef({
+    name: activeSourceName,
+    variantCount: activeVariantUrls.length,
+    variantIndex: safeActiveVariantIndex,
+  });
+  activeDisplayMetaRef.current = {
+    name: activeSourceName,
+    variantCount: activeVariantUrls.length,
+    variantIndex: safeActiveVariantIndex,
+  };
 
   useEffect(() => {
     if (isMultiView) {
@@ -940,15 +1042,16 @@ export default function App() {
       return;
     }
 
+    const meta = activeDisplayMetaRef.current;
     const variantSuffix =
-      activeVariantUrls.length > 1 ? ` (${getSourceVariantLabel(safeActiveVariantIndex)})` : '';
+      meta.variantCount > 1 ? ` (${getSourceVariantLabel(meta.variantIndex)})` : '';
 
     setPlayerState('loading');
     sourceLoadStartedAtRef.current = Date.now();
     setPlayerMessage(
       playbackMode === 'video'
-        ? `${activeSourceName}${variantSuffix} dahili oynaticida aciliyor...`
-        : `${activeSourceName}${variantSuffix} iframe baglantisi aciliyor...`,
+        ? `${meta.name}${variantSuffix} dahili oynaticida aciliyor...`
+        : `${meta.name}${variantSuffix} iframe baglantisi aciliyor...`,
     );
 
     if (playbackMode === 'iframe') {
@@ -958,10 +1061,7 @@ export default function App() {
     hasActiveSource,
     activeSourceId,
     activeSourceUrl,
-    activeSourceName,
     activeSourceEnabled,
-    activeVariantUrls.length,
-    safeActiveVariantIndex,
     playbackMode,
     isMultiView,
   ]);
@@ -1400,10 +1500,12 @@ export default function App() {
   }
 
   function handleReorderPreview(fromId: string, toId: string) {
+    lastDragPreviewAtRef.current = Date.now();
     setSources((prev) => buildReorderedList(prev, fromId, toId));
   }
 
   function handleReorderDrop(fromId: string, toId: string) {
+    lastDragPreviewAtRef.current = 0;
     if (selectedCategoryFilter !== 'all' || statusFilter !== 'all' || searchQuery.trim()) {
       return;
     }
@@ -1498,9 +1600,38 @@ export default function App() {
                 <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-300">
                   İzle Panel
                 </p>
-                <span className="text-[11px] text-zinc-500">
-                  {storageMode === 'cloud' ? 'Bulut (Ortak Liste)' : 'Lokal (Bu Cihaz)'}
-                </span>
+                <div className="flex items-center gap-2">
+                  {storageMode === 'cloud' && authUserEmail && (
+                    <span
+                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                        realtimeStatus === 'connected'
+                          ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
+                          : realtimeStatus === 'connecting'
+                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                          : 'border-zinc-700 bg-zinc-800/80 text-zinc-400'
+                      }`}
+                      title="Degisiklikler sayfayi yenilemeden (F5 yapmadan) tum cihazlara anlik yansir"
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 rounded-full ${
+                          realtimeStatus === 'connected'
+                            ? 'animate-pulse bg-emerald-400'
+                            : realtimeStatus === 'connecting'
+                            ? 'animate-pulse bg-amber-400'
+                            : 'bg-zinc-500'
+                        }`}
+                      />
+                      {realtimeStatus === 'connected'
+                        ? 'Canli Senkron'
+                        : realtimeStatus === 'connecting'
+                        ? 'Baglaniyor...'
+                        : 'Oto Senkron'}
+                    </span>
+                  )}
+                  <span className="text-[11px] text-zinc-500">
+                    {storageMode === 'cloud' ? 'Bulut' : 'Lokal'}
+                  </span>
+                </div>
               </div>
               <h1 className="mt-1 text-lg font-semibold tracking-tight text-zinc-100">
                 Kaynak Yonetimi ve Hizli Gecis
@@ -1508,6 +1639,11 @@ export default function App() {
               {isViewerOnlyMode && (
                 <p className="mt-0.5 text-xs text-zinc-400">
                   Kategori secip kanallari ac, kumandadan hizli gecis yap.
+                </p>
+              )}
+              {syncBanner && (
+                <p className="mt-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-200">
+                  ↻ {syncBanner}
                 </p>
               )}
             </div>

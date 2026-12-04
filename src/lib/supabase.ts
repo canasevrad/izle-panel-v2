@@ -1,4 +1,4 @@
-import { createClient } from '@supabase/supabase-js';
+import { createClient, type RealtimeChannel } from '@supabase/supabase-js';
 import type {
   AccessLogEventType,
   AccessLogRecord,
@@ -43,6 +43,153 @@ export const supabase = hasCloudConfigured
       },
     })
   : null;
+
+const CLIENT_INSTANCE_ID =
+  typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `client-${Math.random().toString(36).slice(2)}`;
+
+export type RealtimeSyncKind = 'sources' | 'viewers';
+
+export type RealtimeConnectionState = 'disconnected' | 'connecting' | 'connected';
+
+type RealtimeSyncPayload = {
+  kind: RealtimeSyncKind;
+  action: string;
+  clientId: string;
+  ts: number;
+};
+
+const BROADCAST_CHANNEL_NAME = `izle-sync-broadcast:${SUPABASE_TABLE}`;
+const BROADCAST_EVENT_NAME = 'izle_sync';
+
+let sharedBroadcastChannel: RealtimeChannel | null = null;
+let isSharedBroadcastReady = false;
+
+export function notifyRealtimeSync(kind: RealtimeSyncKind, action: string): void {
+  if (!supabase) return;
+
+  const payload: RealtimeSyncPayload = {
+    kind,
+    action,
+    clientId: CLIENT_INSTANCE_ID,
+    ts: Date.now(),
+  };
+
+  if (sharedBroadcastChannel && isSharedBroadcastReady) {
+    void sharedBroadcastChannel.send({
+      type: 'broadcast',
+      event: BROADCAST_EVENT_NAME,
+      payload,
+    });
+    return;
+  }
+
+  const tempChannel = supabase.channel(
+    `${BROADCAST_CHANNEL_NAME}:oneshot:${Math.random().toString(36).slice(2, 8)}`,
+    {
+      config: { broadcast: { self: false } },
+    },
+  );
+
+  tempChannel.subscribe((status) => {
+    if (status === 'SUBSCRIBED') {
+      void tempChannel
+        .send({
+          type: 'broadcast',
+          event: BROADCAST_EVENT_NAME,
+          payload,
+        })
+        .finally(() => {
+          window.setTimeout(() => {
+            void supabase.removeChannel(tempChannel);
+          }, 800);
+        });
+    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+      void supabase.removeChannel(tempChannel);
+    }
+  });
+}
+
+export function subscribeToCloudRealtimeSync(callbacks: {
+  onRemoteChange: (kind: RealtimeSyncKind, action: string) => void;
+  onStatusChange: (state: RealtimeConnectionState) => void;
+}): () => void {
+  if (!supabase) {
+    callbacks.onStatusChange('disconnected');
+    return () => undefined;
+  }
+
+  let disposed = false;
+  callbacks.onStatusChange('connecting');
+
+  // 1. Anlik WebSocket Broadcast kanali (ekstra SQL ayari gerektirmeden aninda calisir)
+  const broadcastChannel = supabase.channel(BROADCAST_CHANNEL_NAME, {
+    config: {
+      broadcast: { self: false },
+    },
+  });
+
+  sharedBroadcastChannel = broadcastChannel;
+  isSharedBroadcastReady = false;
+
+  broadcastChannel.on('broadcast', { event: BROADCAST_EVENT_NAME }, (envelope) => {
+    if (disposed) return;
+    const raw = (envelope as { payload?: Partial<RealtimeSyncPayload> })?.payload;
+    if (!raw || raw.clientId === CLIENT_INSTANCE_ID) return;
+    const kind: RealtimeSyncKind = raw.kind === 'viewers' ? 'viewers' : 'sources';
+    callbacks.onRemoteChange(kind, raw.action ?? 'broadcast');
+  });
+
+  broadcastChannel.subscribe((status) => {
+    if (disposed) return;
+    if (status === 'SUBSCRIBED') {
+      isSharedBroadcastReady = true;
+      callbacks.onStatusChange('connected');
+    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      isSharedBroadcastReady = false;
+      callbacks.onStatusChange('disconnected');
+    } else {
+      callbacks.onStatusChange('connecting');
+    }
+  });
+
+  // 2. Opsiyonel Postgres CDC kanali (Supabase tablosunda Realtime aciksa dogrudan DB degisikliklerini de yakalar)
+  const cdcChannel = supabase.channel(
+    `izle-sync-cdc:${SUPABASE_TABLE}:${CLIENT_INSTANCE_ID.slice(0, 8)}`,
+  );
+
+  cdcChannel
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: SUPABASE_TABLE },
+      () => {
+        if (!disposed) {
+          callbacks.onRemoteChange('sources', 'postgres_changes');
+        }
+      },
+    )
+    .on(
+      'postgres_changes',
+      { event: '*', schema: 'public', table: SUPABASE_VIEWERS_TABLE },
+      () => {
+        if (!disposed) {
+          callbacks.onRemoteChange('viewers', 'postgres_changes');
+        }
+      },
+    )
+    .subscribe();
+
+  return () => {
+    disposed = true;
+    if (sharedBroadcastChannel === broadcastChannel) {
+      sharedBroadcastChannel = null;
+      isSharedBroadcastReady = false;
+    }
+    void supabase.removeChannel(broadcastChannel);
+    void supabase.removeChannel(cdcChannel);
+  };
+}
 
 export function isAdminEmail(email: string): boolean {
   return Boolean(ADMIN_EMAIL) && email.trim().toLowerCase() === ADMIN_EMAIL;
@@ -209,6 +356,7 @@ export async function insertCloudSource(
     return { source: null, errorMessage: 'Kaynak kaydedildi ama veri okunamadi.' };
   }
 
+  notifyRealtimeSync('sources', 'insert');
   return { source: parsed[0], errorMessage: null };
 }
 
@@ -236,6 +384,10 @@ export async function updateCloudSource(
     })
     .eq('id', id);
 
+  if (!error) {
+    notifyRealtimeSync('sources', 'update');
+  }
+
   return { errorMessage: error ? error.message : null };
 }
 
@@ -245,6 +397,9 @@ export async function deleteCloudSource(id: string): Promise<{ errorMessage: str
   }
 
   const { error } = await supabase.from(SUPABASE_TABLE).delete().eq('id', id);
+  if (!error) {
+    notifyRealtimeSync('sources', 'delete');
+  }
   return { errorMessage: error ? error.message : null };
 }
 
@@ -269,6 +424,9 @@ export async function persistCloudSourceOrder(
   });
 
   const { error } = await supabase.from(SUPABASE_TABLE).upsert(payload, { onConflict: 'id' });
+  if (!error) {
+    notifyRealtimeSync('sources', 'reorder');
+  }
   return { errorMessage: error ? error.message : null };
 }
 
@@ -319,6 +477,10 @@ export async function grantViewerAccess(
     { onConflict: 'email' },
   );
 
+  if (!error) {
+    notifyRealtimeSync('viewers', 'grant');
+  }
+
   return { errorMessage: error ? error.message : null };
 }
 
@@ -329,6 +491,11 @@ export async function revokeViewerAccess(email: string): Promise<{ errorMessage:
 
   const normalized = email.trim().toLowerCase();
   const { error } = await supabase.from(SUPABASE_VIEWERS_TABLE).delete().eq('email', normalized);
+
+  if (!error) {
+    notifyRealtimeSync('viewers', 'revoke');
+  }
+
   return { errorMessage: error ? error.message : null };
 }
 
