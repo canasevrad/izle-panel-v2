@@ -38,17 +38,22 @@ import {
   buildReorderedList,
   categoryLabel,
   getLocalSources,
+  getSourceVariantLabel,
+  getSourceVariantShortLabel,
   isDirectMediaUrl,
   isValidUrl,
   LEFT_PANEL_CLOSE_DELAY_MS,
   LEFT_PANEL_OPEN_DELAY_MS,
   normalizeUrl,
+  parseSourceUrlList,
   saveLocalSources,
+  splitRawUrlCandidates,
 } from './utils/streamHelpers';
 
 export default function App() {
   const [sources, setSources] = useState<StreamSource[]>([]);
   const [activeSourceId, setActiveSourceId] = useState('');
+  const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
   const [leftPanelMode, setLeftPanelMode] = useState<LeftPanelMode>('open');
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
@@ -82,6 +87,9 @@ export default function App() {
   const isLeftPanelAuto = leftPanelMode === 'auto';
 
   const triedInCycleRef = useRef<Set<string>>(new Set());
+  const triedVariantsInSourceRef = useRef<Set<number>>(new Set([0]));
+  const prevActiveSourceIdRef = useRef('');
+  const activeVariantIndexRef = useRef(0);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -94,10 +102,6 @@ export default function App() {
   const handleStatusMessage = useCallback((state: PlayerState, message: string) => {
     setPlayerState(state);
     setPlayerMessage(message);
-  }, []);
-
-  const handlePlaybackReadyResetCycle = useCallback((sourceId: string) => {
-    triedInCycleRef.current = new Set([sourceId]);
   }, []);
 
   useEffect(() => {
@@ -165,10 +169,56 @@ export default function App() {
     [accessibleSources, favoriteIds],
   );
 
-  const activeSource = useMemo(
+  const rawActiveSource = useMemo(
     () => accessibleSources.find((source) => source.id === activeSourceId) ?? null,
     [accessibleSources, activeSourceId],
   );
+
+  const activeVariantUrls = useMemo(
+    () =>
+      rawActiveSource
+        ? rawActiveSource.urls && rawActiveSource.urls.length > 0
+          ? rawActiveSource.urls
+          : [rawActiveSource.url]
+        : [],
+    [rawActiveSource],
+  );
+
+  const safeActiveVariantIndex =
+    activeVariantIndex >= 0 && activeVariantIndex < activeVariantUrls.length
+      ? activeVariantIndex
+      : 0;
+
+  activeVariantIndexRef.current = safeActiveVariantIndex;
+
+  const handlePlaybackReadyResetCycle = useCallback((sourceId: string) => {
+    triedInCycleRef.current = new Set([sourceId]);
+    triedVariantsInSourceRef.current = new Set([activeVariantIndexRef.current]);
+  }, []);
+
+  useEffect(() => {
+    if (prevActiveSourceIdRef.current !== activeSourceId) {
+      prevActiveSourceIdRef.current = activeSourceId;
+      setActiveVariantIndex(0);
+      triedVariantsInSourceRef.current = new Set([0]);
+    }
+  }, [activeSourceId]);
+
+  useEffect(() => {
+    if (activeVariantUrls.length > 0 && activeVariantIndex >= activeVariantUrls.length) {
+      setActiveVariantIndex(0);
+      triedVariantsInSourceRef.current = new Set([0]);
+    }
+  }, [activeVariantIndex, activeVariantUrls.length]);
+
+  const activeSource = useMemo<StreamSource | null>(() => {
+    if (!rawActiveSource) return null;
+    const effectiveUrl = activeVariantUrls[safeActiveVariantIndex] ?? rawActiveSource.url;
+    return {
+      ...rawActiveSource,
+      url: effectiveUrl,
+    };
+  }, [rawActiveSource, activeVariantUrls, safeActiveVariantIndex]);
 
   const playbackMode = useMemo<'iframe' | 'video'>(() => {
     if (!activeSource) return 'iframe';
@@ -350,19 +400,29 @@ export default function App() {
   );
 
   const tvPlayerControls = useMemo(() => {
-    const controls = [
-      { key: 'toggleAutoSwitch' as const, label: `Oto Gecis: ${autoSwitch ? 'Acik' : 'Kapali'}` },
+    const controls: Array<{ key: TvPlayerControl; label: string }> = [
+      { key: 'toggleAutoSwitch', label: `Oto Gecis: ${autoSwitch ? 'Acik' : 'Kapali'}` },
+      ...(!isMultiView && activeVariantUrls.length > 1
+        ? [
+            {
+              key: 'cycleVariant' as const,
+              label: `Alternatif: ${getSourceVariantShortLabel(safeActiveVariantIndex)} (${
+                safeActiveVariantIndex + 1
+              }/${activeVariantUrls.length})`,
+            },
+          ]
+        : []),
       {
-        key: 'reloadSource' as const,
+        key: 'reloadSource',
         label: isMultiView ? 'Tumunu Yenile' : 'Yayini Yenile',
       },
-      { key: 'previousSource' as const, label: 'Onceki Kaynak' },
-      { key: 'nextSource' as const, label: 'Sonraki Kaynak' },
+      { key: 'previousSource', label: 'Onceki Kaynak' },
+      { key: 'nextSource', label: 'Sonraki Kaynak' },
       {
-        key: 'toggleFullscreen' as const,
+        key: 'toggleFullscreen',
         label: isFullscreen ? 'Tam Ekrandan Cik' : 'Tam Ekran',
       },
-    ] satisfies Array<{ key: TvPlayerControl; label: string }>;
+    ];
 
     let scoped = isAdmin
       ? controls
@@ -371,7 +431,14 @@ export default function App() {
       scoped = scoped.filter((control) => control.key !== 'toggleFullscreen');
     }
     return scoped;
-  }, [autoSwitch, isFullscreen, isAdmin, isMultiView]);
+  }, [
+    autoSwitch,
+    isFullscreen,
+    isAdmin,
+    isMultiView,
+    activeVariantUrls.length,
+    safeActiveVariantIndex,
+  ]);
 
   const reloadActiveSource = useCallback(() => {
     if (!canViewContent) return;
@@ -386,6 +453,7 @@ export default function App() {
     if (!activeSource || !activeSource.enabled) return;
 
     triedInCycleRef.current = new Set([activeSource.id]);
+    triedVariantsInSourceRef.current = new Set([safeActiveVariantIndex]);
     failedAutoOpenAttemptRef.current = '';
     sourceLoadStartedAtRef.current = Date.now();
     setReloadNonce((prev) => prev + 1);
@@ -395,8 +463,73 @@ export default function App() {
     }
 
     setPlayerState('loading');
-    setPlayerMessage(`${activeSource.name} yeniden yukleniyor...`);
-  }, [activeSource, canViewContent, isMultiView, playbackMode]);
+    setPlayerMessage(
+      activeVariantUrls.length > 1
+        ? `${activeSource.name} (${getSourceVariantLabel(safeActiveVariantIndex)}) yeniden yukleniyor...`
+        : `${activeSource.name} yeniden yukleniyor...`,
+    );
+  }, [
+    activeSource,
+    activeVariantUrls.length,
+    canViewContent,
+    isMultiView,
+    playbackMode,
+    safeActiveVariantIndex,
+  ]);
+
+  const selectSourceWithVariant = useCallback(
+    (id: string, variantIdx = 0) => {
+      prevActiveSourceIdRef.current = id;
+      triedInCycleRef.current = new Set([id]);
+      triedVariantsInSourceRef.current = new Set([variantIdx]);
+      failedAutoOpenAttemptRef.current = '';
+      setActiveVariantIndex(variantIdx);
+      if (isMultiView) {
+        setMultiViewSourceIds((prev) => {
+          const next = [...prev];
+          if (next.length === 0) {
+            next.push(id);
+          } else {
+            next[0] = id;
+          }
+          return next;
+        });
+      }
+      setActiveSourceId(id);
+    },
+    [isMultiView],
+  );
+
+  const selectSourceBase = useCallback(
+    (id: string) => {
+      selectSourceWithVariant(id, 0);
+    },
+    [selectSourceWithVariant],
+  );
+
+  const handleSelectActiveVariant = useCallback(
+    (variantIdx: number) => {
+      if (!rawActiveSource || variantIdx < 0 || variantIdx >= activeVariantUrls.length) return;
+      triedInCycleRef.current = new Set([rawActiveSource.id]);
+      triedVariantsInSourceRef.current = new Set([variantIdx]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+
+      if (variantIdx === safeActiveVariantIndex) {
+        reloadActiveSource();
+        return;
+      }
+
+      setActiveVariantIndex(variantIdx);
+    },
+    [activeVariantUrls.length, rawActiveSource, reloadActiveSource, safeActiveVariantIndex],
+  );
+
+  const cycleActiveVariant = useCallback(() => {
+    if (!rawActiveSource || activeVariantUrls.length <= 1) return;
+    const nextIdx = (safeActiveVariantIndex + 1) % activeVariantUrls.length;
+    handleSelectActiveVariant(nextIdx);
+  }, [activeVariantUrls.length, handleSelectActiveVariant, rawActiveSource, safeActiveVariantIndex]);
 
   const toggleFullscreen = useCallback(async () => {
     if (!canViewContent || !activeSource?.enabled) return;
@@ -472,25 +605,6 @@ export default function App() {
     setPlayerMessage('Tarayici tam ekran API destegi vermiyor.');
   }, [activeSource?.enabled, canViewContent, playbackMode]);
 
-  const selectSourceBase = useCallback(
-    (id: string) => {
-      triedInCycleRef.current = new Set([id]);
-      if (isMultiView) {
-        setMultiViewSourceIds((prev) => {
-          const next = [...prev];
-          if (next.length === 0) {
-            next.push(id);
-          } else {
-            next[0] = id;
-          }
-          return next;
-        });
-      }
-      setActiveSourceId(id);
-    },
-    [isMultiView],
-  );
-
   const computeStepTarget = useCallback(
     (step: 1 | -1): StreamSource | null => {
       if (enabledVisibleSources.length === 0) {
@@ -537,6 +651,7 @@ export default function App() {
     videoRef,
     onSelectSource: selectSourceBase,
     onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
+    onCycleVariant: cycleActiveVariant,
     onReloadSource: reloadActiveSource,
     onPreviousSource: () => {
       const target = computeStepTarget(-1);
@@ -557,12 +672,33 @@ export default function App() {
 
   const selectSource = useCallback(
     (id: string) => {
+      if (id === activeSourceId) return;
       selectSourceBase(id);
       if (isTvMode) {
         setFocusedSourceId(id);
       }
     },
-    [isTvMode, selectSourceBase, setFocusedSourceId],
+    [activeSourceId, isTvMode, selectSourceBase, setFocusedSourceId],
+  );
+
+  const handleSelectSourceVariant = useCallback(
+    (sourceId: string, variantIdx: number) => {
+      if (sourceId === activeSourceId) {
+        handleSelectActiveVariant(variantIdx);
+        return;
+      }
+      selectSourceWithVariant(sourceId, variantIdx);
+      if (isTvMode) {
+        setFocusedSourceId(sourceId);
+      }
+    },
+    [
+      activeSourceId,
+      handleSelectActiveVariant,
+      isTvMode,
+      selectSourceWithVariant,
+      setFocusedSourceId,
+    ],
   );
 
   const switchToNextSource = useCallback(() => {
@@ -759,9 +895,17 @@ export default function App() {
 
     const scopedList = visibleSources.length > 0 ? visibleSources : accessibleSources;
     const fallback = scopedList.find((source) => source.enabled) ?? scopedList[0];
+    prevActiveSourceIdRef.current = fallback?.id ?? '';
     setActiveSourceId(fallback?.id ?? '');
+    setActiveVariantIndex(0);
+    triedVariantsInSourceRef.current = new Set([0]);
     triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
   }, [visibleSources, accessibleSources, activeSourceId, searchQuery, statusFilter]);
+
+  const activeSourceUrl = activeSource?.url ?? '';
+  const activeSourceName = activeSource?.name ?? '';
+  const activeSourceEnabled = activeSource?.enabled ?? false;
+  const hasActiveSource = Boolean(activeSource);
 
   useEffect(() => {
     if (isMultiView) {
@@ -770,13 +914,13 @@ export default function App() {
       return;
     }
 
-    if (!activeSource) {
+    if (!hasActiveSource) {
       setPlayerState('idle');
       setPlayerMessage('Kaynak secip yayini baslatin.');
       return;
     }
 
-    if (!activeSource.enabled) {
+    if (!activeSourceEnabled) {
       setPlayerState('failed');
       setPlayerMessage(
         'Secili kaynak pasif durumda. Tekrar izlemek icin Aktif butonuna basin veya baska kaynak secin.',
@@ -786,7 +930,7 @@ export default function App() {
 
     if (
       window.location.protocol === 'https:' &&
-      activeSource.url.startsWith('http://') &&
+      activeSourceUrl.startsWith('http://') &&
       playbackMode === 'video'
     ) {
       setPlayerState('failed');
@@ -796,18 +940,31 @@ export default function App() {
       return;
     }
 
+    const variantSuffix =
+      activeVariantUrls.length > 1 ? ` (${getSourceVariantLabel(safeActiveVariantIndex)})` : '';
+
     setPlayerState('loading');
     sourceLoadStartedAtRef.current = Date.now();
     setPlayerMessage(
       playbackMode === 'video'
-        ? `${activeSource.name} dahili oynaticida aciliyor...`
-        : `${activeSource.name} iframe baglantisi aciliyor...`,
+        ? `${activeSourceName}${variantSuffix} dahili oynaticida aciliyor...`
+        : `${activeSourceName}${variantSuffix} iframe baglantisi aciliyor...`,
     );
 
     if (playbackMode === 'iframe') {
       setIframeKey((prev) => prev + 1);
     }
-  }, [activeSource, playbackMode, isMultiView]);
+  }, [
+    hasActiveSource,
+    activeSourceId,
+    activeSourceUrl,
+    activeSourceName,
+    activeSourceEnabled,
+    activeVariantUrls.length,
+    safeActiveVariantIndex,
+    playbackMode,
+    isMultiView,
+  ]);
 
   useEffect(() => {
     if (isMultiView || playerState !== 'loading') return;
@@ -815,15 +972,50 @@ export default function App() {
     const timeoutId = window.setTimeout(() => {
       setPlayerState('failed');
       setPlayerMessage(
-        'Yayin yuklenemedi veya iframe engellendi. Yayini Yenile butonunu veya sonraki kaynagi deneyebilirsiniz.',
+        'Yayin yuklenemedi veya iframe engellendi. Yayini Yenile butonunu veya yedek linki deneyebilirsiniz.',
       );
     }, 12000);
 
     return () => window.clearTimeout(timeoutId);
-  }, [playerState, iframeKey, reloadNonce, activeSource?.id, activeSource?.url, isMultiView]);
+  }, [
+    playerState,
+    iframeKey,
+    reloadNonce,
+    activeSourceId,
+    activeSourceUrl,
+    safeActiveVariantIndex,
+    isMultiView,
+  ]);
 
   useEffect(() => {
-    if (isMultiView || playerState !== 'failed' || !autoSwitch || !activeSource) return;
+    if (isMultiView || playerState !== 'failed' || !activeSource) return;
+
+    // 1. Once ayni kanalin kendi yedek linklerini (Yedek 1, Yedek 2...) otomatik dene:
+    triedVariantsInSourceRef.current.add(safeActiveVariantIndex);
+
+    if (activeVariantUrls.length > 1) {
+      let nextVariantIdx: number | null = null;
+      for (let step = 1; step <= activeVariantUrls.length; step += 1) {
+        const candidateIdx = (safeActiveVariantIndex + step) % activeVariantUrls.length;
+        if (!triedVariantsInSourceRef.current.has(candidateIdx)) {
+          nextVariantIdx = candidateIdx;
+          break;
+        }
+      }
+
+      if (nextVariantIdx !== null) {
+        const targetVariant = nextVariantIdx;
+        const backupTimer = window.setTimeout(() => {
+          triedVariantsInSourceRef.current.add(targetVariant);
+          setActiveVariantIndex(targetVariant);
+        }, 900);
+
+        return () => window.clearTimeout(backupTimer);
+      }
+    }
+
+    // 2. Kanalin tum yedekleri denendiyse ve Oto Gecis aciksa siradaki kanala gec:
+    if (!autoSwitch) return;
 
     triedInCycleRef.current.add(activeSource.id);
     const currentIndex = enabledVisibleSources.findIndex(
@@ -841,7 +1033,7 @@ export default function App() {
     }
 
     if (!nextSource) {
-      setPlayerMessage('Tum etkin kaynaklar denendi. Manuel kaynak secip tekrar deneyin.');
+      setPlayerMessage('Tum etkin kaynaklar ve yedek linkler denendi. Manuel kaynak secip tekrar deneyin.');
       return;
     }
 
@@ -849,19 +1041,35 @@ export default function App() {
     const switchDelay = Math.max(1200, AUTO_SWITCH_MIN_SOURCE_WAIT_MS - elapsedSinceLoad);
 
     const switchTimer = window.setTimeout(() => {
-      setActiveSourceId(nextSource!.id);
+      selectSourceWithVariant(nextSource!.id, 0);
     }, switchDelay);
 
     return () => window.clearTimeout(switchTimer);
-  }, [playerState, autoSwitch, activeSource, enabledVisibleSources, isMultiView]);
+  }, [
+    playerState,
+    autoSwitch,
+    activeSource,
+    activeVariantUrls.length,
+    safeActiveVariantIndex,
+    enabledVisibleSources,
+    isMultiView,
+    selectSourceWithVariant,
+  ]);
 
   useEffect(() => {
     if (playerState === 'failed') return;
     failedAutoOpenAttemptRef.current = '';
-  }, [playerState, activeSourceId]);
+  }, [playerState, activeSourceId, safeActiveVariantIndex]);
 
   useEffect(() => {
     if (isMultiView || playerState !== 'failed' || !autoOpenInNewTabOnFail || !activeSource) return;
+
+    const hasUntriedBackup =
+      activeVariantUrls.length > 1 &&
+      activeVariantUrls.some(
+        (_, idx) => idx !== safeActiveVariantIndex && !triedVariantsInSourceRef.current.has(idx),
+      );
+    if (hasUntriedBackup) return;
 
     const attemptKey = `${activeSource.id}:${activeSource.url}`;
     if (failedAutoOpenAttemptRef.current === attemptKey) return;
@@ -875,7 +1083,14 @@ export default function App() {
         'Kaynak oynatilamadi. Otomatik yeni sekme engellendi; Yeni Sekmede Ac butonunu kullanin.',
       );
     }
-  }, [playerState, autoOpenInNewTabOnFail, activeSource, isMultiView]);
+  }, [
+    playerState,
+    autoOpenInNewTabOnFail,
+    activeSource,
+    activeVariantUrls,
+    safeActiveVariantIndex,
+    isMultiView,
+  ]);
 
   function requireAdmin() {
     if (storageMode !== 'cloud') return true;
@@ -911,8 +1126,110 @@ export default function App() {
 
   function handleSourceAdded(source: StreamSource) {
     setSources((prev) => [...prev, source]);
-    setActiveSourceId(source.id);
-    triedInCycleRef.current = new Set([source.id]);
+    selectSourceWithVariant(source.id, 0);
+  }
+
+  async function handleAppendUrlsToSource(
+    sourceId: string,
+    newUrls: string[],
+  ): Promise<boolean> {
+    if (!requireAdmin()) return false;
+
+    const target = sources.find((item) => item.id === sourceId);
+    if (!target) return false;
+
+    const existingUrls = target.urls.length > 0 ? target.urls : [target.url];
+    const mergedUrls = parseSourceUrlList('', [...existingUrls, ...newUrls]);
+    if (mergedUrls.length === 0) return false;
+
+    if (storageMode === 'cloud' && supabase) {
+      const result = await updateCloudSource(target.id, {
+        name: target.name,
+        urls: mergedUrls,
+        category: target.category,
+        enabled: target.enabled,
+      });
+
+      if (result.errorMessage) {
+        setPlayerState('failed');
+        setPlayerMessage(`Yedek link kaydedilemedi: ${result.errorMessage}`);
+        return false;
+      }
+    }
+
+    setSources((prev) =>
+      prev.map((source) =>
+        source.id === sourceId
+          ? { ...source, url: mergedUrls[0], urls: mergedUrls }
+          : source,
+      ),
+    );
+
+    const addedFirstIdx = Math.min(existingUrls.length, mergedUrls.length - 1);
+    selectSourceWithVariant(target.id, addedFirstIdx);
+    setPlayerState('idle');
+    setPlayerMessage(`"${target.name}" kanalina yedek link eklendi.`);
+    return true;
+  }
+
+  async function handleMergeSourceIntoTarget(
+    sourceId: string,
+    targetId: string,
+  ): Promise<boolean> {
+    if (!requireAdmin()) return false;
+    if (!sourceId || !targetId || sourceId === targetId) return false;
+
+    const fromSource = sources.find((item) => item.id === sourceId);
+    const toTarget = sources.find((item) => item.id === targetId);
+    if (!fromSource || !toTarget) return false;
+
+    const targetUrls = toTarget.urls.length > 0 ? toTarget.urls : [toTarget.url];
+    const fromUrls = fromSource.urls.length > 0 ? fromSource.urls : [fromSource.url];
+    const mergedUrls = parseSourceUrlList('', [...targetUrls, ...fromUrls]);
+    if (mergedUrls.length === 0) return false;
+
+    if (storageMode === 'cloud' && supabase) {
+      const updateRes = await updateCloudSource(toTarget.id, {
+        name: toTarget.name,
+        urls: mergedUrls,
+        category: toTarget.category,
+        enabled: toTarget.enabled,
+      });
+      if (updateRes.errorMessage) {
+        setPlayerState('failed');
+        setPlayerMessage(`Birlestirme basarisiz: ${updateRes.errorMessage}`);
+        return false;
+      }
+
+      const deleteRes = await deleteCloudSource(fromSource.id);
+      if (deleteRes.errorMessage) {
+        setPlayerState('failed');
+        setPlayerMessage(
+          `Yedek link eklendi fakat eski satir silinemedi: ${deleteRes.errorMessage}`,
+        );
+        return false;
+      }
+    }
+
+    setSources((prev) =>
+      prev
+        .filter((item) => item.id !== fromSource.id)
+        .map((item) =>
+          item.id === toTarget.id
+            ? { ...item, url: mergedUrls[0], urls: mergedUrls }
+            : item,
+        ),
+    );
+
+    if (activeSourceId === fromSource.id) {
+      selectSourceWithVariant(toTarget.id, 0);
+    }
+
+    setPlayerState('idle');
+    setPlayerMessage(
+      `"${fromSource.name}" linkleri "${toTarget.name}" kanalina yedek olarak tasindi.`,
+    );
+    return true;
   }
 
   async function handleToggleSourceEnabled(id: string) {
@@ -922,11 +1239,12 @@ export default function App() {
     if (!target) return;
 
     const nextEnabled = !target.enabled;
+    const targetUrls = target.urls.length > 0 ? target.urls : [target.url];
 
     if (storageMode === 'cloud' && supabase) {
       const result = await updateCloudSource(id, {
         name: target.name,
-        url: target.url,
+        urls: targetUrls,
         category: target.category,
         enabled: nextEnabled,
       });
@@ -946,8 +1264,7 @@ export default function App() {
       const nextFallback =
         visibleSources.find((source) => source.id !== id && source.enabled) ??
         accessibleSources.find((source) => source.id !== id && source.enabled);
-      setActiveSourceId(nextFallback?.id ?? '');
-      triedInCycleRef.current = new Set(nextFallback ? [nextFallback.id] : []);
+      selectSourceWithVariant(nextFallback?.id ?? '', 0);
     }
 
     setPlayerState('idle');
@@ -973,14 +1290,13 @@ export default function App() {
     setSources((prev) => prev.filter((source) => source.id !== id));
     if (activeSourceId === id) {
       const fallback = sources.find((source) => source.id !== id && source.enabled);
-      setActiveSourceId(fallback?.id ?? '');
-      triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
+      selectSourceWithVariant(fallback?.id ?? '', 0);
     }
   }
 
   async function handleUpdateSource(
     id: string,
-    updates: { name: string; url: string; category: SourceCategory },
+    updates: { name: string; urls: string[]; category: SourceCategory },
   ): Promise<boolean> {
     if (!requireAdmin()) return false;
 
@@ -990,17 +1306,33 @@ export default function App() {
       return false;
     }
 
-    const normalizedUrl = normalizeUrl(updates.url);
-    if (!isValidUrl(normalizedUrl)) {
+    const rawCandidates = updates.urls.flatMap((entry) => splitRawUrlCandidates(entry));
+    if (rawCandidates.length === 0) {
       setPlayerState('failed');
-      setPlayerMessage('Duzenleme kaydedilemedi. Gecerli bir URL girin.');
+      setPlayerMessage('En az bir yayin linki girmelisiniz.');
       return false;
+    }
+
+    const normalizedUrls: string[] = [];
+    const seen = new Set<string>();
+    for (const candidate of rawCandidates) {
+      const normalized = normalizeUrl(candidate);
+      if (!isValidUrl(normalized)) {
+        setPlayerState('failed');
+        setPlayerMessage(`Duzenleme kaydedilemedi. Gecersiz URL: ${candidate}`);
+        return false;
+      }
+      const key = normalized.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        normalizedUrls.push(normalized);
+      }
     }
 
     if (storageMode === 'cloud' && supabase) {
       const result = await updateCloudSource(id, {
         name: updates.name,
-        url: normalizedUrl,
+        urls: normalizedUrls,
         category: updates.category,
       });
 
@@ -1017,14 +1349,25 @@ export default function App() {
           ? {
               ...source,
               name: updates.name.trim(),
-              url: normalizedUrl,
+              url: normalizedUrls[0],
+              urls: normalizedUrls,
               category: updates.category,
             }
           : source,
       ),
     );
+
+    if (id === activeSourceId && safeActiveVariantIndex >= normalizedUrls.length) {
+      setActiveVariantIndex(0);
+      triedVariantsInSourceRef.current = new Set([0]);
+    }
+
     setPlayerState('idle');
-    setPlayerMessage('Kaynak bilgileri guncellendi.');
+    setPlayerMessage(
+      normalizedUrls.length > 1
+        ? `Kaynak bilgileri ve ${normalizedUrls.length - 1} yedek link guncellendi.`
+        : 'Kaynak bilgileri guncellendi.',
+    );
     return true;
   }
 
@@ -1036,8 +1379,7 @@ export default function App() {
     });
 
     if (slotIndex === 0) {
-      triedInCycleRef.current = new Set([sourceId]);
-      setActiveSourceId(sourceId);
+      selectSourceWithVariant(sourceId, 0);
     }
   }
 
@@ -1206,15 +1548,18 @@ export default function App() {
                 supportsCloudOrdering={supportsCloudOrdering}
                 requireAdmin={requireAdmin}
                 onSourceAdded={handleSourceAdded}
+                onAppendUrlsToSource={handleAppendUrlsToSource}
                 onStatusMessage={handleStatusMessage}
               />
             )}
 
             <SourceListPanel
+              allSources={sources}
               accessibleSourcesCount={accessibleSources.length}
               disabledSourcesCount={disabledSourcesCount}
               visibleSources={visibleSources}
               activeSourceId={activeSourceId}
+              activeVariantIndex={safeActiveVariantIndex}
               isAdmin={isAdmin}
               canViewContent={canViewContent}
               isLoadingSources={isLoadingSources}
@@ -1254,10 +1599,12 @@ export default function App() {
               onRunManualHealthScan={() => void runSourceHealthScan('manual')}
               onApplyAlphabeticalSort={() => void applyAlphabeticalSort()}
               onSelectSource={selectSource}
+              onSelectSourceVariant={handleSelectSourceVariant}
               onReorderPreview={handleReorderPreview}
               onReorderDrop={handleReorderDrop}
               onToggleSourceEnabled={handleToggleSourceEnabled}
               onUpdateSource={handleUpdateSource}
+              onMergeSourceIntoTarget={handleMergeSourceIntoTarget}
               onRemoveSource={handleRemoveSource}
             />
           </section>
@@ -1290,6 +1637,9 @@ export default function App() {
 
         <PlayerSection
           activeSource={activeSource}
+          activeVariantIndex={safeActiveVariantIndex}
+          activeVariantCount={activeVariantUrls.length}
+          onSelectVariant={handleSelectActiveVariant}
           playbackMode={playbackMode}
           iframeKey={iframeKey}
           reloadNonce={reloadNonce}
@@ -1314,6 +1664,7 @@ export default function App() {
           autoOpenInNewTabOnFail={autoOpenInNewTabOnFail}
           onToggleAutoOpenInNewTabOnFail={() => setAutoOpenInNewTabOnFail((prev) => !prev)}
           onToggleAutoSwitch={() => setAutoSwitch((prev) => !prev)}
+          onCycleVariant={cycleActiveVariant}
           onReloadActiveSource={reloadActiveSource}
           onPreviousSource={switchToPreviousSource}
           onNextSource={switchToNextSource}

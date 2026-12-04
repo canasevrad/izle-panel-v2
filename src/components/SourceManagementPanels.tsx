@@ -7,7 +7,7 @@ import type {
   StorageMode,
   StreamSource,
 } from '../types/stream';
-import { isValidUrl, normalizeUrl } from '../utils/streamHelpers';
+import { isValidUrl, normalizeUrl, splitRawUrlCandidates } from '../utils/streamHelpers';
 
 type SourceManagementPanelsProps = {
   sources: StreamSource[];
@@ -17,6 +17,7 @@ type SourceManagementPanelsProps = {
   supportsCloudOrdering: boolean;
   requireAdmin: () => boolean;
   onSourceAdded: (source: StreamSource) => void;
+  onAppendUrlsToSource: (sourceId: string, newUrls: string[]) => Promise<boolean>;
   onStatusMessage: (state: PlayerState, message: string) => void;
 };
 
@@ -28,15 +29,116 @@ export function SourceManagementPanels({
   supportsCloudOrdering,
   requireAdmin,
   onSourceAdded,
+  onAppendUrlsToSource,
   onStatusMessage,
 }: SourceManagementPanelsProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [newUrl, setNewUrl] = useState('');
+  const [backupUrls, setBackupUrls] = useState<string[]>([]);
   const [newCategory, setNewCategory] = useState<SourceCategory>('sports');
   const [isSaving, setIsSaving] = useState(false);
   const [addSourceMessage, setAddSourceMessage] = useState('');
   const [addSourceMessageType, setAddSourceMessageType] = useState<MessageType>('info');
+  const [mergeSuggestion, setMergeSuggestion] = useState<{
+    targetId: string;
+    targetName: string;
+    urlsToAppend: string[];
+  } | null>(null);
+
+  function clearFeedback() {
+    if (addSourceMessage) setAddSourceMessage('');
+    if (mergeSuggestion) setMergeSuggestion(null);
+  }
+
+  function handleAddBackupInput() {
+    clearFeedback();
+    setBackupUrls((prev) => [...prev, '']);
+  }
+
+  function handleChangeBackupUrl(index: number, value: string) {
+    clearFeedback();
+    setBackupUrls((prev) => prev.map((item, idx) => (idx === index ? value : item)));
+  }
+
+  function handleRemoveBackupInput(index: number) {
+    clearFeedback();
+    setBackupUrls((prev) => prev.filter((_, idx) => idx !== index));
+  }
+
+  function collectValidatedUrls(): { urls: string[]; error: string | null } {
+    const primaryParts = splitRawUrlCandidates(newUrl);
+    if (primaryParts.length === 0) {
+      return {
+        urls: [],
+        error: 'Ana yayin linki bos olamaz. http veya https ile baslayan bir link girin.',
+      };
+    }
+
+    const collected: string[] = [];
+    const seen = new Set<string>();
+
+    for (const rawPart of primaryParts) {
+      const normalized = normalizeUrl(rawPart);
+      if (!isValidUrl(normalized)) {
+        return {
+          urls: [],
+          error: 'Ana yayin URL gecersiz. http veya https ile baslayan bir link girin.',
+        };
+      }
+      const key = normalized.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        collected.push(normalized);
+      }
+    }
+
+    for (let i = 0; i < backupUrls.length; i += 1) {
+      const parts = splitRawUrlCandidates(backupUrls[i]);
+      for (const rawPart of parts) {
+        const normalized = normalizeUrl(rawPart);
+        if (!isValidUrl(normalized)) {
+          return {
+            urls: [],
+            error: `Yedek ${i + 1} URL gecersiz. Bos birakin veya gecerli bir link girin.`,
+          };
+        }
+        const key = normalized.toLowerCase();
+        if (!seen.has(key)) {
+          seen.add(key);
+          collected.push(normalized);
+        }
+      }
+    }
+
+    return { urls: collected, error: null };
+  }
+
+  async function handleMergeIntoExisting() {
+    if (!mergeSuggestion || !requireAdmin()) return;
+
+    setIsSaving(true);
+    const ok = await onAppendUrlsToSource(
+      mergeSuggestion.targetId,
+      mergeSuggestion.urlsToAppend,
+    );
+    setIsSaving(false);
+
+    if (!ok) {
+      setAddSourceMessageType('error');
+      setAddSourceMessage('Yedek link mevcut kanala eklenemedi.');
+      return;
+    }
+
+    const targetName = mergeSuggestion.targetName;
+    const count = mergeSuggestion.urlsToAppend.length;
+    setNewName('');
+    setNewUrl('');
+    setBackupUrls([]);
+    setMergeSuggestion(null);
+    setAddSourceMessageType('success');
+    setAddSourceMessage(`"${targetName}" kanalina ${count} yedek link eklendi.`);
+  }
 
   async function handleAddSource(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -44,6 +146,7 @@ export function SourceManagementPanels({
 
     setAddSourceMessage('');
     setAddSourceMessageType('info');
+    setMergeSuggestion(null);
 
     if (!newName.trim()) {
       setAddSourceMessageType('error');
@@ -51,41 +154,52 @@ export function SourceManagementPanels({
       return;
     }
 
-    const normalizedName = newName.trim().toLowerCase();
-    const normalizedUrl = normalizeUrl(newUrl);
-    if (!isValidUrl(normalizedUrl)) {
+    const validation = collectValidatedUrls();
+    if (validation.error || validation.urls.length === 0) {
       setAddSourceMessageType('error');
-      setAddSourceMessage('Kaynak URL gecersiz. http veya https ile baslayan bir link girin.');
+      setAddSourceMessage(validation.error ?? 'Gecerli URL girin.');
       return;
     }
 
-    const hasSameName = sources.some(
+    const candidateUrls = validation.urls;
+    const normalizedName = newName.trim().toLowerCase();
+
+    for (const candidate of candidateUrls) {
+      const lowerCandidate = candidate.toLowerCase();
+      const existingOwner = sources.find((source) =>
+        (source.urls.length > 0 ? source.urls : [source.url]).some(
+          (u) => u.trim().toLowerCase() === lowerCandidate,
+        ),
+      );
+      if (existingOwner) {
+        setAddSourceMessageType('error');
+        setAddSourceMessage(`Girilen link zaten "${existingOwner.name}" kanalinda kayitli.`);
+        return;
+      }
+    }
+
+    const sameNameSource = sources.find(
       (source) => source.name.trim().toLowerCase() === normalizedName,
     );
-    const hasSameUrl = sources.some(
-      (source) => source.url.trim().toLowerCase() === normalizedUrl.toLowerCase(),
-    );
 
-    if (hasSameName && hasSameUrl) {
-      setAddSourceMessageType('error');
-      setAddSourceMessage('Ayni isimde ve ayni URLde bir kaynak zaten var.');
-      return;
-    }
-    if (hasSameName) {
-      setAddSourceMessageType('error');
-      setAddSourceMessage('Ayni isimde bir kaynak zaten var.');
-      return;
-    }
-    if (hasSameUrl) {
-      setAddSourceMessageType('error');
-      setAddSourceMessage('Ayni URLde bir kaynak zaten var.');
+    if (sameNameSource) {
+      setMergeSuggestion({
+        targetId: sameNameSource.id,
+        targetName: sameNameSource.name,
+        urlsToAppend: candidateUrls,
+      });
+      setAddSourceMessageType('info');
+      setAddSourceMessage(
+        `"${sameNameSource.name}" adinda bir kanal zaten var. Yeni linki o kanala yedek olarak ekleyebilirsin:`,
+      );
       return;
     }
 
     const draft: StreamSource = {
       id: crypto.randomUUID(),
       name: newName.trim(),
-      url: normalizedUrl,
+      url: candidateUrls[0],
+      urls: candidateUrls,
       category: newCategory,
       enabled: true,
     };
@@ -111,9 +225,14 @@ export function SourceManagementPanels({
 
     setNewName('');
     setNewUrl('');
+    setBackupUrls([]);
     setNewCategory('sports');
     setAddSourceMessageType('success');
-    setAddSourceMessage('Kaynak eklendi.');
+    setAddSourceMessage(
+      candidateUrls.length > 1
+        ? `Kaynak ve ${candidateUrls.length - 1} yedek link eklendi.`
+        : 'Kaynak eklendi.',
+    );
   }
 
   return (
@@ -136,33 +255,70 @@ export function SourceManagementPanels({
             value={newName}
             onChange={(event) => {
               setNewName(event.target.value);
-              if (addSourceMessage) setAddSourceMessage('');
+              clearFeedback();
             }}
-            placeholder="Kaynak adi"
+            placeholder="Kaynak adi (orn: TRT Spor)"
             disabled={isSaving || isLoadingSources}
             className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
           />
-          <input
-            value={newUrl}
-            onChange={(event) => {
-              setNewUrl(event.target.value);
-              if (addSourceMessage) setAddSourceMessage('');
-            }}
-            placeholder="https://..."
-            disabled={isSaving || isLoadingSources}
-            className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
-          />
+
+          <div className="space-y-2">
+            <input
+              value={newUrl}
+              onChange={(event) => {
+                setNewUrl(event.target.value);
+                clearFeedback();
+              }}
+              placeholder="Ana yayin linki (https://...)"
+              disabled={isSaving || isLoadingSources}
+              className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+            />
+
+            {backupUrls.map((backupVal, idx) => (
+              <div key={`new-backup-${idx}`} className="flex items-center gap-1.5">
+                <span className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-2 py-1.5 text-[11px] text-zinc-300">
+                  Yedek {idx + 1}
+                </span>
+                <input
+                  value={backupVal}
+                  onChange={(event) => handleChangeBackupUrl(idx, event.target.value)}
+                  placeholder="Alternatif link (https://...)"
+                  disabled={isSaving || isLoadingSources}
+                  className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => handleRemoveBackupInput(idx)}
+                  disabled={isSaving || isLoadingSources}
+                  className="shrink-0 rounded border border-zinc-700 px-2 py-1.5 text-xs text-zinc-400 transition hover:border-rose-400 hover:text-rose-300"
+                  title="Bu yedek satirini kaldir"
+                >
+                  Sil
+                </button>
+              </div>
+            ))}
+
+            <button
+              type="button"
+              onClick={handleAddBackupInput}
+              disabled={isSaving || isLoadingSources}
+              className="rounded-md border border-dashed border-cyan-500/40 px-2.5 py-1 text-xs text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/10 disabled:opacity-50"
+            >
+              + Yedek Link Ekle
+            </button>
+          </div>
+
           <p className="text-[11px] text-zinc-500">
-            Not: .m3u8, .ts ve uzantisiz IPTV linkleri dahili oynaticida acilir. HTTPS sitede
-            http:// medya linkleri tarayici tarafindan engellenebilir.
+            Not: Ana yayin acilmazsa oynatici otomatik olarak siradaki yedek linki dener.
           </p>
+
           <div className="flex items-center gap-2">
             <label className="text-xs text-zinc-400">Tur:</label>
             <select
               value={newCategory}
               onChange={(event) => {
                 setNewCategory(event.target.value as SourceCategory);
-                if (addSourceMessage) setAddSourceMessage('');
+                clearFeedback();
               }}
               disabled={isSaving || isLoadingSources}
               className="rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm disabled:opacity-60"
@@ -181,6 +337,7 @@ export function SourceManagementPanels({
               {isSaving ? 'Kaydediliyor...' : 'Ekle'}
             </button>
           </div>
+
           {addSourceMessage && (
             <p
               className={`text-xs ${
@@ -188,12 +345,24 @@ export function SourceManagementPanels({
                   ? 'text-rose-300'
                   : addSourceMessageType === 'success'
                   ? 'text-emerald-300'
-                  : 'text-zinc-400'
+                  : 'text-amber-200'
               }`}
             >
               {addSourceMessage}
             </p>
           )}
+
+          {mergeSuggestion && (
+            <button
+              type="button"
+              disabled={isSaving}
+              onClick={() => void handleMergeIntoExisting()}
+              className="w-full rounded-md border border-amber-400/60 bg-amber-400/15 px-3 py-2 text-xs font-medium text-amber-200 transition hover:border-amber-300 hover:bg-amber-400/25 disabled:opacity-60"
+            >
+              &quot;{mergeSuggestion.targetName}&quot; Kanalina Yedek Olarak Ekle
+            </button>
+          )}
+
           {!canViewContent && storageMode === 'cloud' && (
             <p className="text-xs text-zinc-500">
               Yayin listesi icin once izinli e-postayla giris yapmalisin.

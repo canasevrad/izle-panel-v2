@@ -22,6 +22,7 @@ type UseTvNavigationParams = {
   videoRef: RefObject<HTMLVideoElement | null>;
   onSelectSource: (id: string) => void;
   onToggleAutoSwitch: () => void;
+  onCycleVariant: () => void;
   onReloadSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
@@ -57,6 +58,7 @@ export function useTvNavigation({
   videoRef,
   onSelectSource,
   onToggleAutoSwitch,
+  onCycleVariant,
   onReloadSource,
   onPreviousSource,
   onNextSource,
@@ -157,6 +159,9 @@ export function useTvNavigation({
     function activateTvControl(control: TvPlayerControl) {
       if (control === 'toggleAutoSwitch') {
         onToggleAutoSwitch();
+      }
+      if (control === 'cycleVariant') {
+        onCycleVariant();
       }
       if (control === 'reloadSource') {
         onReloadSource();
@@ -333,6 +338,7 @@ export function useTvNavigation({
     onSelectCategoryFilter,
     onSelectSource,
     onToggleAutoSwitch,
+    onCycleVariant,
     onReloadSource,
     onNextSource,
     onPreviousSource,

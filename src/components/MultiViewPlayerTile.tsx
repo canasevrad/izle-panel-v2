@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { StreamSource } from '../types/stream';
 import {
   exitVideoPipIfActive,
@@ -6,7 +6,7 @@ import {
   isVideoInPip,
   toggleVideoPip,
 } from '../utils/pipHelpers';
-import { isDirectMediaUrl } from '../utils/streamHelpers';
+import { getSourceVariantShortLabel, isDirectMediaUrl } from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
   EMPTY_QUALITY_STATE,
@@ -37,7 +37,14 @@ export function MultiViewPlayerTile({
   compact,
 }: MultiViewPlayerTileProps) {
   const source = sources.find((item) => item.id === sourceId) ?? null;
-  const playbackMode = source && isDirectMediaUrl(source.url) ? 'video' : 'iframe';
+  const urlList = source ? (source.urls && source.urls.length > 0 ? source.urls : [source.url]) : [];
+  const [variantIndex, setVariantIndex] = useState(0);
+  const triedVariantsRef = useRef<Set<number>>(new Set([0]));
+
+  const safeVariantIndex = variantIndex < urlList.length ? variantIndex : 0;
+  const activeUrl = urlList[safeVariantIndex] ?? '';
+  const playbackMode = activeUrl && isDirectMediaUrl(activeUrl) ? 'video' : 'iframe';
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controllerRef = useRef<AttachedStreamController | null>(null);
   const allowAudioRef = useRef(allowAudio);
@@ -51,6 +58,27 @@ export function MultiViewPlayerTile({
 
   const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
+
+  useEffect(() => {
+    setVariantIndex(0);
+    triedVariantsRef.current = new Set([0]);
+  }, [source?.id]);
+
+  const tryAdvanceBackupOrFail = useCallback(() => {
+    triedVariantsRef.current.add(safeVariantIndex);
+    if (urlList.length > 1) {
+      for (let step = 1; step <= urlList.length; step += 1) {
+        const candidateIdx = (safeVariantIndex + step) % urlList.length;
+        if (!triedVariantsRef.current.has(candidateIdx)) {
+          triedVariantsRef.current.add(candidateIdx);
+          setVariantIndex(candidateIdx);
+          return;
+        }
+      }
+    }
+    setReconnectBadge('');
+    setTileState('failed');
+  }, [safeVariantIndex, urlList.length]);
 
   useEffect(() => {
     allowAudioRef.current = allowAudio;
@@ -91,7 +119,7 @@ export function MultiViewPlayerTile({
 
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !source || playbackMode !== 'video') {
+    if (!video || !source || !activeUrl || playbackMode !== 'video') {
       setQualityState(EMPTY_QUALITY_STATE);
       return;
     }
@@ -103,11 +131,10 @@ export function MultiViewPlayerTile({
 
     const controller = attachStreamToVideo(
       video,
-      source.url,
+      activeUrl,
       {
         onFatalError: () => {
-          setReconnectBadge('');
-          setTileState('failed');
+          tryAdvanceBackupOrFail();
         },
         onQualityLevelsChange: (nextQuality) => {
           setQualityState(nextQuality);
@@ -129,6 +156,7 @@ export function MultiViewPlayerTile({
     controllerRef.current = controller;
 
     const onCanPlay = () => {
+      triedVariantsRef.current = new Set([safeVariantIndex]);
       video.muted = !allowAudioRef.current;
       void video
         .play()
@@ -147,8 +175,7 @@ export function MultiViewPlayerTile({
 
     const onError = () => {
       if (controller.isFallbackPending() || controller.isRecovering()) return;
-      setReconnectBadge('');
-      setTileState('failed');
+      tryAdvanceBackupOrFail();
     };
 
     video.addEventListener('canplay', onCanPlay);
@@ -160,16 +187,16 @@ export function MultiViewPlayerTile({
       controller.destroy();
       controllerRef.current = null;
     };
-  }, [source?.id, source?.url, playbackMode, effectiveReloadKey]);
+  }, [source?.id, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, tryAdvanceBackupOrFail]);
 
   useEffect(() => {
-    if (!source || playbackMode !== 'iframe') {
+    if (!source || !activeUrl || playbackMode !== 'iframe') {
       return;
     }
     setReconnectBadge('');
     setQualityState(EMPTY_QUALITY_STATE);
     setTileState('loading');
-  }, [source?.id, source?.url, playbackMode, effectiveReloadKey]);
+  }, [source?.id, activeUrl, playbackMode, effectiveReloadKey]);
 
   async function handleTilePipClick() {
     const result = await toggleVideoPip(videoRef.current);
@@ -178,7 +205,13 @@ export function MultiViewPlayerTile({
 
   function handleTileReloadClick() {
     if (!source) return;
+    triedVariantsRef.current = new Set([safeVariantIndex]);
     setLocalReloadCount((prev) => prev + 1);
+  }
+
+  function handleTileVariantChange(nextIdx: number) {
+    triedVariantsRef.current = new Set([nextIdx]);
+    setVariantIndex(nextIdx);
   }
 
   function handleTileQualityChange(rawValue: string) {
@@ -230,6 +263,23 @@ export function MultiViewPlayerTile({
         >
           ↻ Yenile
         </button>
+
+        {urlList.length > 1 && (
+          <select
+            value={safeVariantIndex}
+            onChange={(event) => handleTileVariantChange(Number(event.target.value))}
+            className={`rounded border border-amber-500/40 bg-zinc-900 text-amber-100 ${
+              compact ? 'px-1.5 py-0.5 text-[10px]' : 'px-1.5 py-0.5 text-[11px]'
+            }`}
+            title="Bu penceredeki alternatif (yedek) yayin linkini secin"
+          >
+            {urlList.map((_, idx) => (
+              <option key={idx} value={idx}>
+                {getSourceVariantShortLabel(idx)}
+              </option>
+            ))}
+          </select>
+        )}
 
         {playbackMode === 'video' && qualityState.levels.length > 1 && (
           <select
@@ -314,7 +364,7 @@ export function MultiViewPlayerTile({
           compact ? 'min-h-0 flex-1' : 'aspect-video'
         }`}
       >
-        {!source ? (
+        {!source || !activeUrl ? (
           <div className="flex h-full items-center justify-center text-xs text-zinc-500">
             Kaynak secin
           </div>
@@ -322,14 +372,17 @@ export function MultiViewPlayerTile({
           <video ref={videoRef} className="h-full w-full" controls playsInline autoPlay />
         ) : (
           <iframe
-            key={`tile-iframe-${source.id}-${effectiveReloadKey}`}
+            key={`tile-iframe-${source.id}-${safeVariantIndex}-${effectiveReloadKey}`}
             title={`Coklu Yayin ${slotIndex + 1}`}
-            src={source.url}
+            src={activeUrl}
             className="h-full w-full"
             allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
             allowFullScreen
-            onLoad={() => setTileState('ready')}
-            onError={() => setTileState('failed')}
+            onLoad={() => {
+              triedVariantsRef.current = new Set([safeVariantIndex]);
+              setTileState('ready');
+            }}
+            onError={() => tryAdvanceBackupOrFail()}
           />
         )}
       </div>

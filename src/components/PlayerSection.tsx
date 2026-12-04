@@ -18,6 +18,7 @@ import {
   detectAutoPlaybackMode,
   formatResolution,
   getPlayerModeOverride,
+  getSourceVariantLabel,
   readDecodedFrameCount,
   setPlayerModeOverride,
   type PlayerModeOverride,
@@ -35,6 +36,9 @@ import { MultiViewPlayerTile } from './MultiViewPlayerTile';
 
 type PlayerSectionProps = {
   activeSource: StreamSource | null;
+  activeVariantIndex: number;
+  activeVariantCount: number;
+  onSelectVariant: (variantIndex: number) => void;
   playbackMode: 'iframe' | 'video';
   iframeKey: number;
   reloadNonce: number;
@@ -56,6 +60,7 @@ type PlayerSectionProps = {
   autoOpenInNewTabOnFail: boolean;
   onToggleAutoOpenInNewTabOnFail: () => void;
   onToggleAutoSwitch: () => void;
+  onCycleVariant: () => void;
   onReloadActiveSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
@@ -72,6 +77,9 @@ type PlayerSectionProps = {
 
 export function PlayerSection({
   activeSource,
+  activeVariantIndex,
+  activeVariantCount,
+  onSelectVariant,
   playbackMode,
   iframeKey,
   reloadNonce,
@@ -93,6 +101,7 @@ export function PlayerSection({
   autoOpenInNewTabOnFail,
   onToggleAutoOpenInNewTabOnFail,
   onToggleAutoSwitch,
+  onCycleVariant,
   onReloadActiveSource,
   onPreviousSource,
   onNextSource,
@@ -185,6 +194,9 @@ export function PlayerSection({
   const hasMultipleQualities =
     !isMultiView && effectivePlaybackMode === 'video' && qualityState.levels.length > 1;
 
+  const hasMultipleVariants =
+    !isMultiView && Boolean(activeSource?.enabled) && activeVariantCount > 1;
+
   useEffect(() => {
     autoPlayAttemptKeyRef.current = '';
     setAudioTracks([]);
@@ -255,7 +267,10 @@ export function PlayerSection({
     const session = navigator.mediaSession;
     if (typeof MediaMetadata !== 'undefined') {
       session.metadata = new MediaMetadata({
-        title: activeSource.name,
+        title:
+          activeVariantCount > 1
+            ? `${activeSource.name} (${getSourceVariantLabel(activeVariantIndex)})`
+            : activeSource.name,
         artist: 'İzle Panel',
         album: categoryLabel(activeSource.category),
       });
@@ -287,6 +302,8 @@ export function PlayerSection({
     activeSource?.name,
     activeSource?.category,
     activeSource?.enabled,
+    activeVariantCount,
+    activeVariantIndex,
     effectivePlaybackMode,
     onPreviousSource,
     onNextSource,
@@ -355,6 +372,14 @@ export function PlayerSection({
         return;
       }
 
+      if ((event.key === 'y' || event.key === 'Y') && hasMultipleVariants) {
+        event.preventDefault();
+        const nextIdx = (activeVariantIndex + 1) % activeVariantCount;
+        onSelectVariant(nextIdx);
+        showActionNotice(`Alternatif gecis: ${getSourceVariantLabel(nextIdx)} aciliyor...`);
+        return;
+      }
+
       if ((event.key === 'q' || event.key === 'Q') && hasMultipleQualities) {
         event.preventDefault();
         const cycleOrder: QualitySelectionValue[] = [
@@ -377,6 +402,11 @@ export function PlayerSection({
     isMultiView,
     activeSource?.enabled,
     onReloadActiveSource,
+    hasMultipleVariants,
+    activeVariantIndex,
+    activeVariantCount,
+    onSelectVariant,
+    showActionNotice,
     hasMultipleQualities,
     qualityState.levels,
     qualityState.selection,
@@ -608,7 +638,7 @@ export function PlayerSection({
         await video.play();
         onStatusChange(
           'ready',
-          'Yayin otomatik baslatildi. Takilma olursa Yayini Yenile (R) veya sonraki kaynagi deneyin.',
+          'Yayin otomatik baslatildi. Takilma olursa Yayini Yenile (R) veya yedek link deneyin.',
         );
         onPlaybackReadyResetCycle(activeSource.id);
         return;
@@ -641,9 +671,12 @@ export function PlayerSection({
     }
     onStatusChange(
       'failed',
-      'Bu medya baglantisi oynatilmadi. Yayini Yenile butonunu, Oynatici modunu veya baska kaynagi deneyin.',
+      'Bu medya baglantisi oynatilmadi. Yayini Yenile butonunu, Oynatici modunu veya yedek linki deneyin.',
     );
   }
+
+  const nextVariantIndex =
+    activeVariantCount > 1 ? (activeVariantIndex + 1) % activeVariantCount : 0;
 
   return (
     <section className="space-y-4 lg:h-full lg:min-h-0">
@@ -653,6 +686,47 @@ export function PlayerSection({
             Aktif Kaynak:{' '}
             <span className="font-medium text-white">{activeSource?.name ?? 'Secilmedi'}</span>
           </p>
+
+          {!isMultiView && canViewContent && activeSource && activeVariantCount > 1 && (
+            <div
+              className="flex flex-wrap items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/5 px-2 py-1"
+              title="Alternatif (Yedek) yayin linkleri arasinda gecis yap (Kisayol: Y)"
+            >
+              <span className="mr-0.5 text-[11px] text-amber-200/90">Link:</span>
+              {activeVariantCount <= 5 ? (
+                Array.from({ length: activeVariantCount }).map((_, vIdx) => {
+                  const selected = activeVariantIndex === vIdx;
+                  return (
+                    <button
+                      key={`top-var-${vIdx}`}
+                      type="button"
+                      onClick={() => onSelectVariant(vIdx)}
+                      className={`rounded px-2 py-0.5 text-xs font-medium transition ${
+                        selected
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'text-amber-100 hover:bg-zinc-800'
+                      }`}
+                    >
+                      {getSourceVariantLabel(vIdx)}
+                    </button>
+                  );
+                })
+              ) : (
+                <select
+                  value={activeVariantIndex}
+                  onChange={(event) => onSelectVariant(Number(event.target.value))}
+                  className="rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-xs text-amber-100"
+                >
+                  {Array.from({ length: activeVariantCount }).map((_, vIdx) => (
+                    <option key={`top-var-opt-${vIdx}`} value={vIdx}>
+                      {getSourceVariantLabel(vIdx)}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          )}
+
           <p className="text-xs text-zinc-500">
             Mod:{' '}
             {effectivePlaybackMode === 'video'
@@ -878,6 +952,26 @@ export function PlayerSection({
                 );
               }
 
+              if (control.key === 'cycleVariant') {
+                if (!isTvMode) return null;
+                return (
+                  <button
+                    key={control.key}
+                    type="button"
+                    onClick={() => {
+                      onCycleVariant();
+                      onTvSelectPlayerControl(index);
+                    }}
+                    title="Alternatif (Yedek) yayin linkine gec (Kisayol: Y)"
+                    className={`rounded-md border border-amber-500/50 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:border-amber-400 ${
+                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
+                    }`}
+                  >
+                    {control.label}
+                  </button>
+                );
+              }
+
               if (control.key === 'reloadSource') {
                 return (
                   <button
@@ -1056,7 +1150,7 @@ export function PlayerSection({
               />
             ) : (
               <iframe
-                key={`${iframeKey}-${localIframeRevision}-${reloadNonce}`}
+                key={`${iframeKey}-${localIframeRevision}-${reloadNonce}-${activeVariantIndex}`}
                 ref={iframeRef}
                 src={activeSource.url}
                 title="Canli Yayin"
@@ -1077,9 +1171,11 @@ export function PlayerSection({
         {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
           <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2.5">
             <p className="text-xs text-zinc-300">
-              Yayin acilmadiysa once <span className="font-medium text-cyan-300">Yayini Yenile</span>{' '}
-              butonunu deneyebilir, ustteki <span className="font-medium text-white">Oynatici</span>{' '}
-              modunu degistirebilir ya da baska kaynaga gecebilirsin.
+              Yayin acilmadiysa once{' '}
+              <span className="font-medium text-cyan-300">Yayini Yenile</span>
+              {activeVariantCount > 1 ? ' veya diger yedek linki' : ''} deneyebilir, ustteki{' '}
+              <span className="font-medium text-white">Oynatici</span> modunu degistirebilir ya da
+              baska kanala gecebilirsin.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
@@ -1089,6 +1185,15 @@ export function PlayerSection({
               >
                 ↻ Yayini Yenile
               </button>
+              {activeVariantCount > 1 && (
+                <button
+                  type="button"
+                  onClick={() => onSelectVariant(nextVariantIndex)}
+                  className="rounded-md bg-amber-400 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-amber-300"
+                >
+                  {getSourceVariantLabel(nextVariantIndex)} Linkine Gec
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onOpenActiveSourceInNewTab}

@@ -10,6 +10,7 @@ export type StreamSource = {
   id: string;
   name: string;
   url: string;
+  urls: string[];
   category: SourceCategory;
   enabled: boolean;
 };
@@ -32,12 +33,15 @@ export type SourceHealthRecord = {
   status: SourceHealthStatus;
   checkedAt: number;
   detail: string;
+  workingCount?: number;
+  totalCount?: number;
 };
 
 export type TvFocusArea = 'categories' | 'sources' | 'playerControls';
 
 export type TvPlayerControl =
   | 'toggleAutoSwitch'
+  | 'cycleVariant'
   | 'reloadSource'
   | 'previousSource'
   | 'nextSource'

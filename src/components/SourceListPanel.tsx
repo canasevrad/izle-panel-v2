@@ -8,13 +8,19 @@ import type {
   StreamSource,
   TvFocusArea,
 } from '../types/stream';
-import { categoryLabel, formatDateTime } from '../utils/streamHelpers';
+import {
+  categoryLabel,
+  formatDateTime,
+  getSourceVariantLabel,
+} from '../utils/streamHelpers';
 
 type SourceListPanelProps = {
+  allSources: StreamSource[];
   accessibleSourcesCount: number;
   disabledSourcesCount: number;
   visibleSources: StreamSource[];
   activeSourceId: string;
+  activeVariantIndex: number;
   isAdmin: boolean;
   canViewContent: boolean;
   isLoadingSources: boolean;
@@ -48,21 +54,25 @@ type SourceListPanelProps = {
   onRunManualHealthScan: () => void;
   onApplyAlphabeticalSort: () => void;
   onSelectSource: (id: string) => void;
+  onSelectSourceVariant: (sourceId: string, variantIndex: number) => void;
   onReorderPreview: (fromId: string, toId: string) => void;
   onReorderDrop: (fromId: string, toId: string) => void;
   onToggleSourceEnabled: (id: string) => Promise<void>;
   onUpdateSource: (
     id: string,
-    updates: { name: string; url: string; category: SourceCategory },
+    updates: { name: string; urls: string[]; category: SourceCategory },
   ) => Promise<boolean>;
+  onMergeSourceIntoTarget: (sourceId: string, targetId: string) => Promise<boolean>;
   onRemoveSource: (id: string) => Promise<void>;
 };
 
 export function SourceListPanel({
+  allSources,
   accessibleSourcesCount,
   disabledSourcesCount,
   visibleSources,
   activeSourceId,
+  activeVariantIndex,
   isAdmin,
   canViewContent,
   isLoadingSources,
@@ -96,16 +106,21 @@ export function SourceListPanel({
   onRunManualHealthScan,
   onApplyAlphabeticalSort,
   onSelectSource,
+  onSelectSourceVariant,
   onReorderPreview,
   onReorderDrop,
   onToggleSourceEnabled,
   onUpdateSource,
+  onMergeSourceIntoTarget,
   onRemoveSource,
 }: SourceListPanelProps) {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
-  const [editUrl, setEditUrl] = useState('');
+  const [editUrls, setEditUrls] = useState<string[]>(['']);
   const [editCategory, setEditCategory] = useState<SourceCategory>('sports');
+  const [mergeTargetId, setMergeTargetId] = useState('');
+  const [isMerging, setIsMerging] = useState(false);
+
   const [draggingSourceId, setDraggingSourceId] = useState<string | null>(null);
   const [dragOverSourceId, setDragOverSourceId] = useState<string | null>(null);
   const [togglingEnabledId, setTogglingEnabledId] = useState<string | null>(null);
@@ -123,27 +138,70 @@ export function SourceListPanel({
 
   function startEditing(source: StreamSource) {
     if (!isAdmin) return;
+    const initialUrls = source.urls && source.urls.length > 0 ? [...source.urls] : [source.url];
     setEditingId(source.id);
     setEditName(source.name);
-    setEditUrl(source.url);
+    setEditUrls(initialUrls);
     setEditCategory(source.category);
+    setMergeTargetId('');
   }
 
   function cancelEditing() {
     setEditingId(null);
     setEditName('');
-    setEditUrl('');
+    setEditUrls(['']);
     setEditCategory('sports');
+    setMergeTargetId('');
+  }
+
+  function handleEditUrlChange(index: number, value: string) {
+    setEditUrls((prev) => prev.map((item, idx) => (idx === index ? value : item)));
+  }
+
+  function handleAddEditBackupUrl() {
+    setEditUrls((prev) => [...prev, '']);
+  }
+
+  function handleRemoveEditUrl(index: number) {
+    setEditUrls((prev) => {
+      if (prev.length <= 1) return prev;
+      return prev.filter((_, idx) => idx !== index);
+    });
+  }
+
+  function handlePromoteEditUrlToPrimary(index: number) {
+    if (index <= 0) return;
+    setEditUrls((prev) => {
+      if (index >= prev.length) return prev;
+      const next = [...prev];
+      const [chosen] = next.splice(index, 1);
+      next.unshift(chosen);
+      return next;
+    });
   }
 
   async function handleSaveEdit(id: string) {
     const ok = await onUpdateSource(id, {
       name: editName,
-      url: editUrl,
+      urls: editUrls,
       category: editCategory,
     });
     if (ok) {
       setEditingId(null);
+    }
+  }
+
+  async function handleMergeClick(sourceId: string) {
+    if (!mergeTargetId || isMerging) return;
+    setIsMerging(true);
+    try {
+      const ok = await onMergeSourceIntoTarget(sourceId, mergeTargetId);
+      if (ok) {
+        setEditingId(null);
+        setMergeTargetId('');
+      }
+    } finally {
+      setIsMerging(false);
     }
   }
 
@@ -275,8 +333,8 @@ export function SourceListPanel({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <p className="text-xs text-zinc-500">
               {isAdmin
-                ? 'Kaynaklari silmeden Aktif/Pasif yapabilir, yildizla favorilere ekleyebilirsin.'
-                : 'Kanallari arayabilir veya yildiz ikonuyla favorilerine ekleyebilirsin.'}
+                ? 'Her kanala birden fazla yedek link ekleyebilir, silmeden Aktif/Pasif yapabilirsin.'
+                : 'Kanallari arayabilir, yildizla favorileyebilir veya yedek link secebilirsin.'}
             </p>
             <div className="flex flex-wrap items-center gap-2">
               <button
@@ -374,8 +432,7 @@ export function SourceListPanel({
                 </span>
               </div>
               <p className="mt-1 text-[11px] text-zinc-500">
-                Oto tarama acikken sistem aktif kaynaklari arka planda kontrol eder. Oynatilan ve
-                pasif kaynaklar taranmaz.
+                Oto tarama aktif kanallarin tum yedek linklerini arka planda kontrol eder.
               </p>
               {healthScanMessage && (
                 <p className="mt-1 text-xs text-emerald-300">{healthScanMessage}</p>
@@ -420,7 +477,13 @@ export function SourceListPanel({
                 const isFavorite = favoriteIds.has(source.id);
                 const isToggling = togglingEnabledId === source.id;
                 const sourceOrder = index + 1;
+                const urlCount = source.urls?.length ?? 1;
+                const backupCount = Math.max(0, urlCount - 1);
                 const health = sourceHealthById[source.id];
+                const mergeCandidates =
+                  editingId === source.id
+                    ? allSources.filter((item) => item.id !== source.id)
+                    : [];
 
                 return (
                   <article
@@ -474,6 +537,11 @@ export function SourceListPanel({
                             <span className="mr-1.5 text-zinc-400">{sourceOrder}.</span>
                             {source.name}
                           </p>
+                          {backupCount > 0 && (
+                            <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                              +{backupCount} Yedek
+                            </span>
+                          )}
                           {!source.enabled && (
                             <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-amber-300">
                               Pasif
@@ -490,8 +558,11 @@ export function SourceListPanel({
                             }`}
                             title={health.detail}
                           >
-                            {health.status === 'ok' ? 'Saglik: Calisiyor' : 'Saglik: Sorunlu'} -{' '}
-                            {formatDateTime(new Date(health.checkedAt).toISOString())}
+                            {health.status === 'ok' ? 'Saglik: Calisiyor' : 'Saglik: Sorunlu'}
+                            {health.totalCount && health.totalCount > 1
+                              ? ` (${health.workingCount ?? 0}/${health.totalCount} link)`
+                              : ''}{' '}
+                            - {formatDateTime(new Date(health.checkedAt).toISOString())}
                           </p>
                         )}
                       </div>
@@ -555,9 +626,35 @@ export function SourceListPanel({
                       )}
                     </div>
 
+                    {isActive && urlCount > 1 && source.enabled && (
+                      <div
+                        className="mt-2.5 flex flex-wrap items-center gap-1.5 border-t border-zinc-800/80 pt-2"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <span className="text-[11px] text-zinc-400">Alternatif:</span>
+                        {source.urls.map((_, vIdx) => {
+                          const selected = activeVariantIndex === vIdx;
+                          return (
+                            <button
+                              key={`${source.id}-var-${vIdx}`}
+                              type="button"
+                              onClick={() => onSelectSourceVariant(source.id, vIdx)}
+                              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                                selected
+                                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-cyan-500/60 hover:text-cyan-200'
+                              }`}
+                            >
+                              {getSourceVariantLabel(vIdx)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
                     {isAdmin && editingId === source.id && (
                       <div
-                        className="mt-3 space-y-2 border-t border-zinc-800 pt-3"
+                        className="mt-3 space-y-2.5 border-t border-zinc-800 pt-3"
                         onClick={(event) => event.stopPropagation()}
                       >
                         <input
@@ -566,13 +663,61 @@ export function SourceListPanel({
                           placeholder="Kaynak adi"
                           className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400"
                         />
-                        <input
-                          value={editUrl}
-                          onChange={(event) => setEditUrl(event.target.value)}
-                          placeholder="https://..."
-                          className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400"
-                        />
-                        <div className="flex items-center gap-2">
+
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] text-zinc-400">
+                            Yayin Linkleri (Ilk sira Ana Yayin olarak acilir):
+                          </p>
+                          {editUrls.map((urlVal, uIdx) => (
+                            <div key={`edit-url-${uIdx}`} className="flex items-center gap-1.5">
+                              <span
+                                className={`shrink-0 rounded border px-2 py-1.5 text-[11px] font-medium ${
+                                  uIdx === 0
+                                    ? 'border-cyan-500/50 bg-cyan-500/10 text-cyan-200'
+                                    : 'border-zinc-700 bg-zinc-900 text-zinc-300'
+                                }`}
+                              >
+                                {uIdx === 0 ? 'Ana' : `Yedek ${uIdx}`}
+                              </span>
+                              <input
+                                value={urlVal}
+                                onChange={(event) => handleEditUrlChange(uIdx, event.target.value)}
+                                placeholder="https://..."
+                                className="min-w-0 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-sm outline-none transition focus:border-cyan-400"
+                              />
+                              {uIdx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handlePromoteEditUrlToPrimary(uIdx)}
+                                  className="shrink-0 rounded border border-zinc-700 px-2 py-1.5 text-[11px] text-cyan-200 transition hover:border-cyan-400"
+                                  title="Bu yedek linki Ana Yayin (1. sira) yap"
+                                >
+                                  Ana Yap
+                                </button>
+                              )}
+                              {editUrls.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveEditUrl(uIdx)}
+                                  className="shrink-0 rounded border border-zinc-700 px-2 py-1.5 text-[11px] text-zinc-400 transition hover:border-rose-400 hover:text-rose-300"
+                                  title="Bu linki sil"
+                                >
+                                  Sil
+                                </button>
+                              )}
+                            </div>
+                          ))}
+
+                          <button
+                            type="button"
+                            onClick={handleAddEditBackupUrl}
+                            className="rounded-md border border-dashed border-cyan-500/40 px-2.5 py-1 text-xs text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/10"
+                          >
+                            + Yedek Link Ekle
+                          </button>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2">
                           <select
                             value={editCategory}
                             onChange={(event) =>
@@ -601,6 +746,35 @@ export function SourceListPanel({
                             Iptal
                           </button>
                         </div>
+
+                        {mergeCandidates.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800/80 pt-2.5 text-xs">
+                            <span className="text-[11px] text-zinc-400">
+                              Baska kanala yedek olarak tasi:
+                            </span>
+                            <select
+                              value={mergeTargetId}
+                              onChange={(event) => setMergeTargetId(event.target.value)}
+                              className="min-w-[140px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                            >
+                              <option value="">Hedef kanal sec...</option>
+                              {mergeCandidates.map((cand) => (
+                                <option key={cand.id} value={cand.id}>
+                                  {cand.name}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={!mergeTargetId || isMerging}
+                              onClick={() => void handleMergeClick(source.id)}
+                              className="rounded border border-amber-400/60 bg-amber-400/10 px-2.5 py-1 text-xs font-medium text-amber-200 transition hover:border-amber-300 disabled:cursor-not-allowed disabled:opacity-50"
+                              title="Bu kaynagin tum linklerini secilen kanala yedek olarak ekler ve bu satiri kaldirir"
+                            >
+                              {isMerging ? 'Tasiniyor...' : 'Yedek Yap'}
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
                   </article>

@@ -6,7 +6,12 @@ import type {
   StreamSource,
   UserRole,
 } from '../types/stream';
-import { isValidEmail, sanitizeSources, toStoredSourcePayload } from '../utils/streamHelpers';
+import {
+  isValidEmail,
+  sanitizeSources,
+  serializeSourceUrls,
+  toStoredSourcePayload,
+} from '../utils/streamHelpers';
 
 function readEnv(value: unknown, fallback = ''): string {
   if (typeof value !== 'string') return fallback;
@@ -170,11 +175,16 @@ export async function fetchCloudSources(): Promise<FetchCloudSourcesResult> {
 }
 
 export async function insertCloudSource(
-  draft: { name: string; url: string; category: SourceCategory; enabled: boolean },
+  draft: { name: string; urls: string[]; category: SourceCategory; enabled: boolean },
   sortOrder?: number,
 ): Promise<{ source: StreamSource | null; errorMessage: string | null }> {
   if (!supabase) {
     return { source: null, errorMessage: 'Supabase baglantisi yok.' };
+  }
+
+  const serializedUrl = serializeSourceUrls(draft.urls);
+  if (!serializedUrl) {
+    return { source: null, errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
 
   const stored = toStoredSourcePayload(draft.name, draft.category);
@@ -182,7 +192,7 @@ export async function insertCloudSource(
     .from(SUPABASE_TABLE)
     .insert({
       name: stored.name,
-      url: draft.url,
+      url: serializedUrl,
       category: stored.category,
       enabled: draft.enabled,
       ...(typeof sortOrder === 'number' ? { sort_order: sortOrder } : {}),
@@ -204,10 +214,15 @@ export async function insertCloudSource(
 
 export async function updateCloudSource(
   id: string,
-  updates: { name: string; url: string; category: SourceCategory; enabled?: boolean },
+  updates: { name: string; urls: string[]; category: SourceCategory; enabled?: boolean },
 ): Promise<{ errorMessage: string | null }> {
   if (!supabase) {
     return { errorMessage: 'Supabase baglantisi yok.' };
+  }
+
+  const serializedUrl = serializeSourceUrls(updates.urls);
+  if (!serializedUrl) {
+    return { errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
 
   const stored = toStoredSourcePayload(updates.name, updates.category);
@@ -215,7 +230,7 @@ export async function updateCloudSource(
     .from(SUPABASE_TABLE)
     .update({
       name: stored.name,
-      url: updates.url,
+      url: serializedUrl,
       category: stored.category,
       ...(typeof updates.enabled === 'boolean' ? { enabled: updates.enabled } : {}),
     })
@@ -242,10 +257,11 @@ export async function persistCloudSourceOrder(
 
   const payload = nextSources.map((source, index) => {
     const stored = toStoredSourcePayload(source.name, source.category);
+    const urls = source.urls && source.urls.length > 0 ? source.urls : [source.url];
     return {
       id: source.id,
       name: stored.name,
-      url: source.url,
+      url: serializeSourceUrls(urls),
       category: stored.category,
       enabled: source.enabled,
       sort_order: index + 1,

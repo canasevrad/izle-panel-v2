@@ -2,6 +2,7 @@ import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useS
 import type { SourceHealthRecord, SourceHealthStatus, StreamSource } from '../types/stream';
 import {
   AUTO_HEALTH_CHECK_INTERVAL_MS,
+  getSourceVariantLabel,
   HEALTH_CHECK_SPACING_MS,
   HEALTH_CHECK_TIMEOUT_MS,
   wait,
@@ -24,6 +25,42 @@ type UseSourceHealthScannerResult = {
   healthScanMessage: string;
   runSourceHealthScan: (origin?: 'auto' | 'manual') => Promise<void>;
 };
+
+async function probeSingleUrl(targetUrl: string): Promise<{ ok: boolean; detail: string }> {
+  if (window.location.protocol === 'https:' && targetUrl.startsWith('http://')) {
+    return { ok: false, detail: 'HTTPS sayfada HTTP kaynak acilmaz' };
+  }
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(targetUrl, {
+      method: 'HEAD',
+      mode: 'no-cors',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+
+    if (response.type === 'opaque' || response.ok) {
+      return {
+        ok: true,
+        detail:
+          response.type === 'opaque'
+            ? 'Erisim var (opaque response)'
+            : `HTTP ${response.status}`,
+      };
+    }
+    return { ok: false, detail: `HTTP ${response.status}` };
+  } catch (error) {
+    return {
+      ok: false,
+      detail: error instanceof Error ? error.message : 'Ag hatasi',
+    };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
 
 export function useSourceHealthScanner({
   sources,
@@ -70,49 +107,34 @@ export function useSourceHealthScanner({
 
       setIsHealthScanRunning(true);
       if (origin === 'manual') {
-        setHealthScanMessage(`Saglik taramasi basladi (${candidates.length} kaynak)...`);
+        setHealthScanMessage(`Saglik taramasi basladi (${candidates.length} kanal)...`);
       }
 
       let okCount = 0;
       let failCount = 0;
 
       for (const source of candidates) {
-        let status: SourceHealthStatus = 'failed';
-        let detail = 'Yanit alinamadi';
+        const urlList = source.urls && source.urls.length > 0 ? source.urls : [source.url];
+        let workingCount = 0;
+        const details: string[] = [];
 
-        if (window.location.protocol === 'https:' && source.url.startsWith('http://')) {
-          status = 'failed';
-          detail = 'HTTPS sayfada HTTP kaynak acilmaz';
-        } else {
-          const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
+        for (let idx = 0; idx < urlList.length; idx += 1) {
+          const probe = await probeSingleUrl(urlList[idx]);
+          if (probe.ok) {
+            workingCount += 1;
+          }
+          if (urlList.length > 1) {
+            details.push(`${getSourceVariantLabel(idx)}: ${probe.ok ? 'Acik' : probe.detail}`);
+          } else {
+            details.push(probe.detail);
+          }
 
-          try {
-            const response = await fetch(source.url, {
-              method: 'HEAD',
-              mode: 'no-cors',
-              cache: 'no-store',
-              signal: controller.signal,
-            });
-
-            if (response.type === 'opaque' || response.ok) {
-              status = 'ok';
-              detail =
-                response.type === 'opaque'
-                  ? 'Erisim var (opaque response)'
-                  : `HTTP ${response.status}`;
-            } else {
-              status = 'failed';
-              detail = `HTTP ${response.status}`;
-            }
-          } catch (error) {
-            status = 'failed';
-            detail = error instanceof Error ? error.message : 'Ag hatasi';
-          } finally {
-            window.clearTimeout(timeoutId);
+          if (idx + 1 < urlList.length) {
+            await wait(180);
           }
         }
 
+        const status: SourceHealthStatus = workingCount > 0 ? 'ok' : 'failed';
         if (status === 'ok') {
           okCount += 1;
         } else {
@@ -124,7 +146,9 @@ export function useSourceHealthScanner({
           [source.id]: {
             status,
             checkedAt: Date.now(),
-            detail,
+            detail: details.join(' | '),
+            workingCount,
+            totalCount: urlList.length,
           },
         }));
 

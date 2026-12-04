@@ -52,6 +52,7 @@ export const defaultSources: StreamSource[] = [
     id: crypto.randomUUID(),
     name: 'TRT Spor (ornek)',
     url: 'https://www.youtube.com/embed/jfKfPfyJRdk',
+    urls: ['https://www.youtube.com/embed/jfKfPfyJRdk'],
     category: 'sports',
     enabled: true,
   },
@@ -71,6 +72,53 @@ export function normalizeUrl(input: string): string {
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
+}
+
+export function splitRawUrlCandidates(raw: string): string[] {
+  return raw
+    .split(/\r?\n|\s*\|\|\s*/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+export function parseSourceUrlList(rawUrl: unknown, rawUrls?: unknown): string[] {
+  const rawParts: string[] = [];
+
+  if (Array.isArray(rawUrls) && rawUrls.length > 0) {
+    for (const item of rawUrls) {
+      if (typeof item === 'string') {
+        rawParts.push(...splitRawUrlCandidates(item));
+      }
+    }
+  } else if (typeof rawUrl === 'string') {
+    rawParts.push(...splitRawUrlCandidates(rawUrl));
+  }
+
+  const seen = new Set<string>();
+  const validUrls: string[] = [];
+
+  for (const candidate of rawParts) {
+    const normalized = normalizeUrl(candidate);
+    if (!isValidUrl(normalized)) continue;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    validUrls.push(normalized);
+  }
+
+  return validUrls;
+}
+
+export function serializeSourceUrls(urls: string[]): string {
+  return parseSourceUrlList('', urls).join('\n');
+}
+
+export function getSourceVariantLabel(index: number): string {
+  return index === 0 ? 'Ana Yayin' : `Yedek ${index}`;
+}
+
+export function getSourceVariantShortLabel(index: number): string {
+  return index === 0 ? 'Ana' : `Yedek ${index}`;
 }
 
 export function isValidEmail(value: string): boolean {
@@ -352,19 +400,20 @@ export function sanitizeSources(input: unknown): StreamSource[] {
       if (!item || typeof item !== 'object') return null;
 
       const source = item as Partial<StreamSource>;
-      const normalizedUrl = normalizeUrl(String(source.url ?? ''));
+      const parsedUrls = parseSourceUrlList(source.url, source.urls);
       const rawName = String(source.name ?? '').trim();
       const storedCategory = String(source.category ?? 'tv');
       const displayCategory = getDisplayCategoryFromStored(storedCategory, rawName);
 
-      if (!rawName || !isValidUrl(normalizedUrl) || !displayCategory) {
+      if (!rawName || parsedUrls.length === 0 || !displayCategory) {
         return null;
       }
 
       return {
         id: source.id && source.id.trim() ? source.id : crypto.randomUUID(),
         name: stripCategoryPrefixes(rawName),
-        url: normalizedUrl,
+        url: parsedUrls[0],
+        urls: parsedUrls,
         category: displayCategory,
         enabled: source.enabled ?? true,
       } satisfies StreamSource;
