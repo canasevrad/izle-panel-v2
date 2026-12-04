@@ -4,6 +4,7 @@ import { AuthPanel } from './components/AuthPanel';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
 import { SourceManagementPanels } from './components/SourceManagementPanels';
+import { TvRemoteControlPanel } from './components/TvRemoteControlPanel';
 import {
   areSourceListsEqual,
   describeSourceDiff,
@@ -11,6 +12,7 @@ import {
 } from './hooks/useRealtimeSourcesSync';
 import { useSourceHealthScanner } from './hooks/useSourceHealthScanner';
 import { useTvNavigation } from './hooks/useTvNavigation';
+import { useTvRemoteCast } from './hooks/useTvRemoteCast';
 import {
   ADMIN_EMAIL,
   deleteCloudSource,
@@ -820,6 +822,138 @@ export default function App() {
       setTvFocusArea('sources');
     }
   }, [computeStepTarget, isTvMode, selectSourceBase, setFocusedSourceId, setTvFocusArea]);
+
+  const handleRemoteOpenSource = useCallback(
+    (targetSourceId: string, variantIdx: number): { ok: boolean; label: string } => {
+      const target = accessibleSources.find(
+        (item) => item.id === targetSourceId && item.enabled,
+      );
+      if (!target) {
+        return { ok: false, label: '' };
+      }
+
+      if (!visibleSources.some((item) => item.id === target.id)) {
+        setSelectedCategoryFilter('all');
+      }
+      if (searchQuery.trim()) {
+        setSearchQuery('');
+      }
+
+      const targetUrls = target.urls && target.urls.length > 0 ? target.urls : [target.url];
+      const safeVar = variantIdx >= 0 && variantIdx < targetUrls.length ? variantIdx : 0;
+
+      if (isMultiView) {
+        setMultiViewMode('single');
+      }
+
+      if (target.id === activeSourceId && safeVar === safeActiveVariantIndex) {
+        reloadActiveSource();
+      } else {
+        selectSourceWithVariant(target.id, safeVar);
+        if (isTvMode) {
+          setFocusedSourceId(target.id);
+        }
+      }
+
+      return { ok: true, label: target.name };
+    },
+    [
+      accessibleSources,
+      activeSourceId,
+      isMultiView,
+      isTvMode,
+      reloadActiveSource,
+      safeActiveVariantIndex,
+      searchQuery,
+      selectSourceWithVariant,
+      setFocusedSourceId,
+      visibleSources,
+    ],
+  );
+
+  const handleRemoteCycleVariant = useCallback((): string => {
+    if (!rawActiveSource || activeVariantUrls.length <= 1) {
+      return 'Bu kanalda yedek link yok';
+    }
+    const nextIdx = (safeActiveVariantIndex + 1) % activeVariantUrls.length;
+    handleSelectActiveVariant(nextIdx);
+    return `${getSourceVariantLabel(nextIdx)} secildi`;
+  }, [activeVariantUrls.length, handleSelectActiveVariant, rawActiveSource, safeActiveVariantIndex]);
+
+  const handleRemoteToggleMute = useCallback((): string => {
+    const video = videoRef.current;
+    if (!video || playbackMode !== 'video') {
+      return 'Iframe yayinda ses TV kumandasindan ayarlanir';
+    }
+    const nextMuted = !video.muted;
+    video.muted = nextMuted;
+    if (!nextMuted && video.volume === 0) {
+      video.volume = 1;
+    }
+    if (!nextMuted && video.paused) {
+      void video.play().catch(() => undefined);
+    }
+    return nextMuted ? 'TV sesi kapatildi' : 'TV sesi acildi';
+  }, [playbackMode]);
+
+  const {
+    isTvReceiver,
+    toggleTvReceiverMode,
+    thisDeviceName,
+    remoteReceivers,
+    selectedTargetId,
+    setSelectedTargetId,
+    activeTargetReceiver,
+    castStatusNotice,
+    remoteOsdMessage,
+    castSourceToTv,
+    sendTvCommand,
+  } = useTvRemoteCast({
+    storageMode,
+    authUserEmail,
+    canViewContent,
+    activeSourceId,
+    activeSourceName: activeSource?.name ?? '',
+    activeVariantIndex: safeActiveVariantIndex,
+    activeVariantCount: activeVariantUrls.length,
+    isOledStageMode,
+    onRemoteOpenSource: handleRemoteOpenSource,
+    onRemoteReload: () => {
+      reloadActiveSource();
+      return 'Yayin yenilendi';
+    },
+    onRemoteCycleVariant: handleRemoteCycleVariant,
+    onRemotePrevChannel: () => {
+      switchToPreviousSource();
+      return 'Onceki kanala gecildi';
+    },
+    onRemoteNextChannel: () => {
+      switchToNextSource();
+      return 'Sonraki kanala gecildi';
+    },
+    onRemoteZap: () => {
+      zapToPreviousChannel();
+      return 'Onceki kanala donuldu (Zap)';
+    },
+    onRemoteToggleOledStage: () => {
+      const nextStage = !isOledStageMode;
+      setIsOledStageMode(nextStage);
+      return nextStage ? 'OLED Sahne acildi' : 'OLED Sahne kapatildi';
+    },
+    onRemoteToggleMute: handleRemoteToggleMute,
+    onRemoteToggleLeftPanel: () => {
+      if (isOledStageMode) {
+        setIsOledStageMode(false);
+        setLeftPanelMode('open');
+        openLeftPanel();
+        return 'Kanal listesi acildi';
+      }
+      toggleLeftPanel();
+      return 'Kanal listesi degistirildi';
+    },
+  });
+
+  const canCastToTv = remoteReceivers.length > 0;
 
   const scheduleLeftPanelOpenFromEdge = useCallback(() => {
     if (isTvMode || !isLeftPanelAuto || isLeftPanelOpen) return;
@@ -1825,6 +1959,23 @@ export default function App() {
               />
             )}
 
+            {storageMode === 'cloud' && canViewContent && (
+              <TvRemoteControlPanel
+                isTvReceiver={isTvReceiver}
+                onToggleTvReceiver={toggleTvReceiverMode}
+                thisDeviceName={thisDeviceName}
+                remoteReceivers={remoteReceivers}
+                selectedTargetId={selectedTargetId}
+                onSelectTargetId={setSelectedTargetId}
+                activeTargetReceiver={activeTargetReceiver}
+                castStatusNotice={castStatusNotice}
+                localActiveSource={activeSource}
+                localActiveVariantIndex={safeActiveVariantIndex}
+                onCastSourceToTv={castSourceToTv}
+                onSendTvCommand={sendTvCommand}
+              />
+            )}
+
             <SourceListPanel
               allSources={sources}
               accessibleSourcesCount={accessibleSources.length}
@@ -1870,6 +2021,10 @@ export default function App() {
               healthScanMessage={healthScanMessage}
               onRunManualHealthScan={() => void runSourceHealthScan('manual')}
               onApplyAlphabeticalSort={() => void applyAlphabeticalSort()}
+              canCastToTv={canCastToTv}
+              tvActiveSourceId={activeTargetReceiver?.activeSourceId ?? ''}
+              tvActiveVariantIndex={activeTargetReceiver?.activeVariantIndex ?? 0}
+              onCastSourceToTv={castSourceToTv}
               onSelectSource={selectSource}
               onSelectSourceVariant={handleSelectSourceVariant}
               onReorderPreview={handleReorderPreview}
@@ -1943,7 +2098,13 @@ export default function App() {
           isOledStageMode={isOledStageMode}
           onToggleOledStageMode={toggleOledStageMode}
           onOpenChannelsFromStage={handleOpenChannelsFromStage}
-          channelNumberOsd={channelNumberOsd}
+          channelNumberOsd={remoteOsdMessage || channelNumberOsd}
+          canCastToTv={canCastToTv}
+          onCastActiveSourceToTv={() => {
+            if (activeSource) {
+              castSourceToTv(activeSource.id, activeSource.name, safeActiveVariantIndex);
+            }
+          }}
           onToggleFullscreen={() => void toggleFullscreen()}
           onOpenActiveSourceInNewTab={openActiveSourceInNewTab}
           playerState={playerState}

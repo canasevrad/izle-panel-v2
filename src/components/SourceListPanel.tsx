@@ -53,6 +53,10 @@ type SourceListPanelProps = {
   healthScanMessage: string;
   onRunManualHealthScan: () => void;
   onApplyAlphabeticalSort: () => void;
+  canCastToTv: boolean;
+  tvActiveSourceId: string;
+  tvActiveVariantIndex: number;
+  onCastSourceToTv: (sourceId: string, sourceName: string, variantIndex?: number) => void;
   onSelectSource: (id: string) => void;
   onSelectSourceVariant: (sourceId: string, variantIndex: number) => void;
   onReorderPreview: (fromId: string, toId: string) => void;
@@ -105,6 +109,10 @@ export function SourceListPanel({
   healthScanMessage,
   onRunManualHealthScan,
   onApplyAlphabeticalSort,
+  canCastToTv,
+  tvActiveSourceId,
+  tvActiveVariantIndex,
+  onCastSourceToTv,
   onSelectSource,
   onSelectSourceVariant,
   onReorderPreview,
@@ -543,6 +551,11 @@ export function SourceListPanel({
                             <span className="mr-1.5 text-zinc-400">{sourceOrder}.</span>
                             {source.name}
                           </p>
+                          {canCastToTv && source.id === tvActiveSourceId && (
+                            <span className="rounded border border-emerald-400/60 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                              📺 TV&apos;de Acik
+                            </span>
+                          )}
                           {backupCount > 0 && (
                             <span className="rounded border border-cyan-500/40 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
                               +{backupCount} Yedek
@@ -573,9 +586,26 @@ export function SourceListPanel({
                         )}
                       </div>
 
-                      {isAdmin && (
+                      {((canCastToTv && source.enabled) || isAdmin) && (
                         <div className="flex flex-wrap items-center justify-end gap-1.5">
-                          {canReorder && (
+                          {canCastToTv && source.enabled && (
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                onCastSourceToTv(source.id, source.name, 0);
+                              }}
+                              className={`rounded border px-2.5 py-1 text-xs font-semibold transition active:scale-[0.97] ${
+                                source.id === tvActiveSourceId
+                                  ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100 hover:bg-emerald-500/30'
+                                  : 'border-emerald-500/60 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400 hover:bg-emerald-500/20'
+                              }`}
+                              title="Telefonda oynatmadan dogrudan acik TV ekraninda baslat"
+                            >
+                              📺 TV&apos;de Ac
+                            </button>
+                          )}
+                          {isAdmin && canReorder && (
                             <button
                               type="button"
                               draggable
@@ -588,46 +618,50 @@ export function SourceListPanel({
                               Surukle
                             </button>
                           )}
-                          <button
-                            type="button"
-                            disabled={isToggling}
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void handleToggleEnabledClick(source.id);
-                            }}
-                            className={`rounded border px-2 py-1 text-xs font-medium transition disabled:opacity-60 ${
-                              source.enabled
-                                ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
-                                : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:border-amber-400'
-                            }`}
-                            title={
-                              source.enabled
-                                ? 'Kaynagi silmeden pasife al (izleyicilerden gizlenir)'
-                                : 'Kaynagi tekrar aktif et'
-                            }
-                          >
-                            {isToggling ? '...' : source.enabled ? 'Aktif' : 'Pasif'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              startEditing(source);
-                            }}
-                            className="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-200 hover:border-cyan-400 hover:text-cyan-300"
-                          >
-                            Duzenle
-                          </button>
-                          <button
-                            type="button"
-                            onClick={(event) => {
-                              event.stopPropagation();
-                              void handleDelete(source.id);
-                            }}
-                            className="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:border-red-400 hover:text-red-300"
-                          >
-                            Sil
-                          </button>
+                          {isAdmin && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={isToggling}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void handleToggleEnabledClick(source.id);
+                                }}
+                                className={`rounded border px-2 py-1 text-xs font-medium transition disabled:opacity-60 ${
+                                  source.enabled
+                                    ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300 hover:border-emerald-400'
+                                    : 'border-amber-500/50 bg-amber-500/10 text-amber-300 hover:border-amber-400'
+                                }`}
+                                title={
+                                  source.enabled
+                                    ? 'Kaynagi silmeden pasife al (izleyicilerden gizlenir)'
+                                    : 'Kaynagi tekrar aktif et'
+                                }
+                              >
+                                {isToggling ? '...' : source.enabled ? 'Aktif' : 'Pasif'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  startEditing(source);
+                                }}
+                                className="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-200 hover:border-cyan-400 hover:text-cyan-300"
+                              >
+                                Duzenle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  void handleDelete(source.id);
+                                }}
+                                className="rounded border border-zinc-700 px-2 py-1 text-xs text-zinc-300 hover:border-red-400 hover:text-red-300"
+                              >
+                                Sil
+                              </button>
+                            </>
+                          )}
                         </div>
                       )}
                     </div>
@@ -649,6 +683,32 @@ export function SourceListPanel({
                                 selected
                                   ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
                                   : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-cyan-500/60 hover:text-cyan-200'
+                              }`}
+                            >
+                              {getSourceVariantLabel(vIdx)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {canCastToTv && source.id === tvActiveSourceId && urlCount > 1 && source.enabled && (
+                      <div
+                        className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-emerald-500/20 pt-2"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <span className="text-[11px] text-emerald-300/90">TV Yedek Sec:</span>
+                        {source.urls.map((_, vIdx) => {
+                          const tvSelected = tvActiveVariantIndex === vIdx;
+                          return (
+                            <button
+                              key={`${source.id}-tv-var-${vIdx}`}
+                              type="button"
+                              onClick={() => onCastSourceToTv(source.id, source.name, vIdx)}
+                              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                                tvSelected
+                                  ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-emerald-400/60 hover:text-emerald-200'
                               }`}
                             >
                               {getSourceVariantLabel(vIdx)}

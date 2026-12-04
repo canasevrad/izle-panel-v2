@@ -1,6 +1,8 @@
 import type { CategoryFilter } from '../types/stream';
 
 const LAST_WATCHED_STORAGE_PREFIX = 'stream-hub-last-watched-v2';
+const DEVICE_ID_STORAGE_KEY = 'stream-hub-device-id-v2';
+const TV_RECEIVER_PREF_KEY = 'stream-hub-tv-receiver-mode-v2';
 
 export type LastWatchedRecord = {
   sourceId: string;
@@ -13,6 +15,58 @@ export function isSmartTvBrowser(): boolean {
   if (typeof navigator === 'undefined') return false;
   const ua = navigator.userAgent || '';
   return /(Web0S|webOS|LG Browser|NetCast|LGE|SmartTV|SMART-TV|HbbTV|Tizen|VIDAA|BRAVIA)/i.test(ua);
+}
+
+export function detectDeviceDisplayName(): string {
+  if (typeof navigator === 'undefined') return 'Tarayici';
+  const ua = navigator.userAgent || '';
+  if (/(Web0S|webOS|LG Browser|NetCast|LGE)/i.test(ua)) return 'LG webOS TV';
+  if (/(SmartTV|SMART-TV|HbbTV|Tizen|VIDAA|BRAVIA)/i.test(ua)) return 'Akilli TV';
+  if (/iPad/i.test(ua)) return 'iPad';
+  if (/iPhone/i.test(ua)) return 'iPhone';
+  if (/Android/i.test(ua)) return /Mobile/i.test(ua) ? 'Android Telefon' : 'Android Cihaz';
+  if (/Windows/i.test(ua)) return 'Windows PC';
+  if (/Macintosh|Mac OS X/i.test(ua)) return 'Mac';
+  if (/Linux/i.test(ua)) return 'Bilgisayar';
+  return 'Tarayici';
+}
+
+export function getOrCreateDeviceId(): string {
+  const fallback = `dev-${Math.random().toString(36).slice(2, 10)}`;
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const existing = localStorage.getItem(DEVICE_ID_STORAGE_KEY);
+    if (existing && existing.trim()) return existing.trim();
+    const created =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : fallback;
+    localStorage.setItem(DEVICE_ID_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return fallback;
+  }
+}
+
+export function loadTvReceiverPreference(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const saved = localStorage.getItem(TV_RECEIVER_PREF_KEY);
+    if (saved === 'true') return true;
+    if (saved === 'false') return false;
+    return isSmartTvBrowser();
+  } catch {
+    return isSmartTvBrowser();
+  }
+}
+
+export function saveTvReceiverPreference(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(TV_RECEIVER_PREF_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage quota errors.
+  }
 }
 
 export function getRemoteColorAction(event: KeyboardEvent): RemoteColorAction {

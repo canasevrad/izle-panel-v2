@@ -68,6 +68,8 @@ type PlayerSectionProps = {
   onToggleOledStageMode: () => void;
   onOpenChannelsFromStage: () => void;
   channelNumberOsd: string;
+  canCastToTv: boolean;
+  onCastActiveSourceToTv: () => void;
   onToggleFullscreen: () => void;
   onOpenActiveSourceInNewTab: () => void;
   playerState: PlayerState;
@@ -113,6 +115,8 @@ export function PlayerSection({
   onToggleOledStageMode,
   onOpenChannelsFromStage,
   channelNumberOsd,
+  canCastToTv,
+  onCastActiveSourceToTv,
   onToggleFullscreen,
   onOpenActiveSourceInNewTab,
   playerState,
@@ -1250,6 +1254,17 @@ export function PlayerSection({
                 </button>
               );
             })}
+
+            {canCastToTv && !isMultiView && !isTvMode && activeSource?.enabled && (
+              <button
+                type="button"
+                onClick={onCastActiveSourceToTv}
+                className="rounded-md border border-emerald-500/60 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25"
+                title="Su an acik olan kanali (ve secili yedek linki) dogrudan TV ekraninda ac"
+              >
+                📺 TV&apos;de Ac
+              </button>
+            )}
 
             {!isMultiView && !isTvMode && browserSupportsPip && (
               <button
