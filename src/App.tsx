@@ -47,12 +47,18 @@ import type {
   TvPlayerControl,
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
+import {
+  buildInstantStreamTitle,
+  EPHEMERAL_SOURCE_ID_PREFIX,
+  isEphemeralSourceId,
+} from './utils/instantLinkHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
   AUTO_SWITCH_MIN_SOURCE_WAIT_MS,
   buildReorderedList,
   categoryLabel,
   getLocalSources,
+  getPlayerModeOverride,
   getSourceVariantLabel,
   getSourceVariantShortLabel,
   isDirectMediaUrl,
@@ -62,11 +68,14 @@ import {
   normalizeUrl,
   parseSourceUrlList,
   saveLocalSources,
+  setPlayerModeOverride,
   splitRawUrlCandidates,
+  type PlayerModeOverride,
 } from './utils/streamHelpers';
 
 export default function App() {
   const [sources, setSources] = useState<StreamSource[]>([]);
+  const [ephemeralSource, setEphemeralSource] = useState<StreamSource | null>(null);
   const [activeSourceId, setActiveSourceId] = useState('');
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
@@ -200,10 +209,12 @@ export default function App() {
     [accessibleSources, favoriteIds],
   );
 
-  const rawActiveSource = useMemo(
-    () => accessibleSources.find((source) => source.id === activeSourceId) ?? null,
-    [accessibleSources, activeSourceId],
-  );
+  const rawActiveSource = useMemo(() => {
+    if (ephemeralSource && activeSourceId === ephemeralSource.id) {
+      return ephemeralSource;
+    }
+    return accessibleSources.find((source) => source.id === activeSourceId) ?? null;
+  }, [ephemeralSource, accessibleSources, activeSourceId]);
 
   const activeVariantUrls = useMemo(
     () =>
@@ -552,6 +563,9 @@ export default function App() {
 
   const selectSourceWithVariant = useCallback(
     (id: string, variantIdx = 0) => {
+      if (!isEphemeralSourceId(id)) {
+        setEphemeralSource(null);
+      }
       prevActiveSourceIdRef.current = id;
       triedInCycleRef.current = new Set([id]);
       triedVariantsInSourceRef.current = new Set([variantIdx]);
@@ -569,6 +583,54 @@ export default function App() {
         });
       }
       setActiveSourceId(id);
+    },
+    [isMultiView],
+  );
+
+  const launchInstantStream = useCallback(
+    (
+      rawUrls: string[],
+      customTitle = '',
+      playerMode: PlayerModeOverride = 'auto',
+      variantIdx = 0,
+    ): { ok: boolean; label: string } => {
+      const validUrls = parseSourceUrlList('', rawUrls);
+      if (validUrls.length === 0) {
+        return { ok: false, label: '' };
+      }
+
+      for (const u of validUrls) {
+        setPlayerModeOverride(u, playerMode);
+      }
+
+      const resolvedTitle = buildInstantStreamTitle(customTitle, validUrls[0]);
+      const ephemeralId = `${EPHEMERAL_SOURCE_ID_PREFIX}${Date.now()}`;
+      const safeVar = variantIdx >= 0 && variantIdx < validUrls.length ? variantIdx : 0;
+
+      const transientSource: StreamSource = {
+        id: ephemeralId,
+        name: resolvedTitle,
+        url: validUrls[0],
+        urls: validUrls,
+        category: 'sports',
+        enabled: true,
+      };
+
+      if (isMultiView) {
+        setMultiViewMode('single');
+      }
+
+      setEphemeralSource(transientSource);
+      prevActiveSourceIdRef.current = ephemeralId;
+      triedInCycleRef.current = new Set([ephemeralId]);
+      triedVariantsInSourceRef.current = new Set([safeVar]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+      setActiveVariantIndex(safeVar);
+      setActiveSourceId(ephemeralId);
+      setReloadNonce((prev) => prev + 1);
+
+      return { ok: true, label: resolvedTitle };
     },
     [isMultiView],
   );
@@ -706,7 +768,32 @@ export default function App() {
     committedSourceIdRef.current = activeSourceId;
   }, [activeSourceId, accessibleSources]);
 
+  const exitEphemeralSource = useCallback((): string => {
+    setEphemeralSource(null);
+    const candidateId = committedSourceIdRef.current || previousWatchedSourceIdRef.current;
+    const fallback =
+      (candidateId
+        ? accessibleSources.find((item) => item.id === candidateId && item.enabled)
+        : undefined) ??
+      visibleSources.find((item) => item.enabled) ??
+      accessibleSources.find((item) => item.enabled);
+
+    if (fallback) {
+      selectSourceBase(fallback.id);
+      return `${fallback.name} kanalina donuldu`;
+    }
+
+    setActiveSourceId('');
+    setPlayerState('idle');
+    setPlayerMessage('Anlik yayin kapatildi.');
+    return 'Anlik yayin kapatildi';
+  }, [accessibleSources, selectSourceBase, visibleSources]);
+
   const zapToPreviousChannel = useCallback(() => {
+    if (ephemeralSource && activeSourceId === ephemeralSource.id) {
+      exitEphemeralSource();
+      return;
+    }
     const prevId = previousWatchedSourceIdRef.current;
     if (!prevId || prevId === activeSourceId) return;
     const target = accessibleSources.find((item) => item.id === prevId && item.enabled);
@@ -715,7 +802,14 @@ export default function App() {
       setSelectedCategoryFilter('all');
     }
     selectSourceBase(target.id);
-  }, [accessibleSources, activeSourceId, selectSourceBase, visibleSources]);
+  }, [
+    accessibleSources,
+    activeSourceId,
+    ephemeralSource,
+    exitEphemeralSource,
+    selectSourceBase,
+    visibleSources,
+  ]);
 
   const {
     isTvMode,
@@ -915,6 +1009,7 @@ export default function App() {
     castStatusNotice,
     remoteOsdMessage,
     castSourceToTv,
+    castInstantUrlsToTv,
     sendTvCommand,
   } = useTvRemoteCast({
     storageMode,
@@ -926,6 +1021,9 @@ export default function App() {
     activeVariantCount: activeVariantUrls.length,
     isOledStageMode,
     onRemoteOpenSource: handleRemoteOpenSource,
+    onRemoteOpenInstantUrl: (urls, title, mode, variantIdx) =>
+      launchInstantStream(urls, title, mode, variantIdx),
+    onRemoteExitEphemeral: exitEphemeralSource,
     onRemoteReload: () => {
       reloadActiveSource();
       return 'Yayin yenilendi';
@@ -1250,6 +1348,10 @@ export default function App() {
   ]);
 
   useEffect(() => {
+    if (ephemeralSource && activeSourceId === ephemeralSource.id) {
+      return;
+    }
+
     const isFilteringBySearchOrDisabled =
       searchQuery.trim().length > 0 || statusFilter === 'disabled';
     if (
@@ -1270,7 +1372,7 @@ export default function App() {
     setActiveVariantIndex(0);
     triedVariantsInSourceRef.current = new Set([0]);
     triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
-  }, [visibleSources, accessibleSources, activeSourceId, searchQuery, statusFilter]);
+  }, [ephemeralSource, visibleSources, accessibleSources, activeSourceId, searchQuery, statusFilter]);
 
   const activeSourceUrl = activeSource?.url ?? '';
   const activeSourceName = activeSource?.name ?? '';
@@ -1514,6 +1616,7 @@ export default function App() {
       await insertAccessLog('logout', authUserEmail);
     }
     await signOutCloudSession();
+    setEphemeralSource(null);
     setViewerEmails([]);
   }
 
@@ -1985,8 +2088,10 @@ export default function App() {
               />
             )}
 
-            {storageMode === 'cloud' && canViewContent && (
+            {canViewContent && (
               <TvRemoteControlPanel
+                storageMode={storageMode}
+                isTvMode={isTvMode}
                 isTvReceiver={isTvReceiver}
                 onToggleTvReceiver={toggleTvReceiverMode}
                 thisDeviceName={thisDeviceName}
@@ -1998,6 +2103,10 @@ export default function App() {
                 localActiveSource={activeSource}
                 localActiveVariantIndex={safeActiveVariantIndex}
                 onCastSourceToTv={castSourceToTv}
+                onCastInstantUrlsToTv={castInstantUrlsToTv}
+                onPlayInstantUrlsLocally={({ urls, title, playerMode }) => {
+                  launchInstantStream(urls, title ?? '', playerMode ?? 'auto', 0);
+                }}
                 onSendTvCommand={sendTvCommand}
               />
             )}
@@ -2130,9 +2239,24 @@ export default function App() {
           channelNumberOsd={remoteOsdMessage || channelNumberOsd}
           canCastToTv={canCastToTv}
           onCastActiveSourceToTv={() => {
-            if (activeSource) {
-              castSourceToTv(activeSource.id, activeSource.name, safeActiveVariantIndex);
+            if (!activeSource) return;
+            if (isEphemeralSourceId(activeSource.id)) {
+              const urls =
+                activeSource.urls && activeSource.urls.length > 0
+                  ? activeSource.urls
+                  : [activeSource.url];
+              castInstantUrlsToTv({
+                urls,
+                title: activeSource.name,
+                playerMode: getPlayerModeOverride(activeSource.url),
+                variantIndex: safeActiveVariantIndex,
+              });
+              return;
             }
+            castSourceToTv(activeSource.id, activeSource.name, safeActiveVariantIndex);
+          }}
+          onExitEphemeralSource={() => {
+            exitEphemeralSource();
           }}
           onToggleFullscreen={() => void toggleFullscreen()}
           onOpenActiveSourceInNewTab={openActiveSourceInNewTab}

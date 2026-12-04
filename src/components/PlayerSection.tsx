@@ -7,6 +7,7 @@ import type {
   TvFocusArea,
   TvPlayerControl,
 } from '../types/stream';
+import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import {
   exitVideoPipIfActive,
   isPipSupported,
@@ -75,6 +76,7 @@ type PlayerSectionProps = {
   channelNumberOsd: string;
   canCastToTv: boolean;
   onCastActiveSourceToTv: () => void;
+  onExitEphemeralSource: () => void;
   onToggleFullscreen: () => void;
   onOpenActiveSourceInNewTab: () => void;
   playerState: PlayerState;
@@ -125,6 +127,7 @@ export function PlayerSection({
   channelNumberOsd,
   canCastToTv,
   onCastActiveSourceToTv,
+  onExitEphemeralSource,
   onToggleFullscreen,
   onOpenActiveSourceInNewTab,
   playerState,
@@ -240,7 +243,7 @@ export function PlayerSection({
       return;
     }
     setModeOverride(getPlayerModeOverride(activeSource.url));
-  }, [activeSource?.id, activeSource?.url]);
+  }, [activeSource?.id, activeSource?.url, reloadNonce]);
 
   useEffect(() => {
     if (activeAudioSlot !== null && activeAudioSlot >= multiViewSlotCount) {
@@ -861,6 +864,22 @@ export function PlayerSection({
             Aktif Kaynak:{' '}
             <span className="font-semibold text-white">{activeSource?.name ?? 'Secilmedi'}</span>
           </p>
+
+          {!isMultiView && activeSource && isEphemeralSourceId(activeSource.id) && (
+            <div className="flex items-center gap-1.5">
+              <span className="rounded border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
+                ⚡ Anlik Link (Kaydedilmedi)
+              </span>
+              <button
+                type="button"
+                onClick={onExitEphemeralSource}
+                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 transition hover:border-amber-400 hover:text-amber-200"
+                title="Anlik yayini kapatip kayitli kanala don (Kisayol: 0 / Zap)"
+              >
+                ✕ Kapat
+              </button>
+            </div>
+          )}
 
           {!isMultiView && canViewContent && activeSource && activeVariantCount > 1 && (
             <div

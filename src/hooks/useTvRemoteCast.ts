@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import { SUPABASE_TABLE, supabase } from '../lib/supabase';
 import type { StorageMode } from '../types/stream';
-import { getSourceVariantLabel } from '../utils/streamHelpers';
+import { buildInstantStreamTitle, isEphemeralSourceId } from '../utils/instantLinkHelpers';
+import {
+  getSourceVariantLabel,
+  parseSourceUrlList,
+  type PlayerModeOverride,
+} from '../utils/streamHelpers';
 import {
   detectDeviceDisplayName,
   getOrCreateDeviceId,
@@ -18,12 +23,15 @@ export type TvRemoteReceiverInfo = {
   activeSourceName: string;
   activeVariantIndex: number;
   activeVariantCount: number;
+  isEphemeralStream: boolean;
   isOledStageMode: boolean;
   updatedAt: number;
 };
 
 export type TvRemoteCommandType =
   | 'open_source'
+  | 'open_instant_url'
+  | 'exit_ephemeral'
   | 'reload'
   | 'cycle_variant'
   | 'prev_channel'
@@ -42,6 +50,9 @@ type TvRemoteCommandPayload = {
   sourceId?: string;
   sourceName?: string;
   variantIndex?: number;
+  instantUrls?: string[];
+  instantTitle?: string;
+  instantPlayerMode?: PlayerModeOverride;
   ts: number;
 };
 
@@ -51,6 +62,13 @@ type TvRemoteAckPayload = {
   fromDeviceName: string;
   message: string;
   ts: number;
+};
+
+export type CastInstantUrlsParams = {
+  urls: string[];
+  title?: string;
+  playerMode?: PlayerModeOverride;
+  variantIndex?: number;
 };
 
 type UseTvRemoteCastParams = {
@@ -66,6 +84,13 @@ type UseTvRemoteCastParams = {
     sourceId: string,
     variantIndex: number,
   ) => { ok: boolean; label: string };
+  onRemoteOpenInstantUrl: (
+    urls: string[],
+    title: string,
+    playerMode: PlayerModeOverride,
+    variantIndex: number,
+  ) => { ok: boolean; label: string };
+  onRemoteExitEphemeral: () => string;
   onRemoteReload: () => string;
   onRemoteCycleVariant: () => string;
   onRemotePrevChannel: () => string;
@@ -87,7 +112,10 @@ type UseTvRemoteCastResult = {
   castStatusNotice: string;
   remoteOsdMessage: string;
   castSourceToTv: (sourceId: string, sourceName: string, variantIndex?: number) => void;
-  sendTvCommand: (type: Exclude<TvRemoteCommandType, 'open_source'>) => void;
+  castInstantUrlsToTv: (params: CastInstantUrlsParams) => boolean;
+  sendTvCommand: (
+    type: Exclude<TvRemoteCommandType, 'open_source' | 'open_instant_url'>,
+  ) => void;
 };
 
 const REMOTE_CMD_EVENT = 'tv_remote_cmd';
@@ -103,6 +131,8 @@ export function useTvRemoteCast({
   activeVariantCount,
   isOledStageMode,
   onRemoteOpenSource,
+  onRemoteOpenInstantUrl,
+  onRemoteExitEphemeral,
   onRemoteReload,
   onRemoteCycleVariant,
   onRemotePrevChannel,
@@ -127,6 +157,8 @@ export function useTvRemoteCast({
 
   const handlersRef = useRef({
     onRemoteOpenSource,
+    onRemoteOpenInstantUrl,
+    onRemoteExitEphemeral,
     onRemoteReload,
     onRemoteCycleVariant,
     onRemotePrevChannel,
@@ -138,6 +170,8 @@ export function useTvRemoteCast({
   });
   handlersRef.current = {
     onRemoteOpenSource,
+    onRemoteOpenInstantUrl,
+    onRemoteExitEphemeral,
     onRemoteReload,
     onRemoteCycleVariant,
     onRemotePrevChannel,
@@ -159,7 +193,7 @@ export function useTvRemoteCast({
     castNoticeTimerRef.current = window.setTimeout(() => {
       setCastStatusNotice('');
       castNoticeTimerRef.current = null;
-    }, 3600);
+    }, 3800);
   }, []);
 
   const showRemoteOsd = useCallback((text: string) => {
@@ -170,7 +204,7 @@ export function useTvRemoteCast({
     remoteOsdTimerRef.current = window.setTimeout(() => {
       setRemoteOsdMessage('');
       remoteOsdTimerRef.current = null;
-    }, 2500);
+    }, 2600);
   }, []);
 
   useEffect(() => {
@@ -230,14 +264,16 @@ export function useTvRemoteCast({
           if (!raw || raw.isTvReceiver !== true || !raw.deviceId || raw.deviceId === deviceId) {
             continue;
           }
+          const rawActiveId = String(raw.activeSourceId || '');
           const info: TvRemoteReceiverInfo = {
             deviceId: String(raw.deviceId),
             deviceName: String(raw.deviceName || 'TV Ekran'),
             isTvReceiver: true,
-            activeSourceId: String(raw.activeSourceId || ''),
+            activeSourceId: rawActiveId,
             activeSourceName: String(raw.activeSourceName || ''),
             activeVariantIndex: Number(raw.activeVariantIndex ?? 0),
             activeVariantCount: Number(raw.activeVariantCount ?? 1),
+            isEphemeralStream: Boolean(raw.isEphemeralStream ?? isEphemeralSourceId(rawActiveId)),
             isOledStageMode: Boolean(raw.isOledStageMode),
             updatedAt: Number(raw.updatedAt ?? 0),
           };
@@ -276,6 +312,28 @@ export function useTvRemoteCast({
           } else {
             ackText = 'Kanal TV listesinde bulunamadi';
           }
+        } else if (payload.type === 'open_instant_url' && Array.isArray(payload.instantUrls)) {
+          const sanitizedUrls = parseSourceUrlList('', payload.instantUrls);
+          const mode: PlayerModeOverride =
+            payload.instantPlayerMode === 'video' || payload.instantPlayerMode === 'iframe'
+              ? payload.instantPlayerMode
+              : 'auto';
+          const vIdx = payload.variantIndex ?? 0;
+          const res = handlersRef.current.onRemoteOpenInstantUrl(
+            sanitizedUrls,
+            payload.instantTitle ?? '',
+            mode,
+            vIdx,
+          );
+          if (res.ok) {
+            ackText = `⚡ ${res.label} oynatiliyor`;
+            showRemoteOsd(`📱 ${payload.senderName}: ⚡ ${res.label}`);
+          } else {
+            ackText = 'Gonderilen anlik link gecersiz';
+          }
+        } else if (payload.type === 'exit_ephemeral') {
+          ackText = handlersRef.current.onRemoteExitEphemeral();
+          showRemoteOsd(`📱 ${payload.senderName}: ${ackText}`);
         } else if (payload.type === 'reload') {
           ackText = handlersRef.current.onRemoteReload();
           showRemoteOsd(`📱 ${payload.senderName}: ${ackText}`);
@@ -339,7 +397,6 @@ export function useTvRemoteCast({
     };
   }, [storageMode, authUserEmail, canViewContent, deviceId, thisDeviceName, showCastNotice, showRemoteOsd]);
 
-  // Publish / untrack TV receiver state whenever relevant TV playback metadata changes
   useEffect(() => {
     const channel = channelRef.current;
     if (!channel || !isChannelReady) return;
@@ -357,6 +414,7 @@ export function useTvRemoteCast({
       activeSourceName,
       activeVariantIndex,
       activeVariantCount,
+      isEphemeralStream: isEphemeralSourceId(activeSourceId),
       isOledStageMode,
       updatedAt: Date.now(),
     };
@@ -414,8 +472,49 @@ export function useTvRemoteCast({
     [deviceId, isChannelReady, remoteReceivers.length, selectedTargetId, showCastNotice, thisDeviceName],
   );
 
+  const castInstantUrlsToTv = useCallback(
+    ({ urls, title = '', playerMode = 'auto', variantIndex = 0 }: CastInstantUrlsParams): boolean => {
+      const validUrls = parseSourceUrlList('', urls);
+      if (validUrls.length === 0) {
+        showCastNotice('Gecerli bir yayin linki girin (http:// veya https://).');
+        return false;
+      }
+
+      const channel = channelRef.current;
+      if (!channel || !isChannelReady || remoteReceivers.length === 0) {
+        showCastNotice('Acik bir TV ekrani bulunamadi. Once TV uzerinden paneli acin.');
+        return false;
+      }
+
+      const resolvedTitle = buildInstantStreamTitle(title, validUrls[0]);
+      const cmd: TvRemoteCommandPayload = {
+        commandId: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        type: 'open_instant_url',
+        targetDeviceId: selectedTargetId,
+        senderDeviceId: deviceId,
+        senderName: thisDeviceName,
+        instantUrls: validUrls,
+        instantTitle: resolvedTitle,
+        instantPlayerMode: playerMode,
+        variantIndex,
+        ts: Date.now(),
+      };
+
+      showCastNotice(`⚡ TV'ye anlik link gonderiliyor: ${resolvedTitle}...`);
+
+      void channel.send({
+        type: 'broadcast',
+        event: REMOTE_CMD_EVENT,
+        payload: cmd,
+      });
+
+      return true;
+    },
+    [deviceId, isChannelReady, remoteReceivers.length, selectedTargetId, showCastNotice, thisDeviceName],
+  );
+
   const sendTvCommand = useCallback(
-    (type: Exclude<TvRemoteCommandType, 'open_source'>) => {
+    (type: Exclude<TvRemoteCommandType, 'open_source' | 'open_instant_url'>) => {
       const channel = channelRef.current;
       if (!channel || !isChannelReady || remoteReceivers.length === 0) {
         showCastNotice('Acik bir TV ekrani bulunamadi.');
@@ -451,6 +550,7 @@ export function useTvRemoteCast({
     castStatusNotice,
     remoteOsdMessage,
     castSourceToTv,
+    castInstantUrlsToTv,
     sendTvCommand,
   };
 }
