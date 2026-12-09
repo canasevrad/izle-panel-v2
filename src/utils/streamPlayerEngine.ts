@@ -40,7 +40,40 @@ export const EMPTY_QUALITY_STATE: QualityStateSnapshot = {
   playingShortLabel: '',
 };
 
+export type LiveEdgeStateSnapshot = {
+  isLive: boolean;
+  behindSeconds: number;
+  isAtLiveEdge: boolean;
+  isCatchingUp: boolean;
+  playbackRate: number;
+  userRewound: boolean;
+};
+
+export const EMPTY_LIVE_EDGE_STATE: LiveEdgeStateSnapshot = {
+  isLive: false,
+  behindSeconds: 0,
+  isAtLiveEdge: true,
+  isCatchingUp: false,
+  playbackRate: 1,
+  userRewound: false,
+};
+
+export type SeekToLiveResult = {
+  ok: boolean;
+  isLive: boolean;
+  jumped: boolean;
+  closedSeconds: number;
+  message: string;
+};
+
 const PREFERRED_QUALITY_STORAGE_KEY = 'stream-hub-preferred-quality-v2';
+const AUTO_CATCHUP_STORAGE_KEY = 'stream-hub-auto-catchup-v1';
+
+const LIVE_EDGE_THRESHOLD_SEC = 4.0;
+const CATCHUP_START_THRESHOLD_SEC = 5.5;
+const CATCHUP_STOP_THRESHOLD_SEC = 2.0;
+const CATCHUP_SNAP_JUMP_THRESHOLD_SEC = 30.0;
+const CATCHUP_PLAYBACK_RATE = 1.04;
 
 export function getPreferredQualityMode(): PreferredQualityMode {
   if (typeof window === 'undefined') return 'auto';
@@ -59,6 +92,26 @@ export function setPreferredQualityMode(mode: PreferredQualityMode): void {
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(PREFERRED_QUALITY_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+export function getAutoCatchUpPreference(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    const saved = localStorage.getItem(AUTO_CATCHUP_STORAGE_KEY);
+    if (saved === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function setAutoCatchUpPreference(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(AUTO_CATCHUP_STORAGE_KEY, enabled ? 'true' : 'false');
   } catch {
     // Ignore storage quota errors.
   }
@@ -131,6 +184,7 @@ export type StreamEngineCallbacks = {
   onFatalError: (message: string) => void;
   onAudioTracksChange?: (tracks: AudioTrackOption[], activeIndex: number) => void;
   onQualityLevelsChange?: (state: QualityStateSnapshot) => void;
+  onLiveEdgeStateChange?: (state: LiveEdgeStateSnapshot) => void;
   onEngineResolved?: (engineLabel: string) => void;
   onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
   onReconnected?: () => void;
@@ -139,12 +193,15 @@ export type StreamEngineCallbacks = {
 export type AttachStreamOptions = {
   persistGlobalPreference?: boolean;
   initialQualityMode?: PreferredQualityMode;
+  initialAutoCatchUp?: boolean;
 };
 
 export type AttachedStreamController = {
   destroy: () => void;
   setAudioTrack: (trackIndex: number) => void;
   setQualitySelection: (selection: QualitySelectionValue) => void;
+  seekToLive: () => SeekToLiveResult;
+  setAutoCatchUp: (enabled: boolean) => void;
   isFallbackPending: () => boolean;
   isRecovering: () => boolean;
 };
@@ -161,11 +218,58 @@ const MAX_LIVE_RECONNECT_ATTEMPTS = 3;
 const INITIAL_FALLBACK_TIMEOUT_MS = 4500;
 const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000;
 const WATCHDOG_INTERVAL_MS = 2000;
+const LIVE_MONITOR_INTERVAL_MS = 1000;
 const STALL_THRESHOLD_MS = 8000;
 const HEALTHY_RESET_MS = 8000;
 
+function getBufferedEnd(video: HTMLVideoElement): number {
+  try {
+    const buf = video.buffered;
+    if (!buf || buf.length === 0) return 0;
+    return buf.end(buf.length - 1);
+  } catch {
+    return 0;
+  }
+}
+
+function getSeekableEnd(video: HTMLVideoElement): number {
+  try {
+    const seek = video.seekable;
+    if (!seek || seek.length === 0) return 0;
+    const end = seek.end(seek.length - 1);
+    return Number.isFinite(end) ? end : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function applySafePlaybackRate(video: HTMLVideoElement, rate: number): void {
+  try {
+    const pitchVideo = video as HTMLVideoElement & {
+      preservesPitch?: boolean;
+      webkitPreservesPitch?: boolean;
+      mozPreservesPitch?: boolean;
+    };
+    if ('preservesPitch' in pitchVideo) {
+      pitchVideo.preservesPitch = true;
+    } else if ('webkitPreservesPitch' in pitchVideo) {
+      pitchVideo.webkitPreservesPitch = true;
+    } else if ('mozPreservesPitch' in pitchVideo) {
+      pitchVideo.mozPreservesPitch = true;
+    }
+
+    if (Math.abs(video.playbackRate - rate) > 0.005) {
+      video.playbackRate = rate;
+    }
+  } catch {
+    // Ignore temporary browser playbackRate restrictions.
+  }
+}
+
 function resetVideoElement(video: HTMLVideoElement): void {
   try {
+    applySafePlaybackRate(video, 1);
+    video.defaultPlaybackRate = 1;
     video.pause();
     video.removeAttribute('src');
     video.load();
@@ -209,16 +313,62 @@ export function attachStreamToVideo(
   let lockedResolutionHeight: number | null = null;
   let cachedLevels: QualityLevelOption[] = [];
 
+  let autoCatchUpEnabled = engineOptions?.initialAutoCatchUp ?? getAutoCatchUpPreference();
+  let hlsDetailsLive: boolean | null = null;
+  let hlsTargetDuration = 6;
+  let isCatchingUp = false;
+  let userRewound = false;
+  let maxPlayedTime = 0;
+  let programmaticSeekUntilMs = 0;
+  let lastAutoSnapAtMs = 0;
+  let pausedStartedAtMs: number | null = null;
+  let accumulatedPauseDebtSec = 0;
+  let lastEmittedLiveState: LiveEdgeStateSnapshot = { ...EMPTY_LIVE_EDGE_STATE };
+
   let hlsInstance: Hls | null = null;
   let mpegtsInstance: mpegts.Player | null = null;
   let fallbackTimerId: number | null = null;
   let reconnectDelayTimerId: number | null = null;
   let reconnectAttemptTimerId: number | null = null;
   let watchdogIntervalId: number | null = null;
+  let liveMonitorIntervalId: number | null = null;
 
   let lastObservedTime = -1;
   let stalledMs = 0;
   let healthyPlayMs = 0;
+
+  const emitLiveStateIfChanged = (next: LiveEdgeStateSnapshot, force = false) => {
+    if (disposed) return;
+    const prev = lastEmittedLiveState;
+    const prevRoundedLag = prev.isAtLiveEdge ? 0 : Math.round(prev.behindSeconds);
+    const nextRoundedLag = next.isAtLiveEdge ? 0 : Math.round(next.behindSeconds);
+
+    if (
+      !force &&
+      prev.isLive === next.isLive &&
+      prev.isAtLiveEdge === next.isAtLiveEdge &&
+      prev.isCatchingUp === next.isCatchingUp &&
+      prev.userRewound === next.userRewound &&
+      prevRoundedLag === nextRoundedLag
+    ) {
+      return;
+    }
+
+    lastEmittedLiveState = next;
+    callbacks.onLiveEdgeStateChange?.(next);
+  };
+
+  const resetLiveTrackingVariables = () => {
+    hlsDetailsLive = null;
+    hlsTargetDuration = 6;
+    isCatchingUp = false;
+    userRewound = false;
+    maxPlayedTime = 0;
+    programmaticSeekUntilMs = 0;
+    pausedStartedAtMs = null;
+    accumulatedPauseDebtSec = 0;
+    applySafePlaybackRate(video, 1);
+  };
 
   const emitEmptyQuality = () => {
     cachedLevels = [];
@@ -326,6 +476,92 @@ export function attachStreamToVideo(
 
   let currentStepIndex = 0;
 
+  const computeLiveMetrics = (): {
+    isLive: boolean;
+    targetLivePos: number;
+    manualTightPos: number;
+    behindSeconds: number;
+  } => {
+    if (!hasMediaLoaded || fallbackPending) {
+      return { isLive: false, targetLivePos: 0, manualTightPos: 0, behindSeconds: 0 };
+    }
+
+    const activeKind = engineOrder[currentStepIndex];
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const bufEnd = getBufferedEnd(video);
+    const seekEnd = getSeekableEnd(video);
+    const infiniteDuration = !Number.isFinite(video.duration) || video.duration > 86400 * 3;
+
+    if (activeKind === 'mpegts') {
+      const safeMargin = 1.2;
+      const targetPos = bufEnd > safeMargin ? bufEnd - safeMargin : currentTime;
+      const tightPos = bufEnd > 0.9 ? bufEnd - 0.9 : currentTime;
+      const bufferLag = Math.max(0, targetPos - currentTime);
+      const pendingPauseSec =
+        pausedStartedAtMs !== null
+          ? accumulatedPauseDebtSec + Math.max(0, (Date.now() - pausedStartedAtMs) / 1000)
+          : accumulatedPauseDebtSec;
+      const effectiveLag = Math.max(bufferLag, pendingPauseSec > bufferLag + 3 ? pendingPauseSec : bufferLag);
+      return {
+        isLive: true,
+        targetLivePos: targetPos,
+        manualTightPos: tightPos,
+        behindSeconds: effectiveLag,
+      };
+    }
+
+    if (activeKind === 'hls') {
+      const isLive = hlsDetailsLive !== null ? hlsDetailsLive : infiniteDuration;
+      if (!isLive) {
+        return { isLive: false, targetLivePos: 0, manualTightPos: 0, behindSeconds: 0 };
+      }
+
+      const rawSyncPos =
+        hlsInstance &&
+        typeof hlsInstance.liveSyncPosition === 'number' &&
+        Number.isFinite(hlsInstance.liveSyncPosition) &&
+        hlsInstance.liveSyncPosition > 0
+          ? hlsInstance.liveSyncPosition
+          : null;
+
+      let targetPos = currentTime;
+      if (rawSyncPos !== null) {
+        targetPos = rawSyncPos;
+      } else {
+        const fallbackMargin = Math.max(4, hlsTargetDuration * 1.5);
+        if (seekEnd > fallbackMargin) {
+          targetPos = seekEnd - fallbackMargin;
+        } else if (bufEnd > 2.5) {
+          targetPos = bufEnd - 2.5;
+        }
+      }
+
+      const tightBufPos = bufEnd > 2.0 ? bufEnd - 1.8 : 0;
+      const manualTightPos = Math.max(targetPos, tightBufPos);
+      const behindSeconds = Math.max(0, targetPos - currentTime);
+
+      return {
+        isLive: true,
+        targetLivePos: targetPos,
+        manualTightPos,
+        behindSeconds,
+      };
+    }
+
+    // native
+    if (!infiniteDuration) {
+      return { isLive: false, targetLivePos: 0, manualTightPos: 0, behindSeconds: 0 };
+    }
+
+    const targetPos = bufEnd > 1.5 ? bufEnd - 1.5 : currentTime;
+    return {
+      isLive: true,
+      targetLivePos: targetPos,
+      manualTightPos: targetPos,
+      behindSeconds: Math.max(0, targetPos - currentTime),
+    };
+  };
+
   const markMediaLoaded = () => {
     hasMediaLoaded = true;
     fallbackPending = false;
@@ -349,6 +585,12 @@ export function attachStreamToVideo(
     stalledMs = 0;
     lastObservedTime = video.currentTime;
 
+    if (pausedStartedAtMs !== null) {
+      const pausedSec = Math.max(0, (Date.now() - pausedStartedAtMs) / 1000);
+      accumulatedPauseDebtSec += pausedSec;
+      pausedStartedAtMs = null;
+    }
+
     if (recovering && !disposed) {
       if (reconnectAttemptTimerId !== null) {
         window.clearTimeout(reconnectAttemptTimerId);
@@ -356,6 +598,30 @@ export function attachStreamToVideo(
       }
       recovering = false;
       callbacks.onReconnected?.();
+    }
+  };
+
+  const handlePause = () => {
+    if (!hasMediaLoaded || recovering || disposed) return;
+    if (pausedStartedAtMs === null) {
+      pausedStartedAtMs = Date.now();
+    }
+    if (isCatchingUp) {
+      isCatchingUp = false;
+      applySafePlaybackRate(video, 1);
+    }
+  };
+
+  const handleSeeking = () => {
+    if (disposed || recovering || !hasMediaLoaded) return;
+    if (Date.now() <= programmaticSeekUntilMs) return;
+
+    // Kullanici bilerek geri sardiysa (orn: gol tekrarini izlemek icin), otomatik hizlandirmayi
+    // gecici durdur ki normal 1.0x hizda izleyebilsin; "Canliya Sar" butonu tek tikla geri getirir.
+    if (maxPlayedTime > 0 && video.currentTime < maxPlayedTime - 2.8) {
+      userRewound = true;
+      isCatchingUp = false;
+      applySafePlaybackRate(video, 1);
     }
   };
 
@@ -370,10 +636,13 @@ export function attachStreamToVideo(
   video.addEventListener('loadedmetadata', markMediaLoaded);
   video.addEventListener('canplay', handleCanPlayDuringRecovery);
   video.addEventListener('playing', handlePlaying);
+  video.addEventListener('pause', handlePause);
+  video.addEventListener('seeking', handleSeeking);
   video.addEventListener('volumechange', handleVolumeChange);
 
   callbacks.onAudioTracksChange?.([], -1);
   emitEmptyQuality();
+  emitLiveStateIfChanged({ ...EMPTY_LIVE_EDGE_STATE }, true);
 
   const scheduleAutoReconnect = (reason: string, failMessage: string) => {
     if (disposed) return;
@@ -399,6 +668,7 @@ export function attachStreamToVideo(
       fallbackPending = false;
       clearReconnectTimers();
       cleanupEngines();
+      emitLiveStateIfChanged({ ...EMPTY_LIVE_EDGE_STATE }, true);
       callbacks.onFatalError(failMessage);
       return;
     }
@@ -408,6 +678,8 @@ export function attachStreamToVideo(
     fallbackPending = false;
     stalledMs = 0;
     healthyPlayMs = 0;
+    isCatchingUp = false;
+    applySafePlaybackRate(video, 1);
 
     desiredMuted = video.muted;
     if (Number.isFinite(video.volume)) {
@@ -447,6 +719,7 @@ export function attachStreamToVideo(
     if (disposed) return;
     cleanupEngines();
     resetVideoElement(video);
+    resetLiveTrackingVariables();
 
     video.volume = options.savedVolume;
     video.muted = options.savedMuted;
@@ -469,6 +742,8 @@ export function attachStreamToVideo(
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: !isTv,
+          liveSyncDurationCount: isTv ? 2.5 : 2.2,
+          liveMaxLatencyDurationCount: 8,
           backBufferLength: isTv ? 25 : 60,
           maxBufferLength: isTv ? 30 : 45,
           maxMaxBufferLength: isTv ? 60 : 90,
@@ -501,6 +776,20 @@ export function attachStreamToVideo(
           syncTracks();
           syncLevelsAndApply();
         });
+        hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
+          if (disposed || hlsInstance !== hls) return;
+          hlsDetailsLive = Boolean(data.details?.live);
+          if (data.details?.targetduration && data.details.targetduration > 0) {
+            hlsTargetDuration = data.details.targetduration;
+          }
+        });
+        hls.on(Hls.Events.LEVEL_UPDATED, (_event, data) => {
+          if (disposed || hlsInstance !== hls) return;
+          hlsDetailsLive = Boolean(data.details?.live);
+          if (data.details?.targetduration && data.details.targetduration > 0) {
+            hlsTargetDuration = data.details.targetduration;
+          }
+        });
         hls.on(Hls.Events.LEVELS_UPDATED, () => {
           syncLevelsAndApply();
         });
@@ -525,6 +814,8 @@ export function attachStreamToVideo(
           ) {
             mediaErrorRecoveryCount += 1;
             recovering = true;
+            isCatchingUp = false;
+            applySafePlaybackRate(video, 1);
             callbacks.onReconnecting?.(
               mediaErrorRecoveryCount,
               2,
@@ -630,6 +921,100 @@ export function attachStreamToVideo(
     );
   }
 
+  // Canli gecikme olcumu ve otomatik Gecikme Yakalayici (1.04x / 30sn+ sicrama)
+  liveMonitorIntervalId = window.setInterval(() => {
+    if (disposed) return;
+
+    if (!hasMediaLoaded || fallbackPending || recovering || reconnectDelayTimerId !== null) {
+      return;
+    }
+
+    if (Number.isFinite(video.currentTime) && video.currentTime > maxPlayedTime) {
+      maxPlayedTime = video.currentTime;
+    }
+
+    const metrics = computeLiveMetrics();
+    if (!metrics.isLive) {
+      if (isCatchingUp || video.playbackRate !== 1) {
+        isCatchingUp = false;
+        applySafePlaybackRate(video, 1);
+      }
+      emitLiveStateIfChanged({ ...EMPTY_LIVE_EDGE_STATE, isLive: false });
+      return;
+    }
+
+    let behind = metrics.behindSeconds;
+
+    if (userRewound && behind <= 3.0) {
+      userRewound = false;
+    }
+
+    const canRunAutoCatchUp =
+      autoCatchUpEnabled &&
+      !userRewound &&
+      !video.paused &&
+      !video.ended &&
+      !video.seeking &&
+      video.readyState >= 2;
+
+    if (canRunAutoCatchUp) {
+      const bufEnd = getBufferedEnd(video);
+      const bufferAhead = Math.max(0, bufEnd - video.currentTime);
+
+      if (
+        behind >= CATCHUP_SNAP_JUMP_THRESHOLD_SEC &&
+        Date.now() - lastAutoSnapAtMs > 12000 &&
+        metrics.targetLivePos > video.currentTime + 2
+      ) {
+        // 30 saniyeden fazla ag gecikmesi biriktiyse 1.04x ile dakikalarca beklemek yerine dogrudan canli uca sicra
+        lastAutoSnapAtMs = Date.now();
+        programmaticSeekUntilMs = Date.now() + 1500;
+        isCatchingUp = false;
+        stalledMs = 0;
+        accumulatedPauseDebtSec = 0;
+        applySafePlaybackRate(video, 1);
+        try {
+          video.currentTime = metrics.targetLivePos;
+          maxPlayedTime = metrics.targetLivePos;
+          behind = 0;
+        } catch {
+          // Ignore seek errors if buffer range just shifted.
+        }
+      } else if (
+        !isCatchingUp &&
+        behind >= CATCHUP_START_THRESHOLD_SEC &&
+        bufferAhead >= 3.2
+      ) {
+        isCatchingUp = true;
+        applySafePlaybackRate(video, CATCHUP_PLAYBACK_RATE);
+      } else if (
+        isCatchingUp &&
+        (behind <= CATCHUP_STOP_THRESHOLD_SEC || bufferAhead < 1.3)
+      ) {
+        isCatchingUp = false;
+        if (behind <= CATCHUP_STOP_THRESHOLD_SEC) {
+          accumulatedPauseDebtSec = 0;
+        }
+        applySafePlaybackRate(video, 1);
+      } else if (isCatchingUp) {
+        applySafePlaybackRate(video, CATCHUP_PLAYBACK_RATE);
+      }
+    } else if (isCatchingUp || video.playbackRate !== 1) {
+      isCatchingUp = false;
+      applySafePlaybackRate(video, 1);
+    }
+
+    const isAtLiveEdge = behind < LIVE_EDGE_THRESHOLD_SEC;
+    emitLiveStateIfChanged({
+      isLive: true,
+      behindSeconds: isAtLiveEdge ? 0 : behind,
+      isAtLiveEdge,
+      isCatchingUp,
+      playbackRate: isCatchingUp ? CATCHUP_PLAYBACK_RATE : 1,
+      userRewound,
+    });
+  }, LIVE_MONITOR_INTERVAL_MS);
+
   watchdogIntervalId = window.setInterval(() => {
     if (disposed) return;
     const activeKind = engineOrder[currentStepIndex];
@@ -675,6 +1060,130 @@ export function attachStreamToVideo(
     }
   }, WATCHDOG_INTERVAL_MS);
 
+  const performManualSeekToLive = (): SeekToLiveResult => {
+    if (disposed || !hasMediaLoaded) {
+      return {
+        ok: false,
+        isLive: false,
+        jumped: false,
+        closedSeconds: 0,
+        message: 'Yayin henuz hazir degil.',
+      };
+    }
+
+    const metrics = computeLiveMetrics();
+    if (!metrics.isLive) {
+      return {
+        ok: false,
+        isLive: false,
+        jumped: false,
+        closedSeconds: 0,
+        message: 'Bu icerik canli yayin degil (VOD / sabit medya).',
+      };
+    }
+
+    userRewound = false;
+    isCatchingUp = false;
+    stalledMs = 0;
+    applySafePlaybackRate(video, 1);
+
+    const activeKind = engineOrder[currentStepIndex];
+    const currentTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+    const jumpTarget = Math.max(metrics.targetLivePos, metrics.manualTightPos);
+    const seekableDelta = jumpTarget - currentTime;
+
+    const totalPauseDebt =
+      pausedStartedAtMs !== null
+        ? accumulatedPauseDebtSec + Math.max(0, (Date.now() - pausedStartedAtMs) / 1000)
+        : accumulatedPauseDebtSec;
+
+    if (seekableDelta >= 1.8) {
+      programmaticSeekUntilMs = Date.now() + 1500;
+      pausedStartedAtMs = null;
+      accumulatedPauseDebtSec = 0;
+
+      try {
+        video.currentTime = jumpTarget;
+        maxPlayedTime = jumpTarget;
+      } catch {
+        // Fallback if seek throws on strict MSE range
+      }
+
+      if (video.paused) {
+        void video.play().catch(() => undefined);
+      }
+
+      const closed = Math.max(1, Math.round(Math.max(seekableDelta, metrics.behindSeconds)));
+      emitLiveStateIfChanged(
+        {
+          isLive: true,
+          behindSeconds: 0,
+          isAtLiveEdge: true,
+          isCatchingUp: false,
+          playbackRate: 1,
+          userRewound: false,
+        },
+        true,
+      );
+
+      return {
+        ok: true,
+        isLive: true,
+        jumped: true,
+        closedSeconds: closed,
+        message: `🔴 Canli uca sarildi (${closed} sn gecikme kapatildi).`,
+      };
+    }
+
+    // MPEG-TS akisi uzun sure duraklatildiysa HTTP soket tamponu dolup durmus olabilir; temiz soketle en guncel saniyeye baglan
+    if (activeKind === 'mpegts' && totalPauseDebt >= 6) {
+      const closed = Math.round(totalPauseDebt);
+      pausedStartedAtMs = null;
+      accumulatedPauseDebtSec = 0;
+      const savedMuted = video.muted;
+      const savedVolume = Number.isFinite(video.volume) ? video.volume : 1;
+      recovering = true;
+      startEngine('mpegts', {
+        isReconnect: true,
+        savedMuted,
+        savedVolume,
+      });
+      return {
+        ok: true,
+        isLive: true,
+        jumped: true,
+        closedSeconds: closed,
+        message: `🔴 Canli TS akisi en guncel saniyeye yenilendi (${closed} sn kapatildi).`,
+      };
+    }
+
+    pausedStartedAtMs = null;
+    accumulatedPauseDebtSec = 0;
+    if (video.paused) {
+      void video.play().catch(() => undefined);
+    }
+
+    emitLiveStateIfChanged(
+      {
+        isLive: true,
+        behindSeconds: 0,
+        isAtLiveEdge: true,
+        isCatchingUp: false,
+        playbackRate: 1,
+        userRewound: false,
+      },
+      true,
+    );
+
+    return {
+      ok: true,
+      isLive: true,
+      jumped: false,
+      closedSeconds: 0,
+      message: '🔴 Zaten en guncel canli saniyedesiniz.',
+    };
+  };
+
   startEngine(engineOrder[0], {
     isReconnect: false,
     savedMuted: desiredMuted,
@@ -690,10 +1199,16 @@ export function attachStreamToVideo(
         window.clearInterval(watchdogIntervalId);
         watchdogIntervalId = null;
       }
+      if (liveMonitorIntervalId !== null) {
+        window.clearInterval(liveMonitorIntervalId);
+        liveMonitorIntervalId = null;
+      }
       clearReconnectTimers();
       video.removeEventListener('loadedmetadata', markMediaLoaded);
       video.removeEventListener('canplay', handleCanPlayDuringRecovery);
       video.removeEventListener('playing', handlePlaying);
+      video.removeEventListener('pause', handlePause);
+      video.removeEventListener('seeking', handleSeeking);
       video.removeEventListener('volumechange', handleVolumeChange);
       cleanupEngines();
       resetVideoElement(video);
@@ -723,6 +1238,25 @@ export function attachStreamToVideo(
       if (hlsInstance) {
         applySelectionToHls(hlsInstance);
         emitHlsQualityState(hlsInstance);
+      }
+    },
+    seekToLive: performManualSeekToLive,
+    setAutoCatchUp: (enabled: boolean) => {
+      autoCatchUpEnabled = enabled;
+      if (persistGlobalPreference) {
+        setAutoCatchUpPreference(enabled);
+      }
+      if (!enabled && (isCatchingUp || video.playbackRate !== 1)) {
+        isCatchingUp = false;
+        applySafePlaybackRate(video, 1);
+        emitLiveStateIfChanged(
+          {
+            ...lastEmittedLiveState,
+            isCatchingUp: false,
+            playbackRate: 1,
+          },
+          true,
+        );
       }
     },
     isFallbackPending: () => fallbackPending && !hasMediaLoaded,

@@ -9,8 +9,10 @@ import {
 import { getSourceVariantShortLabel, isDirectMediaUrl } from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
+  EMPTY_LIVE_EDGE_STATE,
   EMPTY_QUALITY_STATE,
   type AttachedStreamController,
+  type LiveEdgeStateSnapshot,
   type QualitySelectionValue,
   type QualityStateSnapshot,
 } from '../utils/streamPlayerEngine';
@@ -23,6 +25,8 @@ type MultiViewPlayerTileProps = {
   allowAudio: boolean;
   onSelectAudio: (slotIndex: number) => void;
   reloadSignal: number;
+  seekLiveSignal: number;
+  autoCatchUpEnabled: boolean;
   compact: boolean;
 };
 
@@ -34,6 +38,8 @@ export function MultiViewPlayerTile({
   allowAudio,
   onSelectAudio,
   reloadSignal,
+  seekLiveSignal,
+  autoCatchUpEnabled,
   compact,
 }: MultiViewPlayerTileProps) {
   const source = sources.find((item) => item.id === sourceId) ?? null;
@@ -48,6 +54,9 @@ export function MultiViewPlayerTile({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const controllerRef = useRef<AttachedStreamController | null>(null);
   const allowAudioRef = useRef(allowAudio);
+  const autoCatchUpRef = useRef(autoCatchUpEnabled);
+  autoCatchUpRef.current = autoCatchUpEnabled;
+
   const [tileState, setTileState] = useState<
     'idle' | 'loading' | 'reconnecting' | 'ready' | 'failed'
   >('idle');
@@ -55,6 +64,7 @@ export function MultiViewPlayerTile({
   const [localReloadCount, setLocalReloadCount] = useState(0);
   const [isTilePipActive, setIsTilePipActive] = useState(false);
   const [qualityState, setQualityState] = useState<QualityStateSnapshot>(EMPTY_QUALITY_STATE);
+  const [liveEdgeState, setLiveEdgeState] = useState<LiveEdgeStateSnapshot>(EMPTY_LIVE_EDGE_STATE);
 
   const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
@@ -63,6 +73,17 @@ export function MultiViewPlayerTile({
     setVariantIndex(0);
     triedVariantsRef.current = new Set([0]);
   }, [source?.id]);
+
+  useEffect(() => {
+    controllerRef.current?.setAutoCatchUp(autoCatchUpEnabled);
+  }, [autoCatchUpEnabled]);
+
+  useEffect(() => {
+    if (seekLiveSignal <= 0) return;
+    if (playbackMode === 'video') {
+      controllerRef.current?.seekToLive();
+    }
+  }, [seekLiveSignal, playbackMode]);
 
   const tryAdvanceBackupOrFail = useCallback(() => {
     triedVariantsRef.current.add(safeVariantIndex);
@@ -121,12 +142,14 @@ export function MultiViewPlayerTile({
     const video = videoRef.current;
     if (!video || !source || !activeUrl || playbackMode !== 'video') {
       setQualityState(EMPTY_QUALITY_STATE);
+      setLiveEdgeState(EMPTY_LIVE_EDGE_STATE);
       return;
     }
 
     setTileState('loading');
     setReconnectBadge('');
     setQualityState(EMPTY_QUALITY_STATE);
+    setLiveEdgeState(EMPTY_LIVE_EDGE_STATE);
     video.muted = !allowAudioRef.current;
 
     const controller = attachStreamToVideo(
@@ -138,6 +161,9 @@ export function MultiViewPlayerTile({
         },
         onQualityLevelsChange: (nextQuality) => {
           setQualityState(nextQuality);
+        },
+        onLiveEdgeStateChange: (nextLive) => {
+          setLiveEdgeState(nextLive);
         },
         onReconnecting: (attempt, maxAttempts) => {
           setTileState('reconnecting');
@@ -151,6 +177,7 @@ export function MultiViewPlayerTile({
       {
         persistGlobalPreference: false,
         initialQualityMode: 'auto',
+        initialAutoCatchUp: autoCatchUpRef.current,
       },
     );
     controllerRef.current = controller;
@@ -195,6 +222,7 @@ export function MultiViewPlayerTile({
     }
     setReconnectBadge('');
     setQualityState(EMPTY_QUALITY_STATE);
+    setLiveEdgeState(EMPTY_LIVE_EDGE_STATE);
     setTileState('loading');
   }, [source?.id, activeUrl, playbackMode, effectiveReloadKey]);
 
@@ -209,6 +237,10 @@ export function MultiViewPlayerTile({
     setLocalReloadCount((prev) => prev + 1);
   }
 
+  function handleTileSeekLiveClick() {
+    controllerRef.current?.seekToLive();
+  }
+
   function handleTileVariantChange(nextIdx: number) {
     triedVariantsRef.current = new Set([nextIdx]);
     setVariantIndex(nextIdx);
@@ -219,6 +251,8 @@ export function MultiViewPlayerTile({
       rawValue === 'auto' || rawValue === 'highest' ? rawValue : Number(rawValue);
     controllerRef.current?.setQualitySelection(parsed);
   }
+
+  const roundedLag = Math.max(1, Math.round(liveEdgeState.behindSeconds));
 
   return (
     <article
@@ -251,6 +285,38 @@ export function MultiViewPlayerTile({
         >
           {allowAudio ? 'Ses Acik' : 'Sessiz'}
         </button>
+
+        {playbackMode === 'video' && liveEdgeState.isLive && (
+          <button
+            type="button"
+            onClick={handleTileSeekLiveClick}
+            className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-semibold transition ${
+              compact ? 'text-[10px]' : 'text-[11px]'
+            } ${
+              liveEdgeState.isAtLiveEdge
+                ? 'border-red-500/45 bg-red-500/10 text-red-200 hover:border-red-400'
+                : liveEdgeState.isCatchingUp
+                ? 'border-amber-400/70 bg-amber-500/20 text-amber-100 hover:bg-amber-400 hover:text-zinc-950'
+                : 'border-amber-300 bg-amber-400 text-zinc-950 hover:bg-amber-300'
+            }`}
+            title={
+              liveEdgeState.isAtLiveEdge
+                ? 'Yayin en guncel canli ucta (Tiklayarak canli ucu tazeleyebilirsiniz)'
+                : `Canli uctan ${roundedLag} sn geride — Tiklayarak aninda canliya sar`
+            }
+          >
+            {liveEdgeState.isAtLiveEdge ? (
+              <>
+                <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
+                <span>CANLI</span>
+              </>
+            ) : (
+              <span>
+                {liveEdgeState.isCatchingUp ? '⚡' : '⏪'} -{roundedLag}s
+              </span>
+            )}
+          </button>
+        )}
 
         <button
           type="button"

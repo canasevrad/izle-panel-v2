@@ -1,7 +1,9 @@
-import { RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import { MutableRefObject, RefObject, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   LeftPanelMode,
   MultiViewMode,
+  PlayerLiveActionsHandle,
+  PlayerLiveSummary,
   PlayerState,
   StreamSource,
   TvFocusArea,
@@ -26,10 +28,14 @@ import {
 } from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
+  EMPTY_LIVE_EDGE_STATE,
   EMPTY_QUALITY_STATE,
+  getAutoCatchUpPreference,
   getPreferredQualityMode,
+  setAutoCatchUpPreference,
   type AttachedStreamController,
   type AudioTrackOption,
+  type LiveEdgeStateSnapshot,
   type QualitySelectionValue,
   type QualityStateSnapshot,
 } from '../utils/streamPlayerEngine';
@@ -45,6 +51,7 @@ type PlayerSectionProps = {
   playbackMode: 'iframe' | 'video';
   iframeKey: number;
   reloadNonce: number;
+  seekLiveNonce: number;
   canViewContent: boolean;
   hasCloudConfigured: boolean;
   isAuthenticated: boolean;
@@ -68,6 +75,7 @@ type PlayerSectionProps = {
   onToggleAutoSwitch: () => void;
   onCycleVariant: () => void;
   onReloadActiveSource: () => void;
+  onSeekAllMultiViewLive: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
   isOledStageMode: boolean;
@@ -83,6 +91,8 @@ type PlayerSectionProps = {
   playerMessage: string;
   onStatusChange: (state: PlayerState, message: string) => void;
   onPlaybackReadyResetCycle: (sourceId: string) => void;
+  playerLiveActionsRef: MutableRefObject<PlayerLiveActionsHandle | null>;
+  onLiveSummaryChange: (summary: PlayerLiveSummary) => void;
   playerContainerRef: RefObject<HTMLDivElement | null>;
   videoRef: RefObject<HTMLVideoElement | null>;
   iframeRef: RefObject<HTMLIFrameElement | null>;
@@ -96,6 +106,7 @@ export function PlayerSection({
   playbackMode,
   iframeKey,
   reloadNonce,
+  seekLiveNonce,
   canViewContent,
   hasCloudConfigured,
   isAuthenticated,
@@ -119,6 +130,7 @@ export function PlayerSection({
   onToggleAutoSwitch,
   onCycleVariant,
   onReloadActiveSource,
+  onSeekAllMultiViewLive,
   onPreviousSource,
   onNextSource,
   isOledStageMode,
@@ -134,6 +146,8 @@ export function PlayerSection({
   playerMessage,
   onStatusChange,
   onPlaybackReadyResetCycle,
+  playerLiveActionsRef,
+  onLiveSummaryChange,
   playerContainerRef,
   videoRef,
   iframeRef,
@@ -145,6 +159,10 @@ export function PlayerSection({
   const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
   const [activeAudioTrack, setActiveAudioTrack] = useState(-1);
   const [qualityState, setQualityState] = useState<QualityStateSnapshot>(EMPTY_QUALITY_STATE);
+  const [liveEdgeState, setLiveEdgeState] = useState<LiveEdgeStateSnapshot>(EMPTY_LIVE_EDGE_STATE);
+  const [autoCatchUpEnabled, setAutoCatchUpEnabled] = useState<boolean>(() =>
+    getAutoCatchUpPreference(),
+  );
   const [activeAudioSlot, setActiveAudioSlot] = useState<number | null>(0);
   const [localIframeRevision, setLocalIframeRevision] = useState(0);
   const [isPipActive, setIsPipActive] = useState(false);
@@ -155,6 +173,13 @@ export function PlayerSection({
   const [isStageUiVisible, setIsStageUiVisible] = useState(true);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
+  const autoCatchUpRef = useRef(autoCatchUpEnabled);
+  autoCatchUpRef.current = autoCatchUpEnabled;
+  const lastLiveSummaryRef = useRef<PlayerLiveSummary>({
+    isLive: false,
+    isBehind: false,
+    autoCatchUp: autoCatchUpEnabled,
+  });
   const autoPlayAttemptKeyRef = useRef('');
   const actionNoticeTimerRef = useRef<number | null>(null);
   const recoveryClearTimerRef = useRef<number | null>(null);
@@ -279,6 +304,7 @@ export function PlayerSection({
       ...EMPTY_QUALITY_STATE,
       selection: getPreferredQualityMode(),
     });
+    setLiveEdgeState(EMPTY_LIVE_EDGE_STATE);
     setEngineLabel('');
     setIsAutoplayMuted(false);
     setIsReconnecting(false);
@@ -391,6 +417,108 @@ export function PlayerSection({
     showActionNotice(result.message);
   }, [canTogglePip, videoRef, showActionNotice]);
 
+  const handleSeekToLive = useCallback((): { ok: boolean; message: string } => {
+    if (!canViewContent) {
+      return { ok: false, message: 'Giris yapilmamis.' };
+    }
+
+    if (isMultiView) {
+      onSeekAllMultiViewLive();
+      const msg = '🔴 Acik pencereler canli uca sarildi.';
+      showActionNotice(msg);
+      return { ok: true, message: msg };
+    }
+
+    if (!activeSource || !activeSource.enabled) {
+      return { ok: false, message: 'Aktif kaynak yok.' };
+    }
+
+    if (effectivePlaybackMode !== 'video') {
+      onReloadActiveSource();
+      const msg = '🔴 Iframe yayini canli uca yenilendi.';
+      showActionNotice(msg);
+      return { ok: true, message: msg };
+    }
+
+    const controller = streamControllerRef.current;
+    if (!controller) {
+      return { ok: false, message: 'Oynatici henuz hazir degil.' };
+    }
+
+    const res = controller.seekToLive();
+    showActionNotice(res.message);
+    return { ok: res.ok, message: res.message };
+  }, [
+    activeSource,
+    canViewContent,
+    effectivePlaybackMode,
+    isMultiView,
+    onReloadActiveSource,
+    onSeekAllMultiViewLive,
+    showActionNotice,
+  ]);
+
+  const handleToggleAutoCatchUp = useCallback((): { enabled: boolean; message: string } => {
+    const next = !autoCatchUpRef.current;
+    autoCatchUpRef.current = next;
+    setAutoCatchUpEnabled(next);
+    setAutoCatchUpPreference(next);
+    streamControllerRef.current?.setAutoCatchUp(next);
+    const msg = next
+      ? '⚡ Gecikme yakalayici acildi: Geride kalinca 1.04x hizla canli ucu otomatik yakalar.'
+      : 'Gecikme yakalayici kapatildi.';
+    showActionNotice(msg);
+    return { enabled: next, message: next ? '⚡ Oto Yakala acildi (1.04x)' : 'Oto Yakala kapatildi' };
+  }, [showActionNotice]);
+
+  useEffect(() => {
+    playerLiveActionsRef.current = {
+      seekToLive: handleSeekToLive,
+      toggleAutoCatchUp: handleToggleAutoCatchUp,
+    };
+    return () => {
+      playerLiveActionsRef.current = null;
+    };
+  }, [handleSeekToLive, handleToggleAutoCatchUp, playerLiveActionsRef]);
+
+  useEffect(() => {
+    const effectiveIsLive =
+      !isMultiView &&
+      canViewContent &&
+      Boolean(activeSource?.enabled) &&
+      effectivePlaybackMode === 'video' &&
+      liveEdgeState.isLive;
+    const effectiveIsBehind =
+      effectiveIsLive && !liveEdgeState.isAtLiveEdge && liveEdgeState.behindSeconds >= 5;
+
+    const prev = lastLiveSummaryRef.current;
+    if (
+      prev.isLive === effectiveIsLive &&
+      prev.isBehind === effectiveIsBehind &&
+      prev.autoCatchUp === autoCatchUpEnabled
+    ) {
+      return;
+    }
+
+    const nextSummary: PlayerLiveSummary = {
+      isLive: effectiveIsLive,
+      isBehind: effectiveIsBehind,
+      autoCatchUp: autoCatchUpEnabled,
+    };
+    lastLiveSummaryRef.current = nextSummary;
+    onLiveSummaryChange(nextSummary);
+  }, [
+    isMultiView,
+    canViewContent,
+    activeSource?.enabled,
+    effectivePlaybackMode,
+    liveEdgeState.isLive,
+    liveEdgeState.isAtLiveEdge,
+    liveEdgeState.behindSeconds,
+    autoCatchUpEnabled,
+    onLiveSummaryChange,
+  ]);
+
   const applyQualitySelection = useCallback(
     (nextSelection: QualitySelectionValue) => {
       streamControllerRef.current?.setQualitySelection(nextSelection);
@@ -444,6 +572,12 @@ export function PlayerSection({
       if ((event.key === 'r' || event.key === 'R') && (isMultiView || activeSource?.enabled)) {
         event.preventDefault();
         onReloadActiveSource();
+        return;
+      }
+
+      if ((event.key === 'l' || event.key === 'L') && (isMultiView || activeSource?.enabled)) {
+        event.preventDefault();
+        handleSeekToLive();
         return;
       }
 
@@ -501,6 +635,7 @@ export function PlayerSection({
     isMultiView,
     activeSource?.enabled,
     onReloadActiveSource,
+    handleSeekToLive,
     hasMultipleVariants,
     activeVariantIndex,
     activeVariantCount,
@@ -539,23 +674,29 @@ export function PlayerSection({
       return;
     }
 
-    const controller = attachStreamToVideo(video, activeSource.url, {
-      onFatalError: (message) => {
-        clearRecoveryTimer();
-        setIsReconnecting(false);
-        setRecoveryNotice('');
-        onStatusChange('failed', message);
-      },
-      onAudioTracksChange: (tracks, currentIndex) => {
-        setAudioTracks(tracks);
-        setActiveAudioTrack(currentIndex);
-      },
-      onQualityLevelsChange: (nextQuality) => {
-        setQualityState(nextQuality);
-      },
-      onEngineResolved: (resolved) => {
-        setEngineLabel(resolved);
-      },
+    const controller = attachStreamToVideo(
+      video,
+      activeSource.url,
+      {
+        onFatalError: (message) => {
+          clearRecoveryTimer();
+          setIsReconnecting(false);
+          setRecoveryNotice('');
+          onStatusChange('failed', message);
+        },
+        onAudioTracksChange: (tracks, currentIndex) => {
+          setAudioTracks(tracks);
+          setActiveAudioTrack(currentIndex);
+        },
+        onQualityLevelsChange: (nextQuality) => {
+          setQualityState(nextQuality);
+        },
+        onLiveEdgeStateChange: (nextLive) => {
+          setLiveEdgeState(nextLive);
+        },
+        onEngineResolved: (resolved) => {
+          setEngineLabel(resolved);
+        },
       onReconnecting: (attempt, maxAttempts, reason) => {
         clearRecoveryTimer();
         setIsReconnecting(true);
@@ -572,7 +713,11 @@ export function PlayerSection({
           recoveryClearTimerRef.current = null;
         }, 3500);
       },
-    });
+      },
+      {
+        initialAutoCatchUp: autoCatchUpRef.current,
+      },
+    );
     streamControllerRef.current = controller;
 
     return () => {
@@ -921,6 +1066,64 @@ export function PlayerSection({
             </div>
           )}
 
+          {!isMultiView &&
+            canViewContent &&
+            activeSource?.enabled &&
+            effectivePlaybackMode === 'video' &&
+            liveEdgeState.isLive && (
+              <div className="flex items-center gap-1 rounded-md border border-zinc-800 bg-black/80 p-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleSeekToLive();
+                  }}
+                  className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-semibold transition ${
+                    liveEdgeState.isAtLiveEdge
+                      ? 'border border-red-500/45 bg-red-500/15 text-red-100 hover:border-red-400 hover:bg-red-500/25'
+                      : liveEdgeState.isCatchingUp
+                      ? 'border border-amber-400/80 bg-amber-500/20 text-amber-100 hover:bg-amber-400 hover:text-zinc-950'
+                      : 'border border-amber-300 bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                  }`}
+                  title={
+                    liveEdgeState.isAtLiveEdge
+                      ? 'Yayin en guncel canli saniyede (Kisayol: L)'
+                      : `Canli yayinin ${Math.max(
+                          1,
+                          Math.round(liveEdgeState.behindSeconds),
+                        )} sn gerisindesiniz — En uç canli saniyeye sicramak icin tiklayin (Kisayol: L)`
+                  }
+                >
+                  {liveEdgeState.isAtLiveEdge ? (
+                    <>
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                      <span>CANLI</span>
+                    </>
+                  ) : (
+                    <span>
+                      {liveEdgeState.isCatchingUp ? '⚡' : '⏪'} -
+                      {Math.max(1, Math.round(liveEdgeState.behindSeconds))} sn • Canliya Sar
+                      {liveEdgeState.isCatchingUp ? ' (1.04x)' : ''}
+                    </span>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleToggleAutoCatchUp();
+                  }}
+                  className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                    autoCatchUpEnabled
+                      ? 'text-emerald-300 hover:bg-zinc-900'
+                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                  }`}
+                  title="Gecikme Yakalayici: Yayin anlik takilma sonrasi geride kaldiginda sesi bozmadan 1.04x hizla canli ucu otomatik yakalar (30 sn ustu farkta aninda canliya sicrar)"
+                >
+                  Oto Yakala: {autoCatchUpEnabled ? 'Acik' : 'Kapali'}
+                </button>
+              </div>
+            )}
+
           <p className="text-xs text-zinc-500">
             Mod:{' '}
             {effectivePlaybackMode === 'video'
@@ -1170,6 +1373,33 @@ export function PlayerSection({
                 );
               }
 
+              if (control.key === 'seekToLive') {
+                if (!isMultiView && !isTvMode) return null;
+                return (
+                  <button
+                    key={control.key}
+                    type="button"
+                    onClick={() => {
+                      handleSeekToLive();
+                      if (isTvMode) {
+                        onTvSelectPlayerControl(index);
+                      }
+                    }}
+                    disabled={!canViewContent || (!isMultiView && !activeSource?.enabled)}
+                    title="Canli yayin gerideyse en guncel saniyeye sicratir (Kisayol: L)"
+                    className={`rounded-md border px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                      !isMultiView && !liveEdgeState.isAtLiveEdge
+                        ? 'border-amber-300 bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                        : 'border-red-500/50 bg-red-500/15 text-red-100 hover:border-red-400'
+                    } ${
+                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-black' : ''
+                    }`}
+                  >
+                    {control.label}
+                  </button>
+                );
+              }
+
               if (control.key === 'reloadSource') {
                 return (
                   <button
@@ -1405,6 +1635,8 @@ export function PlayerSection({
                   allowAudio={activeAudioSlot === slotIndex}
                   onSelectAudio={handleSelectMultiViewAudio}
                   reloadSignal={reloadNonce}
+                  seekLiveSignal={seekLiveNonce}
+                  autoCatchUpEnabled={autoCatchUpEnabled}
                   compact={multiViewMode === 'quad'}
                 />
               ))}

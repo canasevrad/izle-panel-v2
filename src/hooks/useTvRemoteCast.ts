@@ -24,6 +24,9 @@ export type TvRemoteReceiverInfo = {
   activeVariantIndex: number;
   activeVariantCount: number;
   isEphemeralStream: boolean;
+  isLiveStream: boolean;
+  isBehindLive: boolean;
+  autoCatchUpEnabled: boolean;
   isOledStageMode: boolean;
   updatedAt: number;
 };
@@ -32,6 +35,8 @@ export type TvRemoteCommandType =
   | 'open_source'
   | 'open_instant_url'
   | 'exit_ephemeral'
+  | 'seek_live'
+  | 'toggle_auto_catchup'
   | 'reload'
   | 'cycle_variant'
   | 'prev_channel'
@@ -79,6 +84,9 @@ type UseTvRemoteCastParams = {
   activeSourceName: string;
   activeVariantIndex: number;
   activeVariantCount: number;
+  isLiveStream: boolean;
+  isBehindLive: boolean;
+  autoCatchUpEnabled: boolean;
   isOledStageMode: boolean;
   onRemoteOpenSource: (
     sourceId: string,
@@ -91,6 +99,8 @@ type UseTvRemoteCastParams = {
     variantIndex: number,
   ) => { ok: boolean; label: string };
   onRemoteExitEphemeral: () => string;
+  onRemoteSeekLive: () => string;
+  onRemoteToggleAutoCatchUp: () => string;
   onRemoteReload: () => string;
   onRemoteCycleVariant: () => string;
   onRemotePrevChannel: () => string;
@@ -129,10 +139,15 @@ export function useTvRemoteCast({
   activeSourceName,
   activeVariantIndex,
   activeVariantCount,
+  isLiveStream,
+  isBehindLive,
+  autoCatchUpEnabled,
   isOledStageMode,
   onRemoteOpenSource,
   onRemoteOpenInstantUrl,
   onRemoteExitEphemeral,
+  onRemoteSeekLive,
+  onRemoteToggleAutoCatchUp,
   onRemoteReload,
   onRemoteCycleVariant,
   onRemotePrevChannel,
@@ -274,6 +289,9 @@ export function useTvRemoteCast({
             activeVariantIndex: Number(raw.activeVariantIndex ?? 0),
             activeVariantCount: Number(raw.activeVariantCount ?? 1),
             isEphemeralStream: Boolean(raw.isEphemeralStream ?? isEphemeralSourceId(rawActiveId)),
+            isLiveStream: Boolean(raw.isLiveStream),
+            isBehindLive: Boolean(raw.isBehindLive),
+            autoCatchUpEnabled: raw.autoCatchUpEnabled !== false,
             isOledStageMode: Boolean(raw.isOledStageMode),
             updatedAt: Number(raw.updatedAt ?? 0),
           };
@@ -333,6 +351,12 @@ export function useTvRemoteCast({
           }
         } else if (payload.type === 'exit_ephemeral') {
           ackText = handlersRef.current.onRemoteExitEphemeral();
+          showRemoteOsd(`📱 ${payload.senderName}: ${ackText}`);
+        } else if (payload.type === 'seek_live') {
+          ackText = handlersRef.current.onRemoteSeekLive();
+          showRemoteOsd(`📱 ${payload.senderName}: ${ackText}`);
+        } else if (payload.type === 'toggle_auto_catchup') {
+          ackText = handlersRef.current.onRemoteToggleAutoCatchUp();
           showRemoteOsd(`📱 ${payload.senderName}: ${ackText}`);
         } else if (payload.type === 'reload') {
           ackText = handlersRef.current.onRemoteReload();
@@ -415,6 +439,9 @@ export function useTvRemoteCast({
       activeVariantIndex,
       activeVariantCount,
       isEphemeralStream: isEphemeralSourceId(activeSourceId),
+      isLiveStream,
+      isBehindLive,
+      autoCatchUpEnabled,
       isOledStageMode,
       updatedAt: Date.now(),
     };
@@ -429,6 +456,9 @@ export function useTvRemoteCast({
     activeSourceName,
     activeVariantIndex,
     activeVariantCount,
+    isLiveStream,
+    isBehindLive,
+    autoCatchUpEnabled,
     isOledStageMode,
   ]);
 

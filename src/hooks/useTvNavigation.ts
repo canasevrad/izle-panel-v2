@@ -34,6 +34,7 @@ type UseTvNavigationParams = {
   onZapPreviousChannel: () => void;
   onToggleAutoSwitch: () => void;
   onCycleVariant: () => void;
+  onSeekToLive: () => void;
   onReloadSource: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
@@ -79,6 +80,7 @@ export function useTvNavigation({
   onZapPreviousChannel,
   onToggleAutoSwitch,
   onCycleVariant,
+  onSeekToLive,
   onReloadSource,
   onPreviousSource,
   onNextSource,
@@ -384,6 +386,9 @@ export function useTvNavigation({
       if (control === 'cycleVariant') {
         onCycleVariant();
       }
+      if (control === 'seekToLive') {
+        onSeekToLive();
+      }
       if (control === 'reloadSource') {
         onReloadSource();
       }
@@ -407,8 +412,11 @@ export function useTvNavigation({
 
       const target = Math.max(0, video.currentTime + seconds);
       try {
-        if (Number.isFinite(video.duration) && video.duration > 0) {
+        if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3) {
           video.currentTime = Math.min(target, video.duration);
+        } else if (video.buffered && video.buffered.length > 0) {
+          const maxEdge = Math.max(0, video.buffered.end(video.buffered.length - 1) - 1.0);
+          video.currentTime = seconds > 0 ? Math.min(target, maxEdge) : target;
         } else {
           video.currentTime = target;
         }

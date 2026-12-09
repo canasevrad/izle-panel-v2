@@ -42,6 +42,7 @@ export type TvFocusArea = 'categories' | 'sources' | 'playerControls';
 export type TvPlayerControl =
   | 'toggleAutoSwitch'
   | 'cycleVariant'
+  | 'seekToLive'
   | 'reloadSource'
   | 'previousSource'
   | 'nextSource'
@@ -57,3 +58,14 @@ export type PlayerState = 'idle' | 'loading' | 'ready' | 'failed';
 export type StorageMode = 'cloud' | 'local';
 
 export type MessageType = 'info' | 'success' | 'error';
+
+export type PlayerLiveSummary = {
+  isLive: boolean;
+  isBehind: boolean;
+  autoCatchUp: boolean;
+};
+
+export type PlayerLiveActionsHandle = {
+  seekToLive: () => { ok: boolean; message: string };
+  toggleAutoCatchUp: () => { enabled: boolean; message: string };
+};

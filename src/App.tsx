@@ -39,6 +39,8 @@ import type {
   CategoryFilter,
   LeftPanelMode,
   MultiViewMode,
+  PlayerLiveActionsHandle,
+  PlayerLiveSummary,
   PlayerState,
   SourceCategory,
   SourceStatusFilter,
@@ -88,6 +90,12 @@ export default function App() {
 
   const [iframeKey, setIframeKey] = useState(0);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [seekLiveNonce, setSeekLiveNonce] = useState(0);
+  const [liveSummary, setLiveSummary] = useState<PlayerLiveSummary>({
+    isLive: false,
+    isBehind: false,
+    autoCatchUp: true,
+  });
   const [playerState, setPlayerState] = useState<PlayerState>('idle');
   const [playerMessage, setPlayerMessage] = useState('Kaynak secip yayini baslatin.');
   const [autoSwitch, setAutoSwitch] = useState(false);
@@ -121,6 +129,7 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
+  const playerLiveActionsRef = useRef<PlayerLiveActionsHandle | null>(null);
   const sourceLoadStartedAtRef = useRef(0);
   const failedAutoOpenAttemptRef = useRef('');
   const wasAdminRef = useRef(false);
@@ -487,6 +496,16 @@ export default function App() {
             },
           ]
         : []),
+      ...(isMultiView
+        ? [{ key: 'seekToLive' as const, label: '🔴 Tumunu Canliya Sar' }]
+        : liveSummary.isLive
+        ? [
+            {
+              key: 'seekToLive' as const,
+              label: liveSummary.isBehind ? '⏪ Canliya Sar' : '🔴 Canliya Sar',
+            },
+          ]
+        : []),
       {
         key: 'reloadSource',
         label: isMultiView ? 'Tumunu Yenile' : 'Yayini Yenile',
@@ -522,6 +541,8 @@ export default function App() {
     activeVariantUrls.length,
     safeActiveVariantIndex,
     isOledStageMode,
+    liveSummary.isLive,
+    liveSummary.isBehind,
   ]);
 
   const reloadActiveSource = useCallback(() => {
@@ -560,6 +581,29 @@ export default function App() {
     playbackMode,
     safeActiveVariantIndex,
   ]);
+
+  const handleSeekAllMultiViewLive = useCallback(() => {
+    setSeekLiveNonce((prev) => prev + 1);
+  }, []);
+
+  const handleSeekToLive = useCallback((): string => {
+    if (playerLiveActionsRef.current) {
+      return playerLiveActionsRef.current.seekToLive().message;
+    }
+    if (isMultiView) {
+      setSeekLiveNonce((prev) => prev + 1);
+      return '🔴 Tum pencereler canli uca sarildi';
+    }
+    reloadActiveSource();
+    return '🔴 Yayin canli uca yenilendi';
+  }, [isMultiView, reloadActiveSource]);
+
+  const handleToggleAutoCatchUpFromRemote = useCallback((): string => {
+    if (playerLiveActionsRef.current) {
+      return playerLiveActionsRef.current.toggleAutoCatchUp().message;
+    }
+    return 'Oynatici hazir degil';
+  }, []);
 
   const selectSourceWithVariant = useCallback(
     (id: string, variantIdx = 0) => {
@@ -846,6 +890,9 @@ export default function App() {
     onZapPreviousChannel: zapToPreviousChannel,
     onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
     onCycleVariant: cycleActiveVariant,
+    onSeekToLive: () => {
+      handleSeekToLive();
+    },
     onReloadSource: reloadActiveSource,
     onPreviousSource: () => {
       const target = computeStepTarget(-1);
@@ -1019,11 +1066,16 @@ export default function App() {
     activeSourceName: activeSource?.name ?? '',
     activeVariantIndex: safeActiveVariantIndex,
     activeVariantCount: activeVariantUrls.length,
+    isLiveStream: liveSummary.isLive,
+    isBehindLive: liveSummary.isBehind,
+    autoCatchUpEnabled: liveSummary.autoCatchUp,
     isOledStageMode,
     onRemoteOpenSource: handleRemoteOpenSource,
     onRemoteOpenInstantUrl: (urls, title, mode, variantIdx) =>
       launchInstantStream(urls, title, mode, variantIdx),
     onRemoteExitEphemeral: exitEphemeralSource,
+    onRemoteSeekLive: handleSeekToLive,
+    onRemoteToggleAutoCatchUp: handleToggleAutoCatchUpFromRemote,
     onRemoteReload: () => {
       reloadActiveSource();
       return 'Yayin yenilendi';
@@ -2205,6 +2257,7 @@ export default function App() {
           playbackMode={playbackMode}
           iframeKey={iframeKey}
           reloadNonce={reloadNonce}
+          seekLiveNonce={seekLiveNonce}
           canViewContent={canViewContent}
           hasCloudConfigured={hasCloudConfigured}
           isAuthenticated={Boolean(authUserEmail)}
@@ -2231,6 +2284,7 @@ export default function App() {
           onToggleAutoSwitch={() => setAutoSwitch((prev) => !prev)}
           onCycleVariant={cycleActiveVariant}
           onReloadActiveSource={reloadActiveSource}
+          onSeekAllMultiViewLive={handleSeekAllMultiViewLive}
           onPreviousSource={switchToPreviousSource}
           onNextSource={switchToNextSource}
           isOledStageMode={isOledStageMode}
@@ -2264,6 +2318,8 @@ export default function App() {
           playerMessage={playerMessage}
           onStatusChange={handleStatusMessage}
           onPlaybackReadyResetCycle={handlePlaybackReadyResetCycle}
+          playerLiveActionsRef={playerLiveActionsRef}
+          onLiveSummaryChange={setLiveSummary}
           playerContainerRef={playerContainerRef}
           videoRef={videoRef}
           iframeRef={iframeRef}

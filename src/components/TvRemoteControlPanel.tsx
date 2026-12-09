@@ -486,6 +486,18 @@ export function TvRemoteControlPanel({
               {tvVariantLabel}
             </strong>
           </span>
+          {activeTargetReceiver?.isLiveStream && (
+            activeTargetReceiver.isBehindLive ? (
+              <span className="shrink-0 animate-pulse rounded border border-amber-400/70 bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                ⏪ Geride
+              </span>
+            ) : (
+              <span className="inline-flex shrink-0 items-center gap-1 rounded border border-red-500/50 bg-red-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-red-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-red-500" />
+                CANLI
+              </span>
+            )
+          )}
           {isTvPlayingInstant && (
             <span className="shrink-0 rounded border border-amber-400/50 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
               ⚡ Anlik
@@ -546,7 +558,19 @@ export function TvRemoteControlPanel({
             </button>
           </div>
 
-          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-5">
+            <button
+              type="button"
+              onClick={() => onSendTvCommand('seek_live')}
+              className={`col-span-2 rounded-md border px-2 py-1.5 text-xs font-semibold transition active:scale-[0.98] sm:col-span-1 ${
+                activeTargetReceiver?.isBehindLive
+                  ? 'border-amber-300 bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                  : 'border-red-500/50 bg-red-500/15 text-red-100 hover:border-red-400 hover:bg-red-500/25'
+              }`}
+              title="TV'deki canli yayin geriye dustuyse en uç canli saniyeye sicratir"
+            >
+              {activeTargetReceiver?.isBehindLive ? '⏪ Canliya Sar' : '🔴 Canliya Sar'}
+            </button>
             <button
               type="button"
               onClick={() => onSendTvCommand('reload')}
@@ -580,6 +604,15 @@ export function TvRemoteControlPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-zinc-400">
             <span>&quot;📺 TV&apos;de Oynat&quot; listeye kaydetmez ve telefonun pilini harcamaz.</span>
             <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => onSendTvCommand('toggle_auto_catchup')}
+                className="underline decoration-zinc-600 hover:text-emerald-200"
+                title="TV'de otomatik gecikme yakalayiciyi (1.04x) ac/kapat"
+              >
+                Oto Yakala: {activeTargetReceiver?.autoCatchUpEnabled === false ? 'Kapali' : 'Acik'}
+              </button>
+              <span>•</span>
               <button
                 type="button"
                 onClick={() => onSendTvCommand('toggle_left_panel')}
