@@ -320,31 +320,17 @@ export function MultiViewPlayerTile({
     setTileQualityTier('');
     setTileFps('-');
     setTileNumericFps(null);
-    setShowTileInfoOsd(false);
-    if (tileInfoTimerRef.current !== null) {
-      window.clearTimeout(tileInfoTimerRef.current);
-      tileInfoTimerRef.current = null;
-    }
 
-    if (!video || !source || !activeUrl || playbackMode !== 'video') {
+    if (!source || !activeUrl) {
+      setShowTileInfoOsd(false);
       return;
     }
 
-    let lastFrames = readDecodedFrameCount(video);
-    let lastTs = performance.now();
-    let warm1: number | null = null;
-    let warm2: number | null = null;
+    triggerTileStartupInfo(7500);
 
-    const clearWarm = () => {
-      if (warm1 !== null) {
-        window.clearTimeout(warm1);
-        warm1 = null;
-      }
-      if (warm2 !== null) {
-        window.clearTimeout(warm2);
-        warm2 = null;
-      }
-    };
+    if (!video || playbackMode !== 'video') {
+      return;
+    }
 
     const syncRes = (announce: boolean) => {
       const nextRes = formatResolution(video.videoWidth, video.videoHeight);
@@ -352,9 +338,39 @@ export function MultiViewPlayerTile({
       setTileQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
       if (announce && nextRes !== '-' && nextRes !== lastTileResRef.current) {
         lastTileResRef.current = nextRes;
-        triggerTileStartupInfo(9500);
+        triggerTileStartupInfo(7500);
       }
     };
+
+    const onMeta = () => syncRes(false);
+    const onResize = () => syncRes(true);
+    const onPlaying = () => {
+      syncRes(true);
+      triggerTileStartupInfo(7500);
+    };
+
+    video.addEventListener('loadedmetadata', onMeta);
+    video.addEventListener('resize', onResize);
+    video.addEventListener('playing', onPlaying);
+
+    return () => {
+      video.removeEventListener('loadedmetadata', onMeta);
+      video.removeEventListener('resize', onResize);
+      video.removeEventListener('playing', onPlaying);
+    };
+  }, [source, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, triggerTileStartupInfo]);
+
+  // Sadece bilgi bari acikken FPS olcumu yapar; kapaninca setInterval tamamen durur (TV'de sifir arka plan yuku)
+  useEffect(() => {
+    if (!showTileInfoOsd || playbackMode !== 'video') return;
+    const video = videoRef.current;
+    if (!video) return;
+
+    setTileResolution(formatResolution(video.videoWidth, video.videoHeight));
+    setTileQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
+
+    let lastFrames = readDecodedFrameCount(video);
+    let lastTs = performance.now();
 
     const measureTileFps = () => {
       if (video.paused || video.ended) return;
@@ -362,7 +378,7 @@ export function MultiViewPlayerTile({
       const cur = readDecodedFrameCount(video);
       if (cur !== null && lastFrames !== null) {
         const elapsed = now - lastTs;
-        if (elapsed >= 450) {
+        if (elapsed >= 400) {
           const fps = (cur - lastFrames) / (elapsed / 1000);
           if (Number.isFinite(fps) && fps >= 0) {
             setTileFps(`${fps.toFixed(1)} FPS`);
@@ -374,38 +390,16 @@ export function MultiViewPlayerTile({
       }
     };
 
-    const onMeta = () => syncRes(false);
-    const onResize = () => syncRes(true);
-    const onPlaying = () => {
-      syncRes(true);
-      triggerTileStartupInfo(9500);
-      clearWarm();
-      lastFrames = readDecodedFrameCount(video);
-      lastTs = performance.now();
-      warm1 = window.setTimeout(() => {
-        warm1 = null;
-        measureTileFps();
-      }, 650);
-      warm2 = window.setTimeout(() => {
-        warm2 = null;
-        measureTileFps();
-      }, 1450);
-    };
-
-    video.addEventListener('loadedmetadata', onMeta);
-    video.addEventListener('resize', onResize);
-    video.addEventListener('playing', onPlaying);
-
-    const intervalId = window.setInterval(measureTileFps, 2000);
+    const warm1 = window.setTimeout(measureTileFps, 550);
+    const warm2 = window.setTimeout(measureTileFps, 1300);
+    const intervalId = window.setInterval(measureTileFps, 1900);
 
     return () => {
-      clearWarm();
+      window.clearTimeout(warm1);
+      window.clearTimeout(warm2);
       window.clearInterval(intervalId);
-      video.removeEventListener('loadedmetadata', onMeta);
-      video.removeEventListener('resize', onResize);
-      video.removeEventListener('playing', onPlaying);
     };
-  }, [source, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, triggerTileStartupInfo]);
+  }, [showTileInfoOsd, playbackMode, source?.id, activeUrl, effectiveReloadKey]);
 
   useEffect(() => {
     if (!source || !activeUrl || playbackMode !== 'iframe') {
@@ -640,31 +634,43 @@ export function MultiViewPlayerTile({
           compact ? 'min-h-0 flex-1' : 'aspect-video'
         }`}
       >
-        {playbackMode === 'video' && tileState !== 'failed' && (
-          <div
-            aria-hidden={!showTileInfoOsd}
-            className={`pointer-events-none absolute left-2.5 top-2.5 z-20 flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-black/35 px-2 py-1 text-[11px] shadow-sm backdrop-blur-[2px] transition-opacity duration-500 ${
-              showTileInfoOsd ? 'opacity-85' : 'opacity-0'
-            }`}
-          >
-            {tileQualityTier && (
-              <span className="rounded border border-cyan-300/25 bg-cyan-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-100/90">
-                {tileQualityTier}
-              </span>
+        {showTileInfoOsd && source && tileState !== 'failed' && (
+          <div className="pointer-events-none absolute inset-x-2.5 bottom-10 z-20 mx-auto flex max-w-md flex-wrap items-center gap-1.5 rounded-lg border border-white/15 border-t-cyan-400/50 bg-zinc-950/75 px-2.5 py-1.5 text-[11px]">
+            <span className="rounded border border-cyan-400/35 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+              P{slotIndex + 1}
+            </span>
+            <span className="max-w-[140px] truncate font-semibold text-white">
+              {source.name}
+            </span>
+            {playbackMode === 'video' ? (
+              <>
+                <span className="text-zinc-500">•</span>
+                {tileQualityTier && (
+                  <span className="rounded border border-cyan-300/30 bg-cyan-500/15 px-1 py-0.5 text-[10px] font-semibold text-cyan-100">
+                    {tileQualityTier}
+                  </span>
+                )}
+                <span className="text-zinc-200">
+                  {tileResolution !== '-' ? tileResolution : 'Baglaniyor...'}
+                </span>
+                {tileFps !== '-' && (
+                  <>
+                    <span className="text-zinc-500">•</span>
+                    <span
+                      className={
+                        tileNumericFps !== null && tileNumericFps >= 45
+                          ? 'font-semibold text-emerald-200'
+                          : 'text-zinc-300'
+                      }
+                    >
+                      {tileFps}
+                    </span>
+                  </>
+                )}
+              </>
+            ) : (
+              <span className="text-zinc-400">• Web Yayini</span>
             )}
-            <span className="font-medium text-white/90">
-              {tileResolution !== '-' ? tileResolution : 'Okunuyor...'}
-            </span>
-            <span className="text-white/25">•</span>
-            <span
-              className={
-                tileNumericFps !== null && tileNumericFps >= 45
-                  ? 'font-medium text-emerald-100/90'
-                  : 'text-zinc-300/80'
-              }
-            >
-              {tileFps !== '-' ? tileFps : 'FPS...'}
-            </span>
           </div>
         )}
         {isTileFullscreen && (
@@ -675,7 +681,7 @@ export function MultiViewPlayerTile({
               void handleToggleTileFullscreen();
             }}
             onDoubleClick={(event) => event.stopPropagation()}
-            className="absolute right-3 top-3 z-20 rounded-lg border border-white/15 bg-black/45 px-2.5 py-1 text-xs text-white/90 backdrop-blur-sm transition hover:bg-black/75"
+            className="absolute right-3 top-3 z-20 rounded-lg border border-white/15 bg-zinc-950/75 px-2.5 py-1 text-xs text-white/90 transition hover:bg-zinc-900"
           >
             ✕ Tam Ekrandan Cik
           </button>

@@ -50,7 +50,7 @@ import type {
   TvPlayerControl,
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
-import { isHuhuPlayUrl } from './utils/huhuHelpers';
+import { isHuhuPlayUrl, parseWorkerBackedHuhuUrl } from './utils/huhuHelpers';
 import {
   buildInstantStreamTitle,
   EPHEMERAL_SOURCE_ID_PREFIX,
@@ -1536,7 +1536,10 @@ export default function App() {
   useEffect(() => {
     if (isMultiView || playerState !== 'loading') return;
 
-    const waitMs = isHuhuPlayUrl(activeSourceUrl) ? 16000 : 12000;
+    const waitMs =
+      isHuhuPlayUrl(activeSourceUrl) || Boolean(parseWorkerBackedHuhuUrl(activeSourceUrl))
+        ? 18000
+        : 12000;
     const timeoutId = window.setTimeout(() => {
       setPlayerState('failed');
       setPlayerMessage(
@@ -2161,7 +2164,7 @@ export default function App() {
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
                           realtimeStatus === 'connected'
-                            ? 'animate-pulse bg-emerald-400'
+                            ? 'bg-emerald-400'
                             : realtimeStatus === 'connecting'
                             ? 'animate-pulse bg-amber-400'
                             : 'bg-zinc-500'

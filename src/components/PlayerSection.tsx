@@ -172,6 +172,9 @@ export function PlayerSection({
     getStreamInfoOsdMode(),
   );
   const [isStartupInfoVisible, setIsStartupInfoVisible] = useState(false);
+  const [isBannerMounted, setIsBannerMounted] = useState(false);
+  const [isAlwaysModeTemporarilyHidden, setIsAlwaysModeTemporarilyHidden] = useState(false);
+  const [bannerClockText, setBannerClockText] = useState('');
   const [isVideoHoverActive, setIsVideoHoverActive] = useState(false);
   const [engineLabel, setEngineLabel] = useState('');
   const [modeOverride, setModeOverride] = useState<PlayerModeOverride>('auto');
@@ -230,13 +233,21 @@ export function PlayerSection({
   const recoveryClearTimerRef = useRef<number | null>(null);
   const stageIdleTimerRef = useRef<number | null>(null);
   const startupInfoTimerRef = useRef<number | null>(null);
+  const bannerUnmountTimerRef = useRef<number | null>(null);
   const videoHoverTimerRef = useRef<number | null>(null);
+  const lastStageWakeAtRef = useRef(0);
+  const lastHoverWakeAtRef = useRef(0);
+  const isStageUiVisibleRef = useRef(isStageUiVisible);
+  isStageUiVisibleRef.current = isStageUiVisible;
+  const isVideoHoverActiveRef = useRef(isVideoHoverActive);
+  isVideoHoverActiveRef.current = isVideoHoverActive;
+  const playerStateLiveRef = useRef(playerState);
+  playerStateLiveRef.current = playerState;
   const prevFullscreenRef = useRef(isFullscreen);
   const prevStageModeRef = useRef(isOledStageMode);
   const lastAnnouncedResRef = useRef('');
   const streamInfoOsdModeRef = useRef<StreamInfoOsdMode>(streamInfoOsdMode);
   streamInfoOsdModeRef.current = streamInfoOsdMode;
-  const shouldSampleFpsRef = useRef(true);
 
   const supportsContainerFullscreen =
     typeof document !== 'undefined' &&
@@ -247,7 +258,14 @@ export function PlayerSection({
     );
 
   const wakeStageUi = useCallback(() => {
-    setIsStageUiVisible(true);
+    const now = Date.now();
+    if (isStageUiVisibleRef.current && now - lastStageWakeAtRef.current < 450) {
+      return;
+    }
+    lastStageWakeAtRef.current = now;
+    if (!isStageUiVisibleRef.current) {
+      setIsStageUiVisible(true);
+    }
     if (stageIdleTimerRef.current !== null) {
       window.clearTimeout(stageIdleTimerRef.current);
       stageIdleTimerRef.current = null;
@@ -321,6 +339,13 @@ export function PlayerSection({
     }
   }, []);
 
+  const clearBannerUnmountTimer = useCallback(() => {
+    if (bannerUnmountTimerRef.current !== null) {
+      window.clearTimeout(bannerUnmountTimerRef.current);
+      bannerUnmountTimerRef.current = null;
+    }
+  }, []);
+
   const clearVideoHoverTimer = useCallback(() => {
     if (videoHoverTimerRef.current !== null) {
       window.clearTimeout(videoHoverTimerRef.current);
@@ -329,7 +354,14 @@ export function PlayerSection({
   }, []);
 
   const wakeVideoHoverUi = useCallback(() => {
-    setIsVideoHoverActive(true);
+    const now = Date.now();
+    if (isVideoHoverActiveRef.current && now - lastHoverWakeAtRef.current < 450) {
+      return;
+    }
+    lastHoverWakeAtRef.current = now;
+    if (!isVideoHoverActiveRef.current) {
+      setIsVideoHoverActive(true);
+    }
     clearVideoHoverTimer();
     videoHoverTimerRef.current = window.setTimeout(() => {
       setIsVideoHoverActive(false);
@@ -339,41 +371,105 @@ export function PlayerSection({
 
   const hideVideoHoverUi = useCallback(() => {
     clearVideoHoverTimer();
-    setIsVideoHoverActive(false);
+    if (isVideoHoverActiveRef.current) {
+      setIsVideoHoverActive(false);
+    }
   }, [clearVideoHoverTimer]);
 
+  const readCurrentClockText = useCallback((): string => {
+    return new Date().toLocaleTimeString('tr-TR', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  }, []);
+
+  const hideStreamInfoBanner = useCallback(() => {
+    clearStartupInfoTimer();
+    setIsStartupInfoVisible(false);
+    clearBannerUnmountTimer();
+    bannerUnmountTimerRef.current = window.setTimeout(() => {
+      setIsBannerMounted(false);
+      bannerUnmountTimerRef.current = null;
+    }, 280);
+  }, [clearBannerUnmountTimer, clearStartupInfoTimer]);
+
   const showTemporaryStreamInfo = useCallback(
-    (durationMs = 11000) => {
+    (durationMs = 8500) => {
       clearStartupInfoTimer();
+      clearBannerUnmountTimer();
+      setIsAlwaysModeTemporarilyHidden(false);
+      setBannerClockText(readCurrentClockText());
+      setIsBannerMounted(true);
       setIsStartupInfoVisible(true);
       startupInfoTimerRef.current = window.setTimeout(() => {
         setIsStartupInfoVisible(false);
         startupInfoTimerRef.current = null;
+        bannerUnmountTimerRef.current = window.setTimeout(() => {
+          if (streamInfoOsdModeRef.current !== 'always') {
+            setIsBannerMounted(false);
+          }
+          bannerUnmountTimerRef.current = null;
+        }, 280);
       }, durationMs);
     },
-    [clearStartupInfoTimer],
+    [clearBannerUnmountTimer, clearStartupInfoTimer, readCurrentClockText],
   );
 
   const handleChangeStreamInfoOsdMode = useCallback(
     (nextMode: StreamInfoOsdMode) => {
       setStreamInfoOsdMode(nextMode);
       setStreamInfoOsdModeState(nextMode);
+      setIsAlwaysModeTemporarilyHidden(false);
       if (nextMode === 'off') {
+        hideStreamInfoBanner();
+      } else if (nextMode === 'always') {
         clearStartupInfoTimer();
-        setIsStartupInfoVisible(false);
-      } else if (nextMode === 'startup') {
-        showTemporaryStreamInfo(9500);
+        clearBannerUnmountTimer();
+        setBannerClockText(readCurrentClockText());
+        setIsBannerMounted(true);
+        setIsStartupInfoVisible(true);
+      } else {
+        showTemporaryStreamInfo(8500);
       }
     },
-    [clearStartupInfoTimer, showTemporaryStreamInfo],
+    [
+      clearBannerUnmountTimer,
+      clearStartupInfoTimer,
+      hideStreamInfoBanner,
+      readCurrentClockText,
+      showTemporaryStreamInfo,
+    ],
   );
 
-  shouldSampleFpsRef.current =
-    !isOledStageMode ||
-    isStageUiVisible ||
-    isStartupInfoVisible ||
-    streamInfoOsdMode === 'always' ||
-    isSettingsOpen;
+  const handleToggleSatelliteInfoBanner = useCallback(() => {
+    if (isMultiView || !canViewContent || !activeSource?.enabled) return;
+
+    if (streamInfoOsdModeRef.current === 'always') {
+      setIsAlwaysModeTemporarilyHidden((prev) => {
+        const nextHidden = !prev;
+        if (!nextHidden) {
+          setBannerClockText(readCurrentClockText());
+          setIsBannerMounted(true);
+        }
+        return nextHidden;
+      });
+      return;
+    }
+
+    if (isStartupInfoVisible) {
+      hideStreamInfoBanner();
+    } else {
+      showTemporaryStreamInfo(8500);
+    }
+  }, [
+    activeSource?.enabled,
+    canViewContent,
+    hideStreamInfoBanner,
+    isMultiView,
+    isStartupInfoVisible,
+    readCurrentClockText,
+    showTemporaryStreamInfo,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -382,9 +478,15 @@ export function PlayerSection({
       }
       clearRecoveryTimer();
       clearStartupInfoTimer();
+      clearBannerUnmountTimer();
       clearVideoHoverTimer();
     };
-  }, [clearRecoveryTimer, clearStartupInfoTimer, clearVideoHoverTimer]);
+  }, [
+    clearBannerUnmountTimer,
+    clearRecoveryTimer,
+    clearStartupInfoTimer,
+    clearVideoHoverTimer,
+  ]);
 
   useEffect(() => {
     if (!activeSource) {
@@ -435,10 +537,9 @@ export function PlayerSection({
       !isMultiView &&
       canViewContent &&
       activeSource?.enabled &&
-      effectivePlaybackMode === 'video' &&
       streamInfoOsdModeRef.current === 'startup'
     ) {
-      showTemporaryStreamInfo(9500);
+      showTemporaryStreamInfo(7500);
     }
   }, [
     isFullscreen,
@@ -446,7 +547,6 @@ export function PlayerSection({
     isMultiView,
     canViewContent,
     activeSource?.enabled,
-    effectivePlaybackMode,
     showTemporaryStreamInfo,
   ]);
 
@@ -475,21 +575,45 @@ export function PlayerSection({
     });
     setLiveEdgeState(EMPTY_LIVE_EDGE_STATE);
     setEngineLabel('');
+    setVideoResolution(effectivePlaybackMode === 'video' ? '-' : 'Web Yayini');
     setVideoQualityTier('');
+    setVideoFps(effectivePlaybackMode === 'video' ? '-' : 'Harici Oynatici');
     setNumericFps(null);
-    setIsStartupInfoVisible(false);
     setIsAutoplayMuted(false);
     setIsReconnecting(false);
     setRecoveryNotice('');
     clearRecoveryTimer();
-    clearStartupInfoTimer();
+
+    if (!isMultiView && canViewContent && activeSource?.enabled) {
+      if (streamInfoOsdModeRef.current === 'always') {
+        clearStartupInfoTimer();
+        clearBannerUnmountTimer();
+        setIsAlwaysModeTemporarilyHidden(false);
+        setBannerClockText(readCurrentClockText());
+        setIsBannerMounted(true);
+        setIsStartupInfoVisible(true);
+      } else if (streamInfoOsdModeRef.current === 'startup') {
+        showTemporaryStreamInfo(8500);
+      } else {
+        hideStreamInfoBanner();
+      }
+    } else {
+      hideStreamInfoBanner();
+    }
   }, [
     activeSource?.id,
     activeSource?.url,
+    activeSource?.enabled,
+    canViewContent,
+    isMultiView,
     effectivePlaybackMode,
     reloadNonce,
+    clearBannerUnmountTimer,
     clearRecoveryTimer,
     clearStartupInfoTimer,
+    hideStreamInfoBanner,
+    readCurrentClockText,
+    showTemporaryStreamInfo,
   ]);
 
   useEffect(() => {
@@ -799,16 +923,7 @@ export function PlayerSection({
         activeSource?.enabled
       ) {
         event.preventDefault();
-        if (effectivePlaybackMode !== 'video') {
-          showActionNotice('Web Iframe yayinlarinda tarayici cozunurluk ve FPS olcumune izin vermez.');
-          return;
-        }
-        if (isStartupInfoVisible && streamInfoOsdMode !== 'always') {
-          clearStartupInfoTimer();
-          setIsStartupInfoVisible(false);
-        } else {
-          showTemporaryStreamInfo(9500);
-        }
+        handleToggleSatelliteInfoBanner();
         return;
       }
 
@@ -847,10 +962,7 @@ export function PlayerSection({
     onToggleOledStageMode,
     effectivePlaybackMode,
     videoRef,
-    isStartupInfoVisible,
-    streamInfoOsdMode,
-    clearStartupInfoTimer,
-    showTemporaryStreamInfo,
+    handleToggleSatelliteInfoBanner,
   ]);
 
   useEffect(() => {
@@ -943,6 +1055,20 @@ export function PlayerSection({
     clearRecoveryTimer,
   ]);
 
+  const isSatelliteInfoVisible =
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    ((streamInfoOsdMode === 'always' && !isAlwaysModeTemporarilyHidden) || isStartupInfoVisible);
+
+  const isTelemetrySamplingActive =
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    effectivePlaybackMode === 'video' &&
+    (isSatelliteInfoVisible || isSettingsOpen);
+
+  // Hafif video olay dinleyicisi (arka plan setInterval calistirmaz; sadece cozunurluk degisimi ve oynatma baslangicini yakalar)
   useEffect(() => {
     if (isMultiView || !activeSource) {
       setVideoResolution('-');
@@ -953,9 +1079,9 @@ export function PlayerSection({
     }
 
     if (effectivePlaybackMode !== 'video') {
-      setVideoResolution('Iframe kaynagi');
+      setVideoResolution('Web Yayini');
       setVideoQualityTier('');
-      setVideoFps('Olcum yok');
+      setVideoFps('Harici Oynatici');
       setNumericFps(null);
       return;
     }
@@ -971,22 +1097,6 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video) return;
 
-    let lastFrameCount = readDecodedFrameCount(video);
-    let lastFrameTimestamp = performance.now();
-    let warmupTimer1: number | null = null;
-    let warmupTimer2: number | null = null;
-
-    const clearWarmupTimers = () => {
-      if (warmupTimer1 !== null) {
-        window.clearTimeout(warmupTimer1);
-        warmupTimer1 = null;
-      }
-      if (warmupTimer2 !== null) {
-        window.clearTimeout(warmupTimer2);
-        warmupTimer2 = null;
-      }
-    };
-
     const updateResolution = (announceIfChanged = false) => {
       const nextRes = formatResolution(video.videoWidth, video.videoHeight);
       setVideoResolution(nextRes);
@@ -996,53 +1106,9 @@ export function PlayerSection({
         const hadPrevious = Boolean(lastAnnouncedResRef.current);
         lastAnnouncedResRef.current = nextRes;
         if (streamInfoOsdModeRef.current === 'startup' && (!video.paused || hadPrevious)) {
-          showTemporaryStreamInfo(hadPrevious ? 9500 : 11000);
+          showTemporaryStreamInfo(hadPrevious ? 6500 : 8500);
         }
       }
-    };
-
-    const sampleFps = (forceSample = false) => {
-      if (!forceSample && !shouldSampleFpsRef.current) return;
-      if (video.paused || video.ended) {
-        setVideoFps('-');
-        setNumericFps(null);
-        return;
-      }
-      const now = performance.now();
-      const currentFrames = readDecodedFrameCount(video);
-      if (currentFrames !== null && lastFrameCount !== null) {
-        const elapsed = now - lastFrameTimestamp;
-        if (elapsed >= 450) {
-          const deltaFrames = currentFrames - lastFrameCount;
-          const fps = deltaFrames / (elapsed / 1000);
-          if (Number.isFinite(fps) && fps >= 0) {
-            setVideoFps(`${fps.toFixed(1)} FPS`);
-            setNumericFps(fps);
-          } else {
-            setVideoFps('-');
-            setNumericFps(null);
-          }
-          lastFrameCount = currentFrames;
-          lastFrameTimestamp = now;
-        }
-      } else {
-        setVideoFps('Tarayici olcemiyor');
-        setNumericFps(null);
-      }
-    };
-
-    const scheduleFastFpsWarmup = () => {
-      clearWarmupTimers();
-      lastFrameCount = readDecodedFrameCount(video);
-      lastFrameTimestamp = performance.now();
-      warmupTimer1 = window.setTimeout(() => {
-        warmupTimer1 = null;
-        sampleFps(true);
-      }, 650);
-      warmupTimer2 = window.setTimeout(() => {
-        warmupTimer2 = null;
-        sampleFps(true);
-      }, 1450);
     };
 
     const onLoadedMetadata = () => {
@@ -1055,10 +1121,13 @@ export function PlayerSection({
 
     const onPlaying = () => {
       updateResolution(true);
-      if (streamInfoOsdModeRef.current === 'startup') {
-        showTemporaryStreamInfo(11000);
+      if (playerStateLiveRef.current !== 'ready') {
+        onStatusChange('ready', 'Yayin aktif.');
+        onPlaybackReadyResetCycle(activeSource.id);
       }
-      scheduleFastFpsWarmup();
+      if (streamInfoOsdModeRef.current === 'startup') {
+        showTemporaryStreamInfo(8500);
+      }
     };
 
     const onEndedOrPause = () => {
@@ -1083,18 +1152,11 @@ export function PlayerSection({
     if (!video.paused && video.readyState >= 2) {
       updateResolution(true);
       if (streamInfoOsdModeRef.current === 'startup') {
-        showTemporaryStreamInfo(11000);
+        showTemporaryStreamInfo(8500);
       }
-      scheduleFastFpsWarmup();
     }
 
-    const intervalId = window.setInterval(() => {
-      sampleFps(false);
-    }, 1800);
-
     return () => {
-      clearWarmupTimers();
-      window.clearInterval(intervalId);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
       video.removeEventListener('resize', onResize);
       video.removeEventListener('playing', onPlaying);
@@ -1109,8 +1171,73 @@ export function PlayerSection({
     isMultiView,
     reloadNonce,
     videoRef,
+    onStatusChange,
+    onPlaybackReadyResetCycle,
     showTemporaryStreamInfo,
   ]);
+
+  // TV Dostu Tembel (Lazy) FPS Olcumu: Sadece Uydu Bilgi Bari veya ⚙️ Ayarlar acikken calisir;
+  // bar kapandigi anda setInterval tamamen durur (mac boyunca sifir arka plan islemci/re-render yuku).
+  useEffect(() => {
+    if (!isTelemetrySamplingActive) return;
+
+    const video = videoRef.current;
+    if (!video) return;
+
+    setVideoResolution(formatResolution(video.videoWidth, video.videoHeight));
+    setVideoQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
+
+    let lastFrameCount = readDecodedFrameCount(video);
+    let lastFrameTimestamp = performance.now();
+
+    const sampleNow = () => {
+      if (video.paused || video.ended) {
+        setVideoFps('-');
+        setNumericFps(null);
+        return;
+      }
+      const now = performance.now();
+      const currentFrames = readDecodedFrameCount(video);
+      if (currentFrames !== null && lastFrameCount !== null) {
+        const elapsed = now - lastFrameTimestamp;
+        if (elapsed >= 400) {
+          const deltaFrames = currentFrames - lastFrameCount;
+          const fps = deltaFrames / (elapsed / 1000);
+          if (Number.isFinite(fps) && fps >= 0) {
+            setVideoFps(`${fps.toFixed(1)} FPS`);
+            setNumericFps(fps);
+          }
+          lastFrameCount = currentFrames;
+          lastFrameTimestamp = now;
+        }
+      } else {
+        setVideoFps('Olcum yok');
+        setNumericFps(null);
+      }
+    };
+
+    const warm1 = window.setTimeout(sampleNow, 550);
+    const warm2 = window.setTimeout(sampleNow, 1300);
+    const intervalId = window.setInterval(sampleNow, 1800);
+
+    return () => {
+      window.clearTimeout(warm1);
+      window.clearTimeout(warm2);
+      window.clearInterval(intervalId);
+    };
+  }, [isTelemetrySamplingActive, activeSource?.id, activeSource?.url, reloadNonce, videoRef]);
+
+  // Saat Guncelleyici: Sadece Uydu Bilgi Bari ekranda gorunurken 30 saniyede bir saati gunceller
+  useEffect(() => {
+    if (!isSatelliteInfoVisible) return;
+    setBannerClockText(readCurrentClockText());
+    const clockTimer = window.setInterval(() => {
+      setBannerClockText(readCurrentClockText());
+    }, 30000);
+    return () => {
+      window.clearInterval(clockTimer);
+    };
+  }, [isSatelliteInfoVisible, readCurrentClockText]);
 
   function handleChangePlayerModeOverride(nextMode: PlayerModeOverride) {
     if (!activeSource) return;
@@ -1229,20 +1356,27 @@ export function PlayerSection({
   const shouldHideStageChrome =
     isOledStageMode && !isStageUiVisible && playerState !== 'failed';
 
-  const floatingOverlayText =
-    recoveryNotice ||
-    actionNotice ||
-    (!isMultiView && playerState === 'loading' ? playerMessage : '');
-
-  const canRenderStreamInfoOsd =
+  const shouldRenderSatelliteBannerDom =
     !isMultiView &&
     canViewContent &&
     Boolean(activeSource?.enabled) &&
-    effectivePlaybackMode === 'video' &&
-    playerState !== 'failed';
+    (isBannerMounted || (streamInfoOsdMode === 'always' && !isAlwaysModeTemporarilyHidden));
 
-  const shouldShowStreamInfoOsd =
-    canRenderStreamInfoOsd && (streamInfoOsdMode === 'always' || isStartupInfoVisible);
+  const activeChannelIndex = activeSource
+    ? enabledVisibleSources.findIndex((item) => item.id === activeSource.id)
+    : -1;
+
+  const satelliteChannelNumberText =
+    activeSource && isEphemeralSourceId(activeSource.id)
+      ? '⚡'
+      : activeChannelIndex >= 0
+      ? String(activeChannelIndex + 1).padStart(2, '0')
+      : '--';
+
+  const nextChannelPeekName =
+    activeChannelIndex >= 0 && enabledVisibleSources.length > 1
+      ? enabledVisibleSources[(activeChannelIndex + 1) % enabledVisibleSources.length]?.name ?? ''
+      : '';
 
   const availableResolutionListText =
     qualityState.levels.length > 1
@@ -1252,7 +1386,7 @@ export function PlayerSection({
               .map((lvl) => lvl.shortLabel || (lvl.height > 0 ? `${lvl.height}p` : lvl.label))
               .filter(Boolean),
           ),
-        ).join(' • ')
+        ).join(' / ')
       : '';
 
   return (
@@ -1287,7 +1421,7 @@ export function PlayerSection({
           onMouseMove={isOledStageMode ? wakeStageUi : undefined}
           className={
             isOledStageMode
-              ? `absolute inset-x-0 top-0 z-30 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/60 bg-black/85 px-4 py-2.5 backdrop-blur-md transition-opacity duration-300 ${
+              ? `absolute inset-x-0 top-0 z-30 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/60 bg-zinc-950/90 px-4 py-2.5 transition-opacity duration-200 ${
                   shouldHideStageChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
                 }`
               : 'relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950/95 px-3 py-2'
@@ -1371,7 +1505,7 @@ export function PlayerSection({
                 >
                   {liveEdgeState.isAtLiveEdge ? (
                     <>
-                      <span className="h-2 w-2 animate-pulse rounded-full bg-red-500" />
+                      <span className="h-2 w-2 rounded-full bg-red-500" />
                       <span>CANLI</span>
                     </>
                   ) : (
@@ -1678,6 +1812,21 @@ export function PlayerSection({
               </div>
             )}
 
+            {!isMultiView && canViewContent && activeSource?.enabled && (
+              <button
+                type="button"
+                onClick={handleToggleSatelliteInfoBanner}
+                className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                  isSatelliteInfoVisible
+                    ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                    : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
+                }`}
+                title="Uydu kanal bilgi barini goster / gizle (Kisayol: I)"
+              >
+                {isTvMode ? 'ⓘ Kanal Bilgisi' : 'ⓘ Bilgi'}
+              </button>
+            )}
+
             {/* ⚙️ Oynatici Ayarlari ve Teknik Bilgi Menusu */}
             {canViewContent && (
               <div ref={settingsMenuRef} className="relative">
@@ -1698,7 +1847,7 @@ export function PlayerSection({
                 </button>
 
                 {isSettingsOpen && (
-                  <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-3 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-2xl backdrop-blur-md">
+                  <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-3 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-xl">
                     <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
                       <span className="font-semibold text-white">Oynatici Ayarlari</span>
                       <button
@@ -1734,7 +1883,7 @@ export function PlayerSection({
                     {!isMultiView && (
                       <div className="space-y-1">
                         <span className="text-[11px] text-zinc-400">
-                          Cozunurluk &amp; FPS Etiketi (Kisayol: I):
+                          Uydu Kanal Bilgi Bari (Kisayol: I):
                         </span>
                         <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-black p-1">
                           {(
@@ -2003,105 +2152,27 @@ export function PlayerSection({
               : 'relative aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
           } ${isFullscreen && !isVideoHoverActive ? 'oled-hide-cursor' : ''}`}
         >
-          {canRenderStreamInfoOsd && (
-            <div
-              aria-hidden={!shouldShowStreamInfoOsd}
-              className={`pointer-events-none absolute z-30 flex max-w-[88%] flex-col gap-0.5 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 shadow-sm backdrop-blur-[2px] transition-opacity duration-500 ${
-                isOledStageMode && !isFullscreen && !shouldHideStageChrome
-                  ? 'left-3.5 top-14'
-                  : 'left-3.5 top-3.5'
-              } ${shouldShowStreamInfoOsd ? 'opacity-85' : 'opacity-0'}`}
-            >
-              <div className="flex flex-wrap items-center gap-1.5">
-                {videoQualityTier && (
-                  <span
-                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${
-                      videoQualityTier.includes('4K') ||
-                      videoQualityTier.includes('2K') ||
-                      videoQualityTier.includes('1080p')
-                        ? 'border-cyan-300/25 bg-cyan-400/10 text-cyan-100/90'
-                        : videoQualityTier.includes('720p')
-                        ? 'border-sky-300/25 bg-sky-400/10 text-sky-100/90'
-                        : 'border-white/15 bg-white/5 text-zinc-200/85'
-                    }`}
-                  >
-                    {videoQualityTier}
-                  </span>
-                )}
-
-                <span
-                  className={`font-medium tracking-tight text-white/90 ${
-                    isTvMode ? 'text-sm' : 'text-xs'
-                  }`}
-                >
-                  {videoResolution !== '-' ? videoResolution : 'Cozunurluk...'}
-                </span>
-
-                <span className="text-white/25">•</span>
-
-                {videoFps === '-' ? (
-                  <span className="text-[11px] text-zinc-300/70">FPS...</span>
-                ) : numericFps !== null && numericFps >= 45 ? (
-                  <span className="rounded border border-emerald-300/25 bg-emerald-400/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-100/90">
-                    {videoFps}
-                  </span>
-                ) : (
-                  <span
-                    className={`text-[11px] font-medium ${
-                      numericFps !== null ? 'text-amber-100/85' : 'text-zinc-300/75'
-                    }`}
-                  >
-                    {videoFps}
-                  </span>
-                )}
-
-                {engineLabel && (
-                  <span className="hidden text-[10px] text-zinc-200/65 sm:inline">
-                    • {engineLabel}
-                  </span>
-                )}
-              </div>
-
-              {availableResolutionListText && (
-                <p className="text-[10px] text-zinc-300/70">
-                  Kaliteler:{' '}
-                  <span className="font-medium text-zinc-100/85">
-                    {availableResolutionListText}
-                  </span>
-                </p>
-              )}
-            </div>
-          )}
-
-          {!isMultiView && canViewContent && activeSource?.enabled && (
+          {/* Sag Ust Hafif Hover Kontrolleri (Sadece fare hareketinde DOM'a eklenir, backdrop-blur kullanmaz) */}
+          {!isMultiView && canViewContent && activeSource?.enabled && isVideoHoverActive && (
             <div
               onClick={(event) => event.stopPropagation()}
               onDoubleClick={(event) => event.stopPropagation()}
-              className={`absolute right-3.5 z-30 flex items-center gap-1 rounded-lg border border-white/15 bg-black/45 p-1 text-xs text-white/90 backdrop-blur-sm transition-opacity duration-300 ${
+              className={`absolute right-3.5 z-30 flex items-center gap-1 rounded-lg border border-white/15 bg-zinc-950/75 p-1 text-xs text-white/90 ${
                 isOledStageMode && !isFullscreen && !shouldHideStageChrome ? 'top-14' : 'top-3.5'
-              } ${
-                isVideoHoverActive
-                  ? 'opacity-90 hover:bg-black/70 hover:opacity-100'
-                  : 'pointer-events-none opacity-0'
               }`}
             >
-              {effectivePlaybackMode === 'video' && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    if (isStartupInfoVisible && streamInfoOsdMode !== 'always') {
-                      clearStartupInfoTimer();
-                      setIsStartupInfoVisible(false);
-                    } else {
-                      showTemporaryStreamInfo(9500);
-                    }
-                  }}
-                  className="rounded px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/10 hover:text-white"
-                  title="Cozunurluk ve FPS bilgisini goster/gizle (Kisayol: I)"
-                >
-                  ⓘ Bilgi
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleToggleSatelliteInfoBanner}
+                className={`rounded px-2 py-1 text-[11px] font-medium transition ${
+                  isSatelliteInfoVisible
+                    ? 'bg-cyan-500/25 text-cyan-100'
+                    : 'text-zinc-200 hover:bg-white/10 hover:text-white'
+                }`}
+                title="Uydu kanal bilgi barini goster / gizle (Kisayol: I)"
+              >
+                ⓘ Bilgi
+              </button>
 
               {isFullscreen && (
                 <>
@@ -2145,8 +2216,9 @@ export function PlayerSection({
             </div>
           )}
 
+          {/* Kumanda Rakam Tuslama Kutusu (1-9 tuslanirken sag ustte belirir) */}
           {channelNumberOsd && (
-            <div className="pointer-events-none absolute right-6 top-14 z-40 rounded-xl border border-cyan-400/50 bg-black/90 px-5 py-2.5 text-lg font-semibold tracking-wide text-cyan-200 shadow-2xl">
+            <div className="pointer-events-none absolute right-5 top-14 z-40 rounded-xl border border-cyan-400/50 bg-zinc-950/85 px-4 py-2 text-base font-semibold tracking-wide text-cyan-200 sm:text-lg">
               {channelNumberOsd}
             </div>
           )}
@@ -2159,24 +2231,171 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={handleUnmuteOverlayClick}
-                className="absolute bottom-14 left-5 z-30 flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-black/90 px-4 py-2.5 text-sm font-semibold text-amber-200 shadow-2xl transition hover:scale-[1.02] hover:border-amber-300 hover:bg-amber-400 hover:text-zinc-950"
+                className="absolute left-4 top-14 z-30 flex items-center gap-2 rounded-xl border border-amber-400/80 bg-zinc-950/90 px-4 py-2 text-xs font-semibold text-amber-200 transition hover:border-amber-300 hover:bg-amber-400 hover:text-zinc-950 sm:text-sm"
               >
                 <span>🔇</span>
                 <span>Sesi Acmak Icin Tiklayin (OK)</span>
               </button>
             )}
 
-          {floatingOverlayText && playerState !== 'failed' && (
+          {/* Gecici Kurtarma / Aksiyon Bildirimi */}
+          {(recoveryNotice || actionNotice) && playerState !== 'failed' && (
             <div
-              className={`pointer-events-none absolute bottom-4 right-4 z-30 max-w-md rounded-lg border px-3.5 py-2 text-xs shadow-xl backdrop-blur-sm ${
+              className={`pointer-events-none absolute left-4 top-3.5 z-30 max-w-md rounded-lg border px-3 py-1.5 text-xs ${
                 isReconnecting
-                  ? 'animate-pulse border-amber-400/60 bg-black/90 text-amber-200'
+                  ? 'animate-pulse border-amber-400/60 bg-zinc-950/85 text-amber-200'
                   : recoveryNotice
-                  ? 'border-emerald-400/50 bg-black/90 text-emerald-200'
-                  : 'border-zinc-700/80 bg-black/85 text-cyan-200'
+                  ? 'border-emerald-400/50 bg-zinc-950/85 text-emerald-200'
+                  : 'border-zinc-700/80 bg-zinc-950/80 text-cyan-200'
               }`}
             >
-              {floatingOverlayText}
+              {recoveryNotice || actionNotice}
+            </div>
+          )}
+
+          {/* UYDU ALICISI TARZI ALT KANAL GECIS & YAYIN BILGI BARI (Sifir backdrop-blur, kapaninca DOM'dan tamamen silinir) */}
+          {shouldRenderSatelliteBannerDom && activeSource && (
+            <div
+              aria-hidden={!isSatelliteInfoVisible}
+              className={`pointer-events-none absolute inset-x-3 bottom-12 z-30 mx-auto max-w-3xl rounded-xl border border-white/15 border-t-cyan-400/55 bg-zinc-950/75 px-3.5 py-2.5 transition-[opacity,transform] duration-200 sm:inset-x-6 sm:bottom-14 sm:px-4 sm:py-3 ${
+                isSatelliteInfoVisible
+                  ? 'translate-y-0 opacity-100'
+                  : 'translate-y-2 opacity-0'
+              }`}
+            >
+              <div className="flex items-center gap-3 sm:gap-4">
+                {/* Sol: Uydu Kanal Numarasi Kutusu */}
+                <div className="flex h-11 w-12 shrink-0 flex-col items-center justify-center rounded-lg border border-cyan-400/35 bg-cyan-500/10 text-cyan-200 sm:h-12 sm:w-14">
+                  <span className="text-[9px] font-semibold uppercase tracking-wider text-cyan-300/75">
+                    CH
+                  </span>
+                  <span className="text-base font-bold leading-none tracking-tight text-white sm:text-lg">
+                    {satelliteChannelNumberText}
+                  </span>
+                </div>
+
+                {/* Orta: Kanal Ismi, Kategori ve Teknik Yayin Seridi */}
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`max-w-full truncate font-bold tracking-tight text-white ${
+                        isTvMode ? 'text-lg sm:text-xl' : 'text-sm sm:text-base'
+                      }`}
+                    >
+                      {activeSource.name}
+                    </span>
+
+                    <span className="rounded border border-white/10 bg-white/5 px-1.5 py-0.5 text-[10px] font-medium text-zinc-300">
+                      {isEphemeralSourceId(activeSource.id)
+                        ? 'Anlik Yayin'
+                        : categoryLabel(activeSource.category)}
+                    </span>
+
+                    {activeVariantCount > 1 && (
+                      <span className="rounded border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                        {getSourceVariantLabel(activeVariantIndex)}
+                      </span>
+                    )}
+
+                    {effectivePlaybackMode === 'video' && liveEdgeState.isLive && (
+                      <span
+                        className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                          liveEdgeState.isAtLiveEdge
+                            ? 'border-red-500/40 bg-red-500/15 text-red-100'
+                            : 'border-amber-400/50 bg-amber-500/15 text-amber-100'
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            liveEdgeState.isAtLiveEdge ? 'bg-red-500' : 'bg-amber-400'
+                          }`}
+                        />
+                        {liveEdgeState.isAtLiveEdge
+                          ? 'CANLI'
+                          : `-${Math.max(1, Math.round(liveEdgeState.behindSeconds))} sn`}
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Alt Teknik Satir: Cozunurluk, FPS, Motor ve Kalite Secenekleri */}
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-300 sm:text-xs">
+                    {effectivePlaybackMode === 'video' ? (
+                      <>
+                        {videoQualityTier && (
+                          <span
+                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                              videoQualityTier.includes('4K') ||
+                              videoQualityTier.includes('2K') ||
+                              videoQualityTier.includes('1080p')
+                                ? 'border-cyan-400/40 bg-cyan-500/15 text-cyan-100'
+                                : videoQualityTier.includes('720p')
+                                ? 'border-sky-400/35 bg-sky-500/15 text-sky-100'
+                                : 'border-white/15 bg-white/5 text-zinc-200'
+                            }`}
+                          >
+                            {videoQualityTier}
+                          </span>
+                        )}
+
+                        <span className="font-medium text-zinc-100">
+                          {videoResolution !== '-'
+                            ? videoResolution
+                            : playerState === 'loading'
+                            ? 'Yayina baglaniliyor...'
+                            : 'Cozunurluk okunuyor...'}
+                        </span>
+
+                        {videoFps !== '-' && (
+                          <>
+                            <span className="text-zinc-500">•</span>
+                            <span
+                              className={
+                                numericFps !== null && numericFps >= 45
+                                  ? 'rounded border border-emerald-400/40 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-100'
+                                  : 'font-medium text-zinc-200'
+                              }
+                            >
+                              {videoFps}
+                            </span>
+                          </>
+                        )}
+
+                        {engineLabel && (
+                          <>
+                            <span className="text-zinc-500">•</span>
+                            <span className="text-zinc-400">{engineLabel}</span>
+                          </>
+                        )}
+
+                        {availableResolutionListText && (
+                          <span className="hidden text-[11px] text-zinc-400 md:inline">
+                            • Kaliteler:{' '}
+                            <span className="text-zinc-200">{availableResolutionListText}</span>
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-zinc-300">
+                        Web Yayini (Iframe) • Harici oynatici uzerinden aktariliyor
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Sag: Saat ve Siradaki Kanal Ipucu */}
+                <div className="hidden shrink-0 flex-col items-end justify-center border-l border-white/10 pl-3 text-right sm:flex">
+                  {bannerClockText && (
+                    <span className="text-sm font-semibold tabular-nums text-zinc-100">
+                      {bannerClockText}
+                    </span>
+                  )}
+                  {nextChannelPeekName && (
+                    <span className="max-w-[140px] truncate text-[10px] text-zinc-400">
+                      CH▲ {nextChannelPeekName}
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
