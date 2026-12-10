@@ -50,6 +50,7 @@ import type {
   TvPlayerControl,
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
+import { isHighFpsValue } from './utils/fpsProbeHelpers';
 import { isHuhuPlayUrl, parseWorkerBackedHuhuUrl } from './utils/huhuHelpers';
 import {
   buildInstantStreamTitle,
@@ -84,6 +85,7 @@ export default function App() {
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'channels' | 'remote' | 'manage'>('channels');
+  const [isChannelManageMode, setIsChannelManageMode] = useState(false);
   const [leftPanelMode, setLeftPanelMode] = useState<LeftPanelMode>('open');
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<CategoryFilter>('sports');
@@ -288,6 +290,7 @@ export default function App() {
   useEffect(() => {
     if (!isAdmin) {
       setStatusFilter('all');
+      setIsChannelManageMode(false);
     }
   }, [isAdmin]);
 
@@ -381,7 +384,7 @@ export default function App() {
     }
   }, [isAdmin, selectedCategoryFilter]);
 
-  const visibleSources = useMemo(() => {
+  const baseFilteredSources = useMemo(() => {
     let filtered = accessibleSources;
 
     if (selectedCategoryFilter === 'favorites') {
@@ -417,6 +420,80 @@ export default function App() {
 
   const isMultiView = multiViewMode !== 'single';
   const multiViewSlotCount = multiViewMode === 'quad' ? 4 : multiViewMode === 'double' ? 2 : 1;
+
+  const excludedScanSourceIds = useMemo(
+    () =>
+      isMultiView
+        ? multiViewSourceIds.filter(Boolean)
+        : activeSourceId
+        ? [activeSourceId]
+        : [],
+    [isMultiView, multiViewSourceIds, activeSourceId],
+  );
+
+  // Tam ekran, OLED Sahne veya sol kanal listesi gizliyken arka plan otomatik taramayi durdur (TV'de sifir yuk)
+  const pauseBackgroundFpsScan =
+    isOledStageMode || isFullscreen || (!isLeftPanelOpen && sidebarTab === 'channels');
+
+  const {
+    sourceHealthById,
+    healthSummary,
+    scanningSourceId,
+    isHealthScanRunning,
+    autoHealthCheckEnabled,
+    setAutoHealthCheckEnabled,
+    fpsPrioritySortEnabled,
+    setFpsPrioritySortEnabled,
+    healthScanMessage,
+    runSourceHealthScan,
+    reportLivePlaybackTelemetry,
+  } = useSourceHealthScanner({
+    sources,
+    accessibleSources,
+    scopedSources: baseFilteredSources,
+    excludedSourceIds: excludedScanSourceIds,
+    canViewContent,
+    pauseBackgroundAutoScan: pauseBackgroundFpsScan,
+  });
+
+  const visibleSources = useMemo(() => {
+    if (!fpsPrioritySortEnabled || isChannelManageMode) {
+      return baseFilteredSources;
+    }
+
+    const orderMap = new Map<string, number>();
+    baseFilteredSources.forEach((item, idx) => {
+      orderMap.set(item.id, idx);
+    });
+
+    const getSortTier = (item: StreamSource): { tier: number; fps: number } => {
+      if (!item.enabled) return { tier: -1, fps: 0 };
+      const rec = sourceHealthById[item.id];
+      if (rec && isHighFpsValue(rec.bestFps)) {
+        return { tier: 3, fps: rec.bestFps ?? 50 };
+      }
+      if (rec?.status === 'failed') {
+        return { tier: 0, fps: 0 };
+      }
+      if (typeof rec?.bestFps === 'number') {
+        return { tier: 1, fps: rec.bestFps };
+      }
+      return { tier: 2, fps: 0 };
+    };
+
+    return [...baseFilteredSources].sort((a, b) => {
+      const rankA = getSortTier(a);
+      const rankB = getSortTier(b);
+      if (rankB.tier !== rankA.tier) {
+        return rankB.tier - rankA.tier;
+      }
+      if (rankB.fps !== rankA.fps) {
+        return rankB.fps - rankA.fps;
+      }
+      return (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0);
+    });
+  }, [baseFilteredSources, fpsPrioritySortEnabled, isChannelManageMode, sourceHealthById]);
+
   const enabledVisibleSources = useMemo(
     () => visibleSources.filter((source) => source.enabled),
     [visibleSources],
@@ -463,22 +540,6 @@ export default function App() {
     if (!primaryId || primaryId === activeSourceId) return;
     setActiveSourceId(primaryId);
   }, [isMultiView, multiViewSourceIds, activeSourceId]);
-
-  const {
-    sourceHealthById,
-    healthSummary,
-    isHealthScanRunning,
-    autoHealthCheckEnabled,
-    setAutoHealthCheckEnabled,
-    healthScanMessage,
-    runSourceHealthScan,
-  } = useSourceHealthScanner({
-    sources,
-    accessibleSources,
-    activeSourceId,
-    isAdmin,
-    canViewContent,
-  });
 
   const tvCategoryOptions = useMemo(
     () => [
@@ -689,11 +750,34 @@ export default function App() {
     [isMultiView],
   );
 
+  const getPreferredVariantForSource = useCallback(
+    (sourceId: string): number => {
+      const target = accessibleSources.find((item) => item.id === sourceId);
+      if (!target) return 0;
+      const urlCount = target.urls && target.urls.length > 0 ? target.urls.length : 1;
+      if (urlCount <= 1) return 0;
+
+      const rec = sourceHealthById[sourceId];
+      if (!rec) return 0;
+
+      const bestIdx = rec.bestVariantIndex ?? 0;
+      if (bestIdx > 0 && bestIdx < urlCount && isHighFpsValue(rec.bestFps)) {
+        const primaryFps = rec.variantFps?.[0];
+        if (!(typeof primaryFps === 'number' && primaryFps >= (rec.bestFps ?? 50))) {
+          return bestIdx;
+        }
+      }
+
+      return 0;
+    },
+    [accessibleSources, sourceHealthById],
+  );
+
   const selectSourceBase = useCallback(
     (id: string) => {
-      selectSourceWithVariant(id, 0);
+      selectSourceWithVariant(id, getPreferredVariantForSource(id));
     },
-    [selectSourceWithVariant],
+    [getPreferredVariantForSource, selectSourceWithVariant],
   );
 
   const handleSelectActiveVariant = useCallback(
@@ -2308,13 +2392,19 @@ export default function App() {
                   setFocusedSourceId(sourceId);
                   setTvFocusArea('sources');
                 }}
+                isManageMode={isChannelManageMode}
+                onToggleManageMode={() => setIsChannelManageMode((prev) => !prev)}
                 sourceHealthById={sourceHealthById}
                 healthSummary={healthSummary}
+                scanningSourceId={scanningSourceId}
+                fpsPrioritySortEnabled={fpsPrioritySortEnabled}
+                onToggleFpsPrioritySort={() => setFpsPrioritySortEnabled((prev) => !prev)}
                 autoHealthCheckEnabled={autoHealthCheckEnabled}
                 onToggleAutoHealthCheck={() => setAutoHealthCheckEnabled((prev) => !prev)}
                 isHealthScanRunning={isHealthScanRunning}
                 healthScanMessage={healthScanMessage}
-                onRunManualHealthScan={() => void runSourceHealthScan('manual')}
+                onRunFpsScan={() => void runSourceHealthScan('manual', 'category')}
+                onRunManualHealthScan={() => void runSourceHealthScan('manual', 'all')}
                 onApplyAlphabeticalSort={() => void applyAlphabeticalSort()}
                 onQuickOpenAddSource={isAdmin ? () => setSidebarTab('manage') : undefined}
                 canCastToTv={canCastToTv}
@@ -2527,6 +2617,7 @@ export default function App() {
           onPlaybackReadyResetCycle={handlePlaybackReadyResetCycle}
           playerLiveActionsRef={playerLiveActionsRef}
           onLiveSummaryChange={setLiveSummary}
+          onReportLiveTelemetry={reportLivePlaybackTelemetry}
           playerContainerRef={playerContainerRef}
           videoRef={videoRef}
           iframeRef={iframeRef}

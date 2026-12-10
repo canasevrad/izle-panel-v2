@@ -8,6 +8,7 @@ import type {
   StreamSource,
   TvFocusArea,
 } from '../types/stream';
+import { isHighFpsValue } from '../utils/fpsProbeHelpers';
 import { sourceHasHuhuFixedUrl } from '../utils/huhuHelpers';
 import {
   categoryLabel,
@@ -44,12 +45,18 @@ type SourceListPanelProps = {
   focusedSourceId: string;
   onTvFocusCategory: (index: number) => void;
   onTvFocusSource: (sourceId: string) => void;
+  isManageMode: boolean;
+  onToggleManageMode: () => void;
   sourceHealthById: Record<string, SourceHealthRecord>;
-  healthSummary: { ok: number; failed: number };
+  healthSummary: { ok: number; failed: number; highFps: number; measured: number };
+  scanningSourceId: string;
+  fpsPrioritySortEnabled: boolean;
+  onToggleFpsPrioritySort: () => void;
   autoHealthCheckEnabled: boolean;
   onToggleAutoHealthCheck: () => void;
   isHealthScanRunning: boolean;
   healthScanMessage: string;
+  onRunFpsScan: () => void;
   onRunManualHealthScan: () => void;
   onApplyAlphabeticalSort: () => void;
   onQuickOpenAddSource?: () => void;
@@ -99,12 +106,18 @@ export function SourceListPanel({
   focusedSourceId,
   onTvFocusCategory,
   onTvFocusSource,
+  isManageMode,
+  onToggleManageMode,
   sourceHealthById,
   healthSummary,
+  scanningSourceId,
+  fpsPrioritySortEnabled,
+  onToggleFpsPrioritySort,
   autoHealthCheckEnabled,
   onToggleAutoHealthCheck,
   isHealthScanRunning,
   healthScanMessage,
+  onRunFpsScan,
   onRunManualHealthScan,
   onApplyAlphabeticalSort,
   onQuickOpenAddSource,
@@ -121,7 +134,6 @@ export function SourceListPanel({
   onMergeSourceIntoTarget,
   onRemoveSource,
 }: SourceListPanelProps) {
-  const [isManageMode, setIsManageMode] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editName, setEditName] = useState('');
   const [editUrls, setEditUrls] = useState<string[]>(['']);
@@ -144,11 +156,10 @@ export function SourceListPanel({
     !hasActiveSearch;
 
   useEffect(() => {
-    if (!isAdmin && isManageMode) {
-      setIsManageMode(false);
+    if (!isManageMode && editingId !== null) {
       setEditingId(null);
     }
-  }, [isAdmin, isManageMode]);
+  }, [isManageMode, editingId]);
 
   useEffect(() => {
     if (!isTvMode || tvFocusArea !== 'sources' || !focusedSourceId) return;
@@ -177,13 +188,10 @@ export function SourceListPanel({
   }, [accessibleSourcesCount, allSources, favoritesCount, isAdmin, isManageMode, selectedCategoryFilter]);
 
   function handleToggleManageMode() {
-    setIsManageMode((prev) => {
-      const next = !prev;
-      if (!next) {
-        setEditingId(null);
-      }
-      return next;
-    });
+    if (isManageMode) {
+      setEditingId(null);
+    }
+    onToggleManageMode();
   }
 
   function startEditing(source: StreamSource) {
@@ -408,6 +416,60 @@ export function SourceListPanel({
             </div>
           )}
 
+          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/90 bg-zinc-950/80 px-2 py-1.5 text-[11px]">
+            <button
+              type="button"
+              onClick={onToggleFpsPrioritySort}
+              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold transition ${
+                isManageMode
+                  ? 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                  : fpsPrioritySortEnabled
+                  ? 'border-emerald-400/75 bg-emerald-500/15 text-emerald-100 hover:border-emerald-300'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:text-white'
+              }`}
+              title="Acikken arka planda 50/60 FPS olarak olculen kanallari otomatik olarak listenin en ustune tasir ve 50+ FPS yedek linki onceliklendirir"
+            >
+              <span>⚡ 50+ FPS Ustte</span>
+              {!isManageMode && fpsPrioritySortEnabled && healthSummary.highFps > 0 && (
+                <span className="rounded bg-emerald-400/25 px-1 text-[10px] text-emerald-100">
+                  {healthSummary.highFps}
+                </span>
+              )}
+              {isManageMode && (
+                <span className="text-[10px] font-normal text-amber-300">(Sabit)</span>
+              )}
+            </button>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onToggleAutoHealthCheck}
+                className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                  autoHealthCheckEnabled
+                    ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400'
+                    : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
+                }`}
+                title="Secili kategoriyi arka planda 3.5 dakikada bir otomatik FPS taramasindan gecirir"
+              >
+                Oto: {autoHealthCheckEnabled ? 'Acik' : 'Kapali'}
+              </button>
+
+              <button
+                type="button"
+                onClick={onRunFpsScan}
+                disabled={isHealthScanRunning}
+                className="rounded-md border border-cyan-500/50 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:opacity-55"
+                title="Bu kategorideki kanallarin canli FPS degerlerini simdi tara (acik kanal kesilmez)"
+              >
+                {isHealthScanRunning ? 'Taraniyor...' : '↻ FPS Tara'}
+              </button>
+            </div>
+          </div>
+
+          {!isManageMode && healthScanMessage && (
+            <p className="px-1 text-[11px] text-cyan-200/90">{healthScanMessage}</p>
+          )}
+
           {isAdmin && isManageMode && (
             <div className="space-y-2 rounded-lg border border-amber-500/30 bg-zinc-950/90 p-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -450,7 +512,7 @@ export function SourceListPanel({
                   disabled={isHealthScanRunning}
                   className="rounded border border-cyan-600/60 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-200 transition hover:border-cyan-400 disabled:opacity-50"
                 >
-                  {isHealthScanRunning ? 'Taraniyor...' : 'Saglik Tara'}
+                  {isHealthScanRunning ? 'Taraniyor...' : 'Tumunu Tara'}
                 </button>
                 <button
                   type="button"
@@ -460,7 +522,7 @@ export function SourceListPanel({
                   Oto Tarama: {autoHealthCheckEnabled ? 'Acik' : 'Kapali'}
                 </button>
                 <span className="ml-auto text-[11px] text-zinc-400">
-                  {healthSummary.ok} iyi • {healthSummary.failed} hata
+                  {healthSummary.highFps} adet 50+ FPS • {healthSummary.ok} iyi • {healthSummary.failed} hata
                 </span>
               </div>
 
@@ -592,15 +654,40 @@ export function SourceListPanel({
                       {source.name}
                     </p>
 
-                    {isAdmin && health && !isManageMode && (
+                    {scanningSourceId === source.id ? (
+                      <span className="shrink-0 rounded border border-cyan-400/45 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+                        FPS...
+                      </span>
+                    ) : typeof health?.bestFps === 'number' ? (
                       <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${
-                          health.status === 'ok' ? 'bg-emerald-400' : 'bg-amber-400'
+                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-tight ${
+                          isHighFpsValue(health.bestFps)
+                            ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                            : 'border-zinc-700 bg-zinc-900/90 text-zinc-400'
                         }`}
-                        title={`${
-                          health.status === 'ok' ? 'Calisiyor' : 'Sorunlu'
-                        } • ${health.detail}`}
-                      />
+                        title={health.detail}
+                      >
+                        {health.bestFps} FPS
+                        {isHighFpsValue(health.bestFps) &&
+                        typeof health.bestVariantIndex === 'number' &&
+                        health.bestVariantIndex > 0 &&
+                        !isActive
+                          ? `·Y${health.bestVariantIndex}`
+                          : ''}
+                      </span>
+                    ) : (
+                      isAdmin &&
+                      health &&
+                      !isManageMode && (
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${
+                            health.status === 'ok' ? 'bg-emerald-400' : 'bg-amber-400'
+                          }`}
+                          title={`${
+                            health.status === 'ok' ? 'Calisiyor' : 'Sorunlu'
+                          } • ${health.detail}`}
+                        />
+                      )
                     )}
 
                     {isTvPlayingThis && (
@@ -639,7 +726,14 @@ export function SourceListPanel({
                       type="button"
                       onClick={(event) => {
                         event.stopPropagation();
-                        onCastSourceToTv(source.id, source.name, 0);
+                        const preferredVar =
+                          health &&
+                          isHighFpsValue(health.bestFps) &&
+                          typeof health.bestVariantIndex === 'number' &&
+                          health.bestVariantIndex < urlCount
+                            ? health.bestVariantIndex
+                            : 0;
+                        onCastSourceToTv(source.id, source.name, preferredVar);
                       }}
                       className={`shrink-0 rounded border px-2 py-1 text-[11px] font-semibold transition active:scale-[0.97] ${
                         isTvPlayingThis
@@ -723,6 +817,8 @@ export function SourceListPanel({
                     <span className="mr-0.5 text-[10px] text-zinc-400">Link:</span>
                     {source.urls.map((_, vIdx) => {
                       const selected = activeVariantIndex === vIdx;
+                      const vFps = health?.variantFps?.[vIdx];
+                      const vHigh = isHighFpsValue(vFps);
                       return (
                         <button
                           key={`${source.id}-var-${vIdx}`}
@@ -731,10 +827,13 @@ export function SourceListPanel({
                           className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
                             selected
                               ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                              : vHigh
+                              ? 'border-emerald-400/60 bg-emerald-500/10 text-emerald-200 hover:border-emerald-300'
                               : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-cyan-500/60'
                           }`}
                         >
                           {getSourceVariantLabel(vIdx)}
+                          {typeof vFps === 'number' ? ` · ${vFps}fps` : ''}
                         </button>
                       );
                     })}
@@ -749,6 +848,7 @@ export function SourceListPanel({
                     <span className="mr-0.5 text-[10px] text-emerald-300/90">TV Link:</span>
                     {source.urls.map((_, vIdx) => {
                       const tvSelected = tvActiveVariantIndex === vIdx;
+                      const vFps = health?.variantFps?.[vIdx];
                       return (
                         <button
                           key={`${source.id}-tv-var-${vIdx}`}
@@ -761,6 +861,7 @@ export function SourceListPanel({
                           }`}
                         >
                           {getSourceVariantLabel(vIdx)}
+                          {typeof vFps === 'number' ? ` · ${vFps}fps` : ''}
                         </button>
                       );
                     })}

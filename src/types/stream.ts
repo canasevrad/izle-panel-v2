@@ -35,6 +35,11 @@ export type SourceHealthRecord = {
   detail: string;
   workingCount?: number;
   totalCount?: number;
+  bestFps?: number | null;
+  bestResolution?: string;
+  bestVariantIndex?: number;
+  variantFps?: Record<number, number | null>;
+  variantResolutions?: Record<number, string>;
 };
 
 export type TvFocusArea = 'categories' | 'sources' | 'playerControls';

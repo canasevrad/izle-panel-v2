@@ -34,6 +34,12 @@ type MultiViewPlayerTileProps = {
   seekLiveSignal: number;
   autoCatchUpEnabled: boolean;
   compact: boolean;
+  onReportLiveTelemetry?: (report: {
+    sourceId: string;
+    variantIndex: number;
+    fps: number | null;
+    resolution?: string;
+  }) => void;
 };
 
 export function MultiViewPlayerTile({
@@ -47,7 +53,10 @@ export function MultiViewPlayerTile({
   seekLiveSignal,
   autoCatchUpEnabled,
   compact,
+  onReportLiveTelemetry,
 }: MultiViewPlayerTileProps) {
+  const reportTelemetryRef = useRef(onReportLiveTelemetry);
+  reportTelemetryRef.current = onReportLiveTelemetry;
   const source = sources.find((item) => item.id === sourceId) ?? null;
   const urlList = source ? (source.urls && source.urls.length > 0 ? source.urls : [source.url]) : [];
   const [variantIndex, setVariantIndex] = useState(0);
@@ -383,6 +392,14 @@ export function MultiViewPlayerTile({
           if (Number.isFinite(fps) && fps >= 0) {
             setTileFps(`${fps.toFixed(1)} FPS`);
             setTileNumericFps(fps);
+            if (source && fps >= 15 && fps <= 125) {
+              reportTelemetryRef.current?.({
+                sourceId: source.id,
+                variantIndex: safeVariantIndex,
+                fps,
+                resolution: formatResolution(video.videoWidth, video.videoHeight),
+              });
+            }
           }
           lastFrames = cur;
           lastTs = now;
@@ -399,7 +416,7 @@ export function MultiViewPlayerTile({
       window.clearTimeout(warm2);
       window.clearInterval(intervalId);
     };
-  }, [showTileInfoOsd, playbackMode, source?.id, activeUrl, effectiveReloadKey]);
+  }, [showTileInfoOsd, playbackMode, source, safeVariantIndex, activeUrl, effectiveReloadKey]);
 
   useEffect(() => {
     if (!source || !activeUrl || playbackMode !== 'iframe') {

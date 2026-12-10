@@ -1,95 +1,124 @@
 import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { SourceHealthRecord, SourceHealthStatus, StreamSource } from '../types/stream';
 import {
-  AUTO_HEALTH_CHECK_INTERVAL_MS,
-  getSourceVariantLabel,
-  HEALTH_CHECK_SPACING_MS,
-  HEALTH_CHECK_TIMEOUT_MS,
-  wait,
-} from '../utils/streamHelpers';
-import { isHuhuPlayUrl, resolveHuhuPlayUrl } from '../utils/huhuHelpers';
+  isHighFpsValue,
+  probeSingleStreamUrlTelemetry,
+  snapBroadcastFps,
+} from '../utils/fpsProbeHelpers';
+import { getSourceVariantLabel, wait } from '../utils/streamHelpers';
 import { isSmartTvBrowser } from '../utils/tvEnvironment';
+
+const AUTO_FPS_SCAN_PREF_KEY = 'stream-hub-auto-fps-scan-v1';
+const FPS_PRIORITY_SORT_PREF_KEY = 'stream-hub-fps-priority-sort-v1';
+
+// Secili kategorideki kanallari arka planda 3.5 dakikada bir tarar
+const AUTO_FPS_SCAN_INTERVAL_MS = 210_000;
+// Kategori degistiginde yeni kategorideki olculmemis / bayat (>2 dk) kanallari 4.5 sn sonra tarar
+const CATEGORY_WARMUP_DELAY_MS = 4500;
+const STALE_CHANNEL_THRESHOLD_MS = 120_000;
+const AUTO_SCAN_MAX_CHANNELS_PER_CYCLE = 22;
+const CHANNEL_SCAN_SPACING_MS = 1050;
+const VARIANT_SCAN_SPACING_MS = 260;
+
+function loadBooleanPref(key: string, fallback: boolean): boolean {
+  if (typeof window === 'undefined') return fallback;
+  try {
+    const raw = localStorage.getItem(key);
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveBooleanPref(key: string, value: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(key, value ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export type LivePlaybackTelemetryReport = {
+  sourceId: string;
+  variantIndex: number;
+  fps: number | null;
+  resolution?: string;
+};
 
 type UseSourceHealthScannerParams = {
   sources: StreamSource[];
   accessibleSources: StreamSource[];
-  activeSourceId: string;
-  isAdmin: boolean;
+  scopedSources: StreamSource[];
+  excludedSourceIds: string[];
   canViewContent: boolean;
+  pauseBackgroundAutoScan: boolean;
 };
 
 type UseSourceHealthScannerResult = {
   sourceHealthById: Record<string, SourceHealthRecord>;
-  healthSummary: { ok: number; failed: number };
+  healthSummary: { ok: number; failed: number; highFps: number; measured: number };
+  scanningSourceId: string;
   isHealthScanRunning: boolean;
   autoHealthCheckEnabled: boolean;
   setAutoHealthCheckEnabled: Dispatch<SetStateAction<boolean>>;
+  fpsPrioritySortEnabled: boolean;
+  setFpsPrioritySortEnabled: Dispatch<SetStateAction<boolean>>;
   healthScanMessage: string;
-  runSourceHealthScan: (origin?: 'auto' | 'manual') => Promise<void>;
+  runSourceHealthScan: (
+    origin?: 'auto' | 'manual',
+    scope?: 'category' | 'all',
+  ) => Promise<void>;
+  reportLivePlaybackTelemetry: (report: LivePlaybackTelemetryReport) => void;
 };
-
-async function probeSingleUrl(targetUrl: string): Promise<{ ok: boolean; detail: string }> {
-  if (isHuhuPlayUrl(targetUrl)) {
-    const resolved = await resolveHuhuPlayUrl(targetUrl);
-    if (!resolved.ok || !resolved.streamUrl) {
-      return { ok: false, detail: resolved.errorMessage ?? 'Huhu linki cozulemedi' };
-    }
-    if (window.location.protocol === 'https:' && resolved.streamUrl.startsWith('http://')) {
-      return { ok: false, detail: 'Huhu sifresiz HTTP sunucu dondurdu' };
-    }
-    return {
-      ok: true,
-      detail: `Huhu aktif (${resolved.via === 'chrome-bridge' ? 'Ev IP' : 'Bulut'})`,
-    };
-  }
-
-  if (window.location.protocol === 'https:' && targetUrl.startsWith('http://')) {
-    return { ok: false, detail: 'HTTPS sayfada HTTP kaynak acilmaz' };
-  }
-
-  const controller = new AbortController();
-  const timeoutId = window.setTimeout(() => controller.abort(), HEALTH_CHECK_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(targetUrl, {
-      method: 'HEAD',
-      mode: 'no-cors',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-
-    if (response.type === 'opaque' || response.ok) {
-      return {
-        ok: true,
-        detail:
-          response.type === 'opaque'
-            ? 'Erisim var (opaque response)'
-            : `HTTP ${response.status}`,
-      };
-    }
-    return { ok: false, detail: `HTTP ${response.status}` };
-  } catch (error) {
-    return {
-      ok: false,
-      detail: error instanceof Error ? error.message : 'Ag hatasi',
-    };
-  } finally {
-    window.clearTimeout(timeoutId);
-  }
-}
 
 export function useSourceHealthScanner({
   sources,
   accessibleSources,
-  activeSourceId,
-  isAdmin,
+  scopedSources,
+  excludedSourceIds,
   canViewContent,
+  pauseBackgroundAutoScan,
 }: UseSourceHealthScannerParams): UseSourceHealthScannerResult {
   const [sourceHealthById, setSourceHealthById] = useState<Record<string, SourceHealthRecord>>({});
+  const [scanningSourceId, setScanningSourceId] = useState('');
   const [isHealthScanRunning, setIsHealthScanRunning] = useState(false);
-  const [autoHealthCheckEnabled, setAutoHealthCheckEnabled] = useState<boolean>(() => !isSmartTvBrowser());
+  const [autoHealthCheckEnabled, setAutoHealthCheckEnabledState] = useState<boolean>(() =>
+    loadBooleanPref(AUTO_FPS_SCAN_PREF_KEY, true),
+  );
+  const [fpsPrioritySortEnabled, setFpsPrioritySortEnabledState] = useState<boolean>(() =>
+    loadBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, true),
+  );
   const [healthScanMessage, setHealthScanMessage] = useState('');
-  const lastHealthScanAtRef = useRef(0);
+
+  const isRunningRef = useRef(false);
+  const scanAbortNonceRef = useRef(0);
+  const healthMapRef = useRef<Record<string, SourceHealthRecord>>(sourceHealthById);
+  healthMapRef.current = sourceHealthById;
+
+  const excludedSetRef = useRef<Set<string>>(new Set(excludedSourceIds));
+  excludedSetRef.current = new Set(excludedSourceIds);
+
+  const pauseAutoRef = useRef(pauseBackgroundAutoScan);
+  pauseAutoRef.current = pauseBackgroundAutoScan;
+
+  const setAutoHealthCheckEnabled: Dispatch<SetStateAction<boolean>> = useCallback((updater) => {
+    setAutoHealthCheckEnabledState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      saveBooleanPref(AUTO_FPS_SCAN_PREF_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const setFpsPrioritySortEnabled: Dispatch<SetStateAction<boolean>> = useCallback((updater) => {
+    setFpsPrioritySortEnabledState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      saveBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, next);
+      return next;
+    });
+  }, []);
 
   useEffect(() => {
     const sourceIds = new Set(sources.map((source) => source.id));
@@ -107,118 +136,314 @@ export function useSourceHealthScanner({
     });
   }, [sources]);
 
-  const runSourceHealthScan = useCallback(
-    async (origin: 'auto' | 'manual' = 'manual') => {
-      if (!isAdmin || !canViewContent || isHealthScanRunning) return;
+  // Izlenen aktif kanalin oynaticidan gelen gercek FPS ve cozunurluk verisini aninda kanal kartina isler
+  const reportLivePlaybackTelemetry = useCallback((report: LivePlaybackTelemetryReport) => {
+    const snapped = snapBroadcastFps(report.fps);
+    if (snapped === null) return;
 
-      const candidates = accessibleSources.filter(
-        (source) => source.enabled && source.id !== activeSourceId,
+    setSourceHealthById((prev) => {
+      const existing = prev[report.sourceId];
+      const prevVarFps = existing?.variantFps?.[report.variantIndex] ?? null;
+      const cleanRes =
+        report.resolution && report.resolution !== '-' && report.resolution !== 'Web Yayini'
+          ? report.resolution
+          : existing?.variantResolutions?.[report.variantIndex] ?? '';
+
+      if (
+        existing &&
+        existing.status === 'ok' &&
+        prevVarFps === snapped &&
+        (existing.variantResolutions?.[report.variantIndex] ?? '') === cleanRes
+      ) {
+        return prev;
+      }
+
+      const nextVariantFps: Record<number, number | null> = {
+        ...(existing?.variantFps ?? {}),
+        [report.variantIndex]: snapped,
+      };
+      const nextVariantRes: Record<number, string> = {
+        ...(existing?.variantResolutions ?? {}),
+        ...(cleanRes ? { [report.variantIndex]: cleanRes } : {}),
+      };
+
+      let bestFps: number | null = null;
+      let bestVariantIndex = report.variantIndex;
+      for (const [k, v] of Object.entries(nextVariantFps)) {
+        const idx = Number(k);
+        if (typeof v === 'number' && (bestFps === null || v > bestFps)) {
+          bestFps = v;
+          bestVariantIndex = idx;
+        }
+      }
+
+      const bestResolution = nextVariantRes[bestVariantIndex] || cleanRes || existing?.bestResolution || '';
+
+      return {
+        ...prev,
+        [report.sourceId]: {
+          status: 'ok',
+          checkedAt: Date.now(),
+          detail: [bestFps ? `${bestFps} FPS (Canli)` : 'Canli', bestResolution]
+            .filter(Boolean)
+            .join(' • '),
+          workingCount: Math.max(1, existing?.workingCount ?? 1),
+          totalCount: existing?.totalCount ?? 1,
+          bestFps,
+          bestResolution,
+          bestVariantIndex,
+          variantFps: nextVariantFps,
+          variantResolutions: nextVariantRes,
+        },
+      };
+    });
+  }, []);
+
+  const runSourceHealthScan = useCallback(
+    async (
+      origin: 'auto' | 'manual' = 'manual',
+      scope: 'category' | 'all' = 'category',
+    ) => {
+      if (!canViewContent || isRunningRef.current) return;
+      if (origin === 'auto' && pauseAutoRef.current) return;
+
+      const basePool = scope === 'all' ? accessibleSources : scopedSources;
+      const now = Date.now();
+      const excluded = excludedSetRef.current;
+
+      let candidates = basePool.filter(
+        (source) => source.enabled && !excluded.has(source.id),
       );
+
+      if (origin === 'auto') {
+        // Otomatik taramada henuz taranmamis veya uzerinden >2 dk gecmis kanallara oncelik ver
+        const staleOrUnchecked = candidates.filter((source) => {
+          const rec = healthMapRef.current[source.id];
+          return !rec || now - rec.checkedAt >= STALE_CHANNEL_THRESHOLD_MS;
+        });
+        candidates = (staleOrUnchecked.length > 0 ? staleOrUnchecked : candidates).slice(
+          0,
+          AUTO_SCAN_MAX_CHANNELS_PER_CYCLE,
+        );
+      }
+
       if (candidates.length === 0) {
         if (origin === 'manual') {
-          setHealthScanMessage('Taranacak uygun aktif kaynak bulunamadi.');
+          setHealthScanMessage('Taranacak bosta aktif kanal yok (acik kanal kesilmemesi icin atlanir).');
         }
         return;
       }
 
+      const myRunNonce = scanAbortNonceRef.current + 1;
+      scanAbortNonceRef.current = myRunNonce;
+      isRunningRef.current = true;
       setIsHealthScanRunning(true);
+
+      const allowBinaryClientParse = !isSmartTvBrowser();
       if (origin === 'manual') {
-        setHealthScanMessage(`Saglik taramasi basladi (${candidates.length} kanal)...`);
+        setHealthScanMessage(`FPS ve saglik taramasi basladi (0/${candidates.length})...`);
       }
 
       let okCount = 0;
       let failCount = 0;
+      let highFpsFound = 0;
 
-      for (const source of candidates) {
-        const urlList = source.urls && source.urls.length > 0 ? source.urls : [source.url];
-        let workingCount = 0;
-        const details: string[] = [];
+      try {
+        for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+          if (scanAbortNonceRef.current !== myRunNonce) break;
+          if (origin === 'auto' && pauseAutoRef.current) break;
 
-        for (let idx = 0; idx < urlList.length; idx += 1) {
-          const probe = await probeSingleUrl(urlList[idx]);
-          if (probe.ok) {
-            workingCount += 1;
+          const source = candidates[cIdx];
+          // Kullanici bu sirada bu kanali actiysa tek-baglanti token'i dusurmemek icin atla
+          if (excludedSetRef.current.has(source.id)) {
+            continue;
           }
-          if (urlList.length > 1) {
-            details.push(`${getSourceVariantLabel(idx)}: ${probe.ok ? 'Acik' : probe.detail}`);
+
+          setScanningSourceId(source.id);
+
+          const urlList = source.urls && source.urls.length > 0 ? source.urls : [source.url];
+          const prevRec = healthMapRef.current[source.id];
+          const variantFps: Record<number, number | null> = { ...(prevRec?.variantFps ?? {}) };
+          const variantResolutions: Record<number, string> = {
+            ...(prevRec?.variantResolutions ?? {}),
+          };
+
+          let workingCount = 0;
+          const details: string[] = [];
+
+          for (let idx = 0; idx < urlList.length; idx += 1) {
+            if (scanAbortNonceRef.current !== myRunNonce) break;
+            if (excludedSetRef.current.has(source.id)) break;
+
+            const probe = await probeSingleStreamUrlTelemetry(urlList[idx], {
+              allowBinaryClientParse,
+              bypassCache: origin === 'manual',
+            });
+
+            if (probe.ok) {
+              workingCount += 1;
+              variantFps[idx] = probe.fps;
+              if (probe.resolution) {
+                variantResolutions[idx] = probe.resolution;
+              }
+            } else {
+              variantFps[idx] = null;
+            }
+
+            if (urlList.length > 1) {
+              details.push(
+                `${getSourceVariantLabel(idx)}: ${probe.ok ? probe.detail || 'Acik' : probe.detail}`,
+              );
+            } else {
+              details.push(probe.detail);
+            }
+
+            // Otomatik arka plan taramasinda Ana Yayin zaten 50+ FPS ciktiysa yedekleri yormadan sonraki kanala gec
+            if (origin === 'auto' && idx === 0 && probe.ok && isHighFpsValue(probe.fps)) {
+              break;
+            }
+
+            if (idx + 1 < urlList.length) {
+              await wait(VARIANT_SCAN_SPACING_MS);
+            }
+          }
+
+          if (excludedSetRef.current.has(source.id)) {
+            continue;
+          }
+
+          let bestFps: number | null = null;
+          let bestVariantIndex = 0;
+
+          for (let idx = 0; idx < urlList.length; idx += 1) {
+            const vFps = variantFps[idx];
+            if (typeof vFps === 'number') {
+              if (bestFps === null || vFps > bestFps) {
+                bestFps = vFps;
+                bestVariantIndex = idx;
+              }
+            }
+          }
+
+          const status: SourceHealthStatus = workingCount > 0 ? 'ok' : 'failed';
+          if (status === 'ok') {
+            okCount += 1;
           } else {
-            details.push(probe.detail);
+            failCount += 1;
+          }
+          if (isHighFpsValue(bestFps)) {
+            highFpsFound += 1;
           }
 
-          if (idx + 1 < urlList.length) {
-            await wait(180);
+          const bestResolution = variantResolutions[bestVariantIndex] || '';
+
+          setSourceHealthById((prev) => ({
+            ...prev,
+            [source.id]: {
+              status,
+              checkedAt: Date.now(),
+              detail: details.join(' | '),
+              workingCount,
+              totalCount: urlList.length,
+              bestFps,
+              bestResolution,
+              bestVariantIndex,
+              variantFps,
+              variantResolutions,
+            },
+          }));
+
+          if (origin === 'manual') {
+            setHealthScanMessage(
+              `Taranan: ${cIdx + 1}/${candidates.length} • ${highFpsFound} adet 50+ FPS`,
+            );
+          }
+
+          if (cIdx + 1 < candidates.length) {
+            await wait(CHANNEL_SCAN_SPACING_MS);
           }
         }
-
-        const status: SourceHealthStatus = workingCount > 0 ? 'ok' : 'failed';
-        if (status === 'ok') {
-          okCount += 1;
-        } else {
-          failCount += 1;
+      } finally {
+        if (scanAbortNonceRef.current === myRunNonce) {
+          setScanningSourceId('');
+          isRunningRef.current = false;
+          setIsHealthScanRunning(false);
+          if (origin === 'manual') {
+            setHealthScanMessage(
+              `Tarama tamamlandi: ${highFpsFound} kanal 50+ FPS • ${okCount} aktif, ${failCount} hata.`,
+            );
+          }
         }
-
-        setSourceHealthById((prev) => ({
-          ...prev,
-          [source.id]: {
-            status,
-            checkedAt: Date.now(),
-            detail: details.join(' | '),
-            workingCount,
-            totalCount: urlList.length,
-          },
-        }));
-
-        await wait(HEALTH_CHECK_SPACING_MS);
       }
-
-      lastHealthScanAtRef.current = Date.now();
-      setIsHealthScanRunning(false);
-      setHealthScanMessage(`Saglik taramasi bitti: ${okCount} calisiyor, ${failCount} sorunlu.`);
     },
-    [accessibleSources, activeSourceId, canViewContent, isAdmin, isHealthScanRunning],
+    [accessibleSources, canViewContent, scopedSources],
+  );
+
+  // Kategori acildiginda / degistiginde hafif baslangic FPS taramasi + 3.5 dakikada bir otomatik tazeleme
+  const scopedSignature = useMemo(
+    () => scopedSources.filter((s) => s.enabled).map((s) => s.id).join(','),
+    [scopedSources],
   );
 
   useEffect(() => {
-    if (!isAdmin || !canViewContent || !autoHealthCheckEnabled) return;
+    if (!canViewContent || !autoHealthCheckEnabled || pauseBackgroundAutoScan || !scopedSignature) {
+      return;
+    }
 
-    const elapsed = Date.now() - lastHealthScanAtRef.current;
-    const initialDelay =
-      lastHealthScanAtRef.current === 0
-        ? 15000
-        : Math.max(10000, AUTO_HEALTH_CHECK_INTERVAL_MS - elapsed);
-
-    const kickoffTimer = window.setTimeout(() => {
-      void runSourceHealthScan('auto');
-    }, initialDelay);
+    const warmupTimer = window.setTimeout(() => {
+      void runSourceHealthScan('auto', 'category');
+    }, CATEGORY_WARMUP_DELAY_MS);
 
     const intervalId = window.setInterval(() => {
-      void runSourceHealthScan('auto');
-    }, AUTO_HEALTH_CHECK_INTERVAL_MS);
+      void runSourceHealthScan('auto', 'category');
+    }, AUTO_FPS_SCAN_INTERVAL_MS);
 
     return () => {
-      window.clearTimeout(kickoffTimer);
+      window.clearTimeout(warmupTimer);
       window.clearInterval(intervalId);
     };
-  }, [isAdmin, canViewContent, autoHealthCheckEnabled, runSourceHealthScan]);
+  }, [
+    autoHealthCheckEnabled,
+    canViewContent,
+    pauseBackgroundAutoScan,
+    runSourceHealthScan,
+    scopedSignature,
+  ]);
 
   const healthSummary = useMemo(() => {
     let ok = 0;
     let failed = 0;
-    for (const source of accessibleSources) {
-      const status = sourceHealthById[source.id]?.status;
-      if (status === 'ok') ok += 1;
-      if (status === 'failed') failed += 1;
+    let highFps = 0;
+    let measured = 0;
+
+    for (const source of scopedSources) {
+      if (!source.enabled) continue;
+      const rec = sourceHealthById[source.id];
+      if (!rec) continue;
+      if (rec.status === 'ok') ok += 1;
+      if (rec.status === 'failed') failed += 1;
+      if (typeof rec.bestFps === 'number') {
+        measured += 1;
+        if (isHighFpsValue(rec.bestFps)) {
+          highFps += 1;
+        }
+      }
     }
-    return { ok, failed };
-  }, [accessibleSources, sourceHealthById]);
+
+    return { ok, failed, highFps, measured };
+  }, [scopedSources, sourceHealthById]);
 
   return {
     sourceHealthById,
     healthSummary,
+    scanningSourceId,
     isHealthScanRunning,
     autoHealthCheckEnabled,
     setAutoHealthCheckEnabled,
+    fpsPrioritySortEnabled,
+    setFpsPrioritySortEnabled,
     healthScanMessage,
     runSourceHealthScan,
+    reportLivePlaybackTelemetry,
   };
 }

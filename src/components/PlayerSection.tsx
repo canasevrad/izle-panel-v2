@@ -101,6 +101,12 @@ type PlayerSectionProps = {
   onPlaybackReadyResetCycle: (sourceId: string) => void;
   playerLiveActionsRef: MutableRefObject<PlayerLiveActionsHandle | null>;
   onLiveSummaryChange: (summary: PlayerLiveSummary) => void;
+  onReportLiveTelemetry?: (report: {
+    sourceId: string;
+    variantIndex: number;
+    fps: number | null;
+    resolution?: string;
+  }) => void;
   playerContainerRef: RefObject<HTMLDivElement | null>;
   videoRef: RefObject<HTMLVideoElement | null>;
   iframeRef: RefObject<HTMLIFrameElement | null>;
@@ -160,6 +166,7 @@ export function PlayerSection({
   onPlaybackReadyResetCycle,
   playerLiveActionsRef,
   onLiveSummaryChange,
+  onReportLiveTelemetry,
   playerContainerRef,
   videoRef,
   iframeRef,
@@ -243,6 +250,8 @@ export function PlayerSection({
   isVideoHoverActiveRef.current = isVideoHoverActive;
   const playerStateLiveRef = useRef(playerState);
   playerStateLiveRef.current = playerState;
+  const reportTelemetryRef = useRef(onReportLiveTelemetry);
+  reportTelemetryRef.current = onReportLiveTelemetry;
   const prevFullscreenRef = useRef(isFullscreen);
   const prevStageModeRef = useRef(isOledStageMode);
   const lastAnnouncedResRef = useRef('');
@@ -1206,6 +1215,14 @@ export function PlayerSection({
           if (Number.isFinite(fps) && fps >= 0) {
             setVideoFps(`${fps.toFixed(1)} FPS`);
             setNumericFps(fps);
+            if (activeSource && !isEphemeralSourceId(activeSource.id) && fps >= 15 && fps <= 125) {
+              reportTelemetryRef.current?.({
+                sourceId: activeSource.id,
+                variantIndex: activeVariantIndex,
+                fps,
+                resolution: formatResolution(video.videoWidth, video.videoHeight),
+              });
+            }
           }
           lastFrameCount = currentFrames;
           lastFrameTimestamp = now;
@@ -1225,7 +1242,7 @@ export function PlayerSection({
       window.clearTimeout(warm2);
       window.clearInterval(intervalId);
     };
-  }, [isTelemetrySamplingActive, activeSource?.id, activeSource?.url, reloadNonce, videoRef]);
+  }, [isTelemetrySamplingActive, activeSource, activeVariantIndex, reloadNonce, videoRef]);
 
   // Saat Guncelleyici: Sadece Uydu Bilgi Bari ekranda gorunurken 30 saniyede bir saati gunceller
   useEffect(() => {
@@ -2428,6 +2445,7 @@ export function PlayerSection({
                   seekLiveSignal={seekLiveNonce}
                   autoCatchUpEnabled={autoCatchUpEnabled}
                   compact={multiViewMode === 'quad'}
+                  onReportLiveTelemetry={onReportLiveTelemetry}
                 />
               ))}
             </div>
