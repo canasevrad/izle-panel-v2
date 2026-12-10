@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminAccessPanels } from './components/AdminAccessPanels';
 import { AuthPanel } from './components/AuthPanel';
+import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
 import { SourceManagementPanels } from './components/SourceManagementPanels';
@@ -49,6 +50,7 @@ import type {
   TvPlayerControl,
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
+import { isHuhuPlayUrl } from './utils/huhuHelpers';
 import {
   buildInstantStreamTitle,
   EPHEMERAL_SOURCE_ID_PREFIX,
@@ -1241,27 +1243,42 @@ export default function App() {
       }
 
       const currentActiveId = activeSourceIdRef.current;
-      if (currentActiveId && playerStateRef.current === 'failed') {
+      if (currentActiveId) {
         const prevActive = currentSources.find((item) => item.id === currentActiveId);
         const nextActive = result.sources.find((item) => item.id === currentActiveId);
         if (prevActive && nextActive && nextActive.enabled) {
           const prevUrls = prevActive.urls?.length ? prevActive.urls : [prevActive.url];
           const nextUrls = nextActive.urls?.length ? nextActive.urls : [nextActive.url];
-          let freshIdx = nextUrls.findIndex(
-            (u, idx) => u !== prevUrls[idx] && !prevUrls.includes(u),
-          );
-          if (freshIdx === -1) {
-            freshIdx = nextUrls.findIndex((u, idx) => u !== prevUrls[idx]);
-          }
-          if (freshIdx >= 0) {
-            triedInCycleRef.current = new Set([nextActive.id]);
-            triedVariantsInSourceRef.current = new Set([freshIdx]);
-            failedAutoOpenAttemptRef.current = '';
-            sourceLoadStartedAtRef.current = Date.now();
-            if (freshIdx === activeVariantIndexRef.current) {
-              setReloadNonce((prev) => prev + 1);
-            } else {
-              setActiveVariantIndex(freshIdx);
+
+          if (playerStateRef.current === 'failed') {
+            let freshIdx = nextUrls.findIndex(
+              (u, idx) => u !== prevUrls[idx] && !prevUrls.includes(u),
+            );
+            if (freshIdx === -1) {
+              freshIdx = nextUrls.findIndex((u, idx) => u !== prevUrls[idx]);
+            }
+            if (freshIdx >= 0) {
+              triedInCycleRef.current = new Set([nextActive.id]);
+              triedVariantsInSourceRef.current = new Set([freshIdx]);
+              failedAutoOpenAttemptRef.current = '';
+              sourceLoadStartedAtRef.current = Date.now();
+              if (freshIdx === activeVariantIndexRef.current) {
+                setReloadNonce((prev) => prev + 1);
+              } else {
+                setActiveVariantIndex(freshIdx);
+              }
+            }
+          } else {
+            // Yayin o an TV'de sorunsuz oynuyorsa ve Oto-Tazeleyici Ana Yayin'a yeni 1 saatlik token yazip
+            // mevcut oynayan linki Yedek 1'e kaydirdiysa: aktif indeks isaretcisini sessizce Yedek 1'e kaydir.
+            // Boylece activeSource.url hic degismez (sifir kesinti), ilk link bittiginde ise yeni Ana Yayin'a otomatik gecer.
+            const currentPlayingUrl = prevUrls[activeVariantIndexRef.current] ?? prevActive.url;
+            const preservedIdx = nextUrls.findIndex((u) => u === currentPlayingUrl);
+            if (preservedIdx >= 0) {
+              triedVariantsInSourceRef.current = new Set([preservedIdx]);
+              if (preservedIdx !== activeVariantIndexRef.current) {
+                setActiveVariantIndex(preservedIdx);
+              }
             }
           }
         }
@@ -1501,12 +1518,13 @@ export default function App() {
   useEffect(() => {
     if (isMultiView || playerState !== 'loading') return;
 
+    const waitMs = isHuhuPlayUrl(activeSourceUrl) ? 16000 : 12000;
     const timeoutId = window.setTimeout(() => {
       setPlayerState('failed');
       setPlayerMessage(
         'Yayin yuklenemedi veya iframe engellendi. Yayini Yenile butonunu veya yedek linki deneyebilirsiniz.',
       );
-    }, 12000);
+    }, waitMs);
 
     return () => window.clearTimeout(timeoutId);
   }, [
@@ -1675,6 +1693,67 @@ export default function App() {
   function handleSourceAdded(source: StreamSource) {
     setSources((prev) => [...prev, source]);
     selectSourceWithVariant(source.id, 0);
+  }
+
+  async function handleBatchUpdateHuhuUrls(
+    updates: Array<{ id: string; urls: string[] }>,
+  ): Promise<number> {
+    if (!requireAdmin() || updates.length === 0) return 0;
+
+    const succeededMap = new Map<string, string[]>();
+
+    for (const item of updates) {
+      const target = sourcesRef.current.find((s) => s.id === item.id);
+      if (!target) continue;
+      const cleanUrls = parseSourceUrlList('', item.urls);
+      if (cleanUrls.length === 0) continue;
+
+      if (storageMode === 'cloud' && supabase) {
+        const res = await updateCloudSource(target.id, {
+          name: target.name,
+          urls: cleanUrls,
+          category: target.category,
+          enabled: target.enabled,
+        });
+        if (res.errorMessage) {
+          continue;
+        }
+      }
+      succeededMap.set(target.id, cleanUrls);
+    }
+
+    if (succeededMap.size === 0) return 0;
+
+    const currentActiveId = activeSourceIdRef.current;
+    if (currentActiveId && succeededMap.has(currentActiveId) && playerStateRef.current !== 'failed') {
+      const prevSource = sourcesRef.current.find((s) => s.id === currentActiveId);
+      const nextUrls = succeededMap.get(currentActiveId)!;
+      if (prevSource) {
+        const prevUrls = prevSource.urls.length > 0 ? prevSource.urls : [prevSource.url];
+        const currentPlayingUrl = prevUrls[activeVariantIndexRef.current] ?? prevSource.url;
+        const preservedIdx = nextUrls.findIndex((u) => u === currentPlayingUrl);
+        if (preservedIdx >= 0) {
+          triedVariantsInSourceRef.current = new Set([preservedIdx]);
+          if (preservedIdx !== activeVariantIndexRef.current) {
+            setActiveVariantIndex(preservedIdx);
+          }
+        }
+      }
+    }
+
+    setSources((prev) =>
+      prev.map((source) => {
+        const updatedUrls = succeededMap.get(source.id);
+        if (!updatedUrls) return source;
+        return {
+          ...source,
+          url: updatedUrls[0],
+          urls: updatedUrls,
+        };
+      }),
+    );
+
+    return succeededMap.size;
   }
 
   async function handleAppendUrlsToSource(
@@ -2136,6 +2215,22 @@ export default function App() {
                 requireAdmin={requireAdmin}
                 onSourceAdded={handleSourceAdded}
                 onAppendUrlsToSource={handleAppendUrlsToSource}
+                onStatusMessage={handleStatusMessage}
+              />
+            )}
+
+            {isAdmin && (
+              <HuhuAutoRefresherPanel
+                sources={sources}
+                isLoadingSources={isLoadingSources}
+                storageMode={storageMode}
+                supportsCloudOrdering={supportsCloudOrdering}
+                requireAdmin={requireAdmin}
+                onSourceAdded={handleSourceAdded}
+                onBatchUpdateSourceUrls={handleBatchUpdateHuhuUrls}
+                onTestInstantStream={(urls, title) => {
+                  launchInstantStream(urls, title, 'video', 0);
+                }}
                 onStatusMessage={handleStatusMessage}
               />
             )}

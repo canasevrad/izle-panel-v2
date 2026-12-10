@@ -13,6 +13,7 @@ import {
   formatDateTime,
   getSourceVariantLabel,
 } from '../utils/streamHelpers';
+import { sourceHasHuhuFixedUrl } from '../utils/huhuHelpers';
 
 type SourceListPanelProps = {
   allSources: StreamSource[];
@@ -554,6 +555,14 @@ export function SourceListPanel({
                           {canCastToTv && source.id === tvActiveSourceId && (
                             <span className="rounded border border-emerald-400/60 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
                               📺 TV&apos;de Acik
+                            </span>
+                          )}
+                          {sourceHasHuhuFixedUrl(source) && (
+                            <span
+                              className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
+                              title="Kalici sabit Huhu kimligi kayitli (Oto-tazeleme destekli)"
+                            >
+                              🔄 Huhu
                             </span>
                           )}
                           {backupCount > 0 && (

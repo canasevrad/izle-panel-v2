@@ -1,0 +1,187 @@
+const ALLOWED_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
+
+function parseCanonicalHuhuTarget(rawInput) {
+  if (typeof rawInput !== 'string') return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  if (/^\d{4,16}$/.test(trimmed)) {
+    return {
+      baseDomain: 'huhu.to',
+      channelId: trimmed,
+      canonicalPlayUrl: `https://huhu.to/live/play/${trimmed}`,
+    };
+  }
+
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withProto);
+  } catch {
+    return null;
+  }
+
+  const host = parsed.hostname.toLowerCase().replace(/^www\d*\./, '');
+  if (!ALLOWED_DOMAINS.has(host)) {
+    return null;
+  }
+
+  if (parsed.pathname.toLowerCase().includes('/resolve')) {
+    const nested = parsed.searchParams.get('url');
+    if (nested && nested !== rawInput) {
+      return parseCanonicalHuhuTarget(nested);
+    }
+  }
+
+  const match = parsed.pathname.match(/\/(?:live\/)?play\/([A-Za-z0-9_-]+)/i);
+  if (!match || !match[1]) {
+    return null;
+  }
+
+  const channelId = match[1];
+  return {
+    baseDomain: host,
+    channelId,
+    canonicalPlayUrl: `https://${host}/live/play/${channelId}`,
+  };
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchSingleResolve(baseDomain, canonicalPlayUrl, region, language) {
+  const endpoint = `https://www.${baseDomain}/live/resolve?region=${encodeURIComponent(
+    region,
+  )}&language=${encodeURIComponent(language)}&url=${encodeURIComponent(canonicalPlayUrl)}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+        Origin: `https://www.${baseDomain}`,
+        Referer: `https://www.${baseDomain}/`,
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+      signal: controller.signal,
+    });
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        error: `Huhu sunucusu HTTP ${response.status} yaniti verdi.`,
+      };
+    }
+
+    const data = await response.json();
+    const resolvedUrl = typeof data?.url === 'string' ? data.url.trim() : '';
+    if (!resolvedUrl) {
+      return {
+        ok: false,
+        status: 502,
+        error: 'Huhu yanitinda gecerli yayin adresi (url) bulunamadi.',
+      };
+    }
+
+    return {
+      ok: true,
+      url: resolvedUrl,
+      name: typeof data?.name === 'string' ? data.name.trim() : '',
+      live: data?.live !== false,
+      format: typeof data?.format === 'string' ? data.format.trim().toLowerCase() : 'hls',
+      isHttps: /^https:\/\//i.test(resolvedUrl),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 504,
+      error: err instanceof Error ? err.message : 'Huhu baglanti zaman asimi.',
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  if (req.method !== 'GET') {
+    return res.status(405).json({ ok: false, error: 'Method Not Allowed' });
+  }
+
+  const rawUrl = Array.isArray(req.query?.url) ? req.query.url[0] : req.query?.url;
+  const rawId = Array.isArray(req.query?.id) ? req.query.id[0] : req.query?.id;
+  const region =
+    (Array.isArray(req.query?.region) ? req.query.region[0] : req.query?.region) || 'TR';
+  const language =
+    (Array.isArray(req.query?.language) ? req.query.language[0] : req.query?.language) || 'tr';
+
+  const target = parseCanonicalHuhuTarget(rawUrl || rawId || '');
+  if (!target) {
+    return res.status(400).json({
+      ok: false,
+      error:
+        'Gecersiz Huhu kanal adresi. Ornek: https://huhu.to/live/play/3295699287',
+    });
+  }
+
+  let bestResult = null;
+
+  // Ilk denemede sifresiz http:// sunucusu gelirse HTTPS sunucu yakalamak icin en fazla 3 kez dene
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const current = await fetchSingleResolve(
+      target.baseDomain,
+      target.canonicalPlayUrl,
+      region,
+      language,
+    );
+
+    if (current.ok) {
+      bestResult = current;
+      if (current.isHttps) {
+        break;
+      }
+    } else if (!bestResult) {
+      bestResult = current;
+    }
+
+    if (attempt < 2) {
+      await sleep(220);
+    }
+  }
+
+  if (!bestResult || !bestResult.ok) {
+    return res.status(bestResult?.status || 502).json({
+      ok: false,
+      error: bestResult?.error || 'Huhu yayin adresi cozulemedi.',
+      playUrl: target.canonicalPlayUrl,
+    });
+  }
+
+  return res.status(200).json({
+    ok: true,
+    via: 'vercel-api',
+    playUrl: target.canonicalPlayUrl,
+    channelId: target.channelId,
+    url: bestResult.url,
+    name: bestResult.name,
+    live: bestResult.live,
+    format: bestResult.format,
+    isHttps: bestResult.isHttps,
+    resolvedAt: Date.now(),
+  });
+}

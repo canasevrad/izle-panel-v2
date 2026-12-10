@@ -7,6 +7,7 @@ import type {
   StorageMode,
   StreamSource,
 } from '../types/stream';
+import { isHuhuPlayUrl, normalizeHuhuPlayUrl, resolveHuhuPlayUrl } from '../utils/huhuHelpers';
 import { isValidUrl, normalizeUrl, splitRawUrlCandidates } from '../utils/streamHelpers';
 
 type SourceManagementPanelsProps = {
@@ -38,6 +39,7 @@ export function SourceManagementPanels({
   const [backupUrls, setBackupUrls] = useState<string[]>([]);
   const [newCategory, setNewCategory] = useState<SourceCategory>('sports');
   const [isSaving, setIsSaving] = useState(false);
+  const [isResolvingHuhu, setIsResolvingHuhu] = useState(false);
   const [addSourceMessage, setAddSourceMessage] = useState('');
   const [addSourceMessageType, setAddSourceMessageType] = useState<MessageType>('info');
   const [mergeSuggestion, setMergeSuggestion] = useState<{
@@ -49,6 +51,45 @@ export function SourceManagementPanels({
   function clearFeedback() {
     if (addSourceMessage) setAddSourceMessage('');
     if (mergeSuggestion) setMergeSuggestion(null);
+  }
+
+  async function handleResolveHuhuInForm() {
+    const firstCandidate = splitRawUrlCandidates(newUrl)[0] ?? '';
+    const canonical = normalizeHuhuPlayUrl(firstCandidate);
+    if (!canonical) return;
+
+    clearFeedback();
+    setIsResolvingHuhu(true);
+    const res = await resolveHuhuPlayUrl(canonical, { bypassCache: true });
+    setIsResolvingHuhu(false);
+
+    if (!res.ok || !res.streamUrl) {
+      setAddSourceMessageType('error');
+      setAddSourceMessage(res.errorMessage || 'Huhu linki cozulemedi.');
+      return;
+    }
+
+    if (!newName.trim() && res.name) {
+      setNewName(res.name);
+    }
+
+    if (res.isHttps) {
+      setNewUrl(res.streamUrl);
+      setBackupUrls((prev) => {
+        const exists = prev.some((u) => normalizeHuhuPlayUrl(u) === canonical);
+        return exists ? prev : [canonical, ...prev.filter((u) => u.trim())];
+      });
+      setAddSourceMessageType('success');
+      setAddSourceMessage(
+        `Huhu cozuldu: Taze HTTPS yayin Ana Yayin'a, sabit kalici kimlik (${canonical}) Yedek 1'e yerlestirildi.`,
+      );
+    } else {
+      setNewUrl(canonical);
+      setAddSourceMessageType('info');
+      setAddSourceMessage(
+        'Huhu bu kanalda HTTP sunucu dondurdu; sabit link korundu. Baska bir kanal alternatifi secmeniz onerilir.',
+      );
+    }
   }
 
   function handleAddBackupInput() {
@@ -273,6 +314,19 @@ export function SourceManagementPanels({
               disabled={isSaving || isLoadingSources}
               className="w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none transition focus:border-cyan-400 disabled:opacity-60"
             />
+
+            {isHuhuPlayUrl(splitRawUrlCandidates(newUrl)[0] ?? '') && (
+              <button
+                type="button"
+                disabled={isResolvingHuhu || isSaving}
+                onClick={() => void handleResolveHuhuInForm()}
+                className="rounded-md border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1 text-xs font-medium text-emerald-200 transition hover:border-emerald-400"
+              >
+                {isResolvingHuhu
+                  ? 'Huhu Cozuluyor...'
+                  : '🔍 Huhu Kanal Adini ve Taze Linki Otomatik Doldur'}
+              </button>
+            )}
 
             {backupUrls.map((backupVal, idx) => (
               <div key={`new-backup-${idx}`} className="flex items-center gap-1.5">

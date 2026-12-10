@@ -1,3 +1,4 @@
+import { isHuhuPlayUrl, normalizeHuhuPlayUrl } from './huhuHelpers';
 import type {
   SourceCategory,
   StoredSourceCategory,
@@ -70,6 +71,8 @@ export function isValidUrl(url: string): boolean {
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
+  const canonicalHuhu = normalizeHuhuPlayUrl(trimmed);
+  if (canonicalHuhu) return canonicalHuhu;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
 }
@@ -337,7 +340,12 @@ export function setPlayerModeOverride(url: string, mode: PlayerModeOverride): vo
 }
 
 export function detectAutoPlaybackMode(url: string): 'video' | 'iframe' {
-  if (isHlsUrl(url) || isStaticDirectMediaUrl(url) || isExtensionlessIptvUrl(url)) {
+  if (
+    isHuhuPlayUrl(url) ||
+    isHlsUrl(url) ||
+    isStaticDirectMediaUrl(url) ||
+    isExtensionlessIptvUrl(url)
+  ) {
     return 'video';
   }
   return 'iframe';

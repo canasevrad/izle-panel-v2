@@ -6,6 +6,7 @@ import {
   isMpegTsUrl,
   isStaticDirectMediaUrl,
 } from './streamHelpers';
+import { isHuhuPlayUrl, resolveHuhuPlayUrl, type HuhuResolveVia } from './huhuHelpers';
 import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
@@ -461,19 +462,28 @@ export function attachStreamToVideo(
     }
   };
 
-  let engineOrder: EngineKind[];
-  if (isStaticDirectMediaUrl(url)) {
-    engineOrder = ['native'];
-  } else if (getUrlPathExtension(url) === 'ts') {
-    engineOrder = ['mpegts', 'hls'];
-  } else if (isHlsUrl(url)) {
-    engineOrder = ['hls', 'mpegts'];
-  } else if (isMpegTsUrl(url)) {
-    engineOrder = ['mpegts', 'hls'];
-  } else {
-    engineOrder = ['hls', 'mpegts'];
-  }
+  const isHuhuFixedSource = isHuhuPlayUrl(url);
+  let activeStreamUrl = url;
+  let huhuResolvedVia: HuhuResolveVia | null = null;
+  let huhuPreRefreshTimerId: number | null = null;
 
+  const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
+    if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
+    if (formatHint === 'hls') return ['hls', 'mpegts'];
+    if (getUrlPathExtension(targetUrl) === 'ts') return ['mpegts', 'hls'];
+    if (isHlsUrl(targetUrl)) return ['hls', 'mpegts'];
+    if (isMpegTsUrl(targetUrl)) return ['mpegts', 'hls'];
+    return ['hls', 'mpegts'];
+  };
+
+  const formatEngineDisplay = (base: string): string => {
+    if (!isHuhuFixedSource) return base;
+    if (huhuResolvedVia === 'chrome-bridge') return `${base} • Huhu Ev Koprusu`;
+    if (huhuResolvedVia === 'vercel-api') return `${base} • Huhu Bulut`;
+    return `${base} • Huhu`;
+  };
+
+  let engineOrder: EngineKind[] = computeEngineOrderForUrl(activeStreamUrl);
   let currentStepIndex = 0;
 
   const computeLiveMetrics = (): {
@@ -701,17 +711,50 @@ export function attachStreamToVideo(
       reconnectDelayTimerId = null;
       if (disposed) return;
 
-      reconnectAttemptTimerId = window.setTimeout(() => {
-        reconnectAttemptTimerId = null;
-        if (disposed || !recovering) return;
-        scheduleAutoReconnect('Yeniden baglanti zaman asimina ugradi', failMessage);
-      }, RECONNECT_ATTEMPT_TIMEOUT_MS);
+      const launchReconnectEngine = async () => {
+        let nextKind = targetKind;
 
-      startEngine(targetKind, {
-        isReconnect: true,
-        savedMuted: desiredMuted,
-        savedVolume: desiredVolume,
-      });
+        if (isHuhuFixedSource) {
+          const fresh = await resolveHuhuPlayUrl(url, { bypassCache: true });
+          if (disposed) return;
+          if (fresh.ok && fresh.streamUrl) {
+            if (
+              typeof window !== 'undefined' &&
+              window.location.protocol === 'https:' &&
+              fresh.streamUrl.startsWith('http://')
+            ) {
+              recovering = false;
+              clearReconnectTimers();
+              cleanupEngines();
+              callbacks.onFatalError(
+                'Huhu bu kanal icin sifresiz (HTTP) sunucu dondurdu. Baska bir kanal alternatifini deneyin.',
+              );
+              return;
+            }
+            activeStreamUrl = fresh.streamUrl;
+            huhuResolvedVia = fresh.via;
+            engineOrder = computeEngineOrderForUrl(activeStreamUrl, fresh.format);
+            currentStepIndex = 0;
+            nextKind = engineOrder[0];
+          }
+        }
+
+        if (disposed) return;
+
+        reconnectAttemptTimerId = window.setTimeout(() => {
+          reconnectAttemptTimerId = null;
+          if (disposed || !recovering) return;
+          scheduleAutoReconnect('Yeniden baglanti zaman asimina ugradi', failMessage);
+        }, RECONNECT_ATTEMPT_TIMEOUT_MS);
+
+        startEngine(nextKind, {
+          isReconnect: true,
+          savedMuted: desiredMuted,
+          savedVolume: desiredVolume,
+        });
+      };
+
+      void launchReconnectEngine();
     }, delayMs);
   };
 
@@ -730,15 +773,15 @@ export function attachStreamToVideo(
     if (kind === 'native') {
       fallbackPending = false;
       emitEmptyQuality();
-      callbacks.onEngineResolved?.('Dahili Video');
-      video.src = url;
+      callbacks.onEngineResolved?.(formatEngineDisplay('Dahili Video'));
+      video.src = activeStreamUrl;
       video.load();
       return;
     }
 
     if (kind === 'hls') {
       if (Hls.isSupported()) {
-        callbacks.onEngineResolved?.('HLS');
+        callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
         const hls = new Hls({
           enableWorker: true,
           lowLatencyMode: !isTv,
@@ -753,7 +796,7 @@ export function attachStreamToVideo(
           fragLoadingMaxRetry: 3,
         });
         hlsInstance = hls;
-        hls.loadSource(url);
+        hls.loadSource(activeStreamUrl);
         hls.attachMedia(video);
 
         const syncTracks = () => {
@@ -842,11 +885,18 @@ export function attachStreamToVideo(
             return;
           }
 
+          const huhuIpHint =
+            isHuhuFixedSource && huhuResolvedVia === 'vercel-api' && !hasMediaLoaded
+              ? 'Huhu alt sunucusu (/sunshine/) ev modemi IP eslesmesi istiyor olabilir. PC Chrome Koprusu ile "Simdi Ev IP'siyle Tazele" butonunu kullanin.'
+              : 'HLS oynatici bu yayini acamadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.';
+
           scheduleAutoReconnect(
             hasMediaLoaded
-              ? 'Yayin kesildi, otomatik yeniden baglaniliyor'
+              ? isHuhuFixedSource
+                ? 'Huhu token yenileniyor, otomatik baglaniliyor'
+                : 'Yayin kesildi, otomatik yeniden baglaniliyor'
               : 'Baglanti tekrar deneniyor',
-            'HLS oynatici bu yayini acamadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.',
+            huhuIpHint,
           );
         });
 
@@ -863,8 +913,8 @@ export function attachStreamToVideo(
       if (video.canPlayType('application/vnd.apple.mpegurl')) {
         fallbackPending = false;
         emitEmptyQuality();
-        callbacks.onEngineResolved?.('HLS (Native)');
-        video.src = url;
+        callbacks.onEngineResolved?.(formatEngineDisplay('HLS (Native)'));
+        video.src = activeStreamUrl;
         video.load();
         return;
       }
@@ -875,12 +925,12 @@ export function attachStreamToVideo(
 
     if (mpegts.isSupported()) {
       emitEmptyQuality();
-      callbacks.onEngineResolved?.('MPEG-TS');
+      callbacks.onEngineResolved?.(formatEngineDisplay('MPEG-TS'));
       const player = mpegts.createPlayer(
         {
           type: 'mpegts',
           isLive: true,
-          url,
+          url: activeStreamUrl,
         },
         {
           enableWorker: true,
@@ -1184,11 +1234,58 @@ export function attachStreamToVideo(
     };
   };
 
-  startEngine(engineOrder[0], {
-    isReconnect: false,
-    savedMuted: desiredMuted,
-    savedVolume: desiredVolume,
-  });
+  if (isHuhuFixedSource) {
+    fallbackPending = true;
+    callbacks.onEngineResolved?.('Huhu Cozucu...');
+
+    void (async () => {
+      const resolved = await resolveHuhuPlayUrl(url);
+      if (disposed) return;
+
+      if (!resolved.ok || !resolved.streamUrl) {
+        fallbackPending = false;
+        callbacks.onFatalError(
+          resolved.errorMessage || 'Huhu sabit kanal adresi cozulemedi.',
+        );
+        return;
+      }
+
+      if (
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:' &&
+        resolved.streamUrl.startsWith('http://')
+      ) {
+        fallbackPending = false;
+        callbacks.onFatalError(
+          'Huhu bu kanal icin sifresiz (HTTP) sunucu dondurdu. HTTPS sitede tarayici bunu engeller; listedeki diger alternatifi deneyin.',
+        );
+        return;
+      }
+
+      activeStreamUrl = resolved.streamUrl;
+      huhuResolvedVia = resolved.via;
+      engineOrder = computeEngineOrderForUrl(activeStreamUrl, resolved.format);
+      currentStepIndex = 0;
+
+      startEngine(engineOrder[0], {
+        isReconnect: false,
+        savedMuted: desiredMuted,
+        savedVolume: desiredVolume,
+      });
+    })();
+
+    // Her 45 dakikada bir arka planda taze token hazirla; ~60. dakikada eski token suresi bittiginde aninda devreye girer
+    huhuPreRefreshTimerId = window.setInterval(() => {
+      if (disposed) return;
+      void resolveHuhuPlayUrl(url, { bypassCache: true });
+    }, 45 * 60 * 1000);
+  } else {
+    startEngine(engineOrder[0], {
+      isReconnect: false,
+      savedMuted: desiredMuted,
+      savedVolume: desiredVolume,
+    });
+  }
 
   return {
     destroy: () => {
@@ -1202,6 +1299,10 @@ export function attachStreamToVideo(
       if (liveMonitorIntervalId !== null) {
         window.clearInterval(liveMonitorIntervalId);
         liveMonitorIntervalId = null;
+      }
+      if (huhuPreRefreshTimerId !== null) {
+        window.clearInterval(huhuPreRefreshTimerId);
+        huhuPreRefreshTimerId = null;
       }
       clearReconnectTimers();
       video.removeEventListener('loadedmetadata', markMediaLoaded);

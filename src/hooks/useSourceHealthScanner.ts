@@ -7,6 +7,7 @@ import {
   HEALTH_CHECK_TIMEOUT_MS,
   wait,
 } from '../utils/streamHelpers';
+import { isHuhuPlayUrl, resolveHuhuPlayUrl } from '../utils/huhuHelpers';
 import { isSmartTvBrowser } from '../utils/tvEnvironment';
 
 type UseSourceHealthScannerParams = {
@@ -28,6 +29,20 @@ type UseSourceHealthScannerResult = {
 };
 
 async function probeSingleUrl(targetUrl: string): Promise<{ ok: boolean; detail: string }> {
+  if (isHuhuPlayUrl(targetUrl)) {
+    const resolved = await resolveHuhuPlayUrl(targetUrl);
+    if (!resolved.ok || !resolved.streamUrl) {
+      return { ok: false, detail: resolved.errorMessage ?? 'Huhu linki cozulemedi' };
+    }
+    if (window.location.protocol === 'https:' && resolved.streamUrl.startsWith('http://')) {
+      return { ok: false, detail: 'Huhu sifresiz HTTP sunucu dondurdu' };
+    }
+    return {
+      ok: true,
+      detail: `Huhu aktif (${resolved.via === 'chrome-bridge' ? 'Ev IP' : 'Bulut'})`,
+    };
+  }
+
   if (window.location.protocol === 'https:' && targetUrl.startsWith('http://')) {
     return { ok: false, detail: 'HTTPS sayfada HTTP kaynak acilmaz' };
   }
