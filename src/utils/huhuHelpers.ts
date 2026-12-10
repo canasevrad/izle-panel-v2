@@ -1,6 +1,7 @@
 import type { StreamSource } from '../types/stream';
 
 const HUHU_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
+const HUHU_WORKER_URL_STORAGE_KEY = 'stream-hub-huhu-worker-url-v1';
 
 export type ParsedHuhuTarget = {
   baseDomain: string;
@@ -8,7 +9,7 @@ export type ParsedHuhuTarget = {
   canonicalPlayUrl: string;
 };
 
-export type HuhuResolveVia = 'chrome-bridge' | 'vercel-api';
+export type HuhuResolveVia = 'cloudflare-worker' | 'chrome-bridge' | 'vercel-api';
 
 export type HuhuResolveResult = {
   ok: boolean;
@@ -29,6 +30,176 @@ type CachedHuhuResolution = {
 
 const SHORT_RESOLVE_CACHE_TTL_MS = 20_000;
 const resolveCache = new Map<string, CachedHuhuResolution>();
+
+export function normalizeHuhuWorkerBaseUrl(rawInput: string): string {
+  if (typeof rawInput !== 'string') return '';
+  const trimmed = rawInput.trim();
+  if (!trimmed) return '';
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.hostname !== 'localhost' && parsed.hostname !== '127.0.0.1') {
+      return '';
+    }
+    return parsed.origin;
+  } catch {
+    return '';
+  }
+}
+
+export function getHuhuWorkerBaseUrl(): string {
+  if (typeof window === 'undefined') return '';
+  try {
+    const saved = localStorage.getItem(HUHU_WORKER_URL_STORAGE_KEY) ?? '';
+    return normalizeHuhuWorkerBaseUrl(saved);
+  } catch {
+    return '';
+  }
+}
+
+export function setHuhuWorkerBaseUrl(rawInput: string): string {
+  const normalized = normalizeHuhuWorkerBaseUrl(rawInput);
+  if (typeof window !== 'undefined') {
+    try {
+      if (normalized) {
+        localStorage.setItem(HUHU_WORKER_URL_STORAGE_KEY, normalized);
+      } else {
+        localStorage.removeItem(HUHU_WORKER_URL_STORAGE_KEY);
+      }
+      resolveCache.clear();
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return normalized;
+}
+
+export function buildWorkerPlayUrl(workerBaseUrl: string, target: ParsedHuhuTarget): string {
+  const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
+  if (!cleanBase) return target.canonicalPlayUrl;
+  return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8`;
+}
+
+export function buildWorkerStreamProxyUrl(
+  workerBaseUrl: string,
+  rawStreamUrl: string,
+  refDomain = 'huhu.to',
+): string {
+  const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
+  if (!cleanBase) return rawStreamUrl;
+  return `${cleanBase}/proxy.m3u8?url=${encodeURIComponent(rawStreamUrl)}&d=${encodeURIComponent(
+    refDomain,
+  )}`;
+}
+
+export function isSunshineStreamUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false;
+  return /\/sunshine\/[^/]+\/hls\//i.test(rawUrl);
+}
+
+export function parseWorkerBackedHuhuUrl(
+  rawInput: string,
+): (ParsedHuhuTarget & { workerOrigin: string }) | null {
+  if (typeof rawInput !== 'string') return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return null;
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/^www\d*\./, '');
+    if (HUHU_DOMAINS.has(host)) return null;
+
+    const match = parsed.pathname.match(
+      /^\/play\/(?:(huhu\.to|oha\.to|kool\.to|vavoo\.to)\/)?([A-Za-z0-9_-]+?)\.m3u8$/i,
+    );
+    if (!match || !match[2]) return null;
+
+    const baseDomain = (match[1] || 'huhu.to').toLowerCase();
+    const channelId = match[2];
+    return {
+      workerOrigin: parsed.origin,
+      baseDomain,
+      channelId,
+      canonicalPlayUrl: `https://${baseDomain}/live/play/${channelId}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function syncHuhuWorkerBaseUrlFromSources(sources: StreamSource[]): string {
+  const existing = getHuhuWorkerBaseUrl();
+  if (existing) return existing;
+
+  for (const source of sources) {
+    const candidates = source.urls && source.urls.length > 0 ? source.urls : [source.url];
+    for (const candidate of candidates) {
+      const parsedWorker = parseWorkerBackedHuhuUrl(candidate);
+      if (parsedWorker?.workerOrigin && parsedWorker.workerOrigin.includes('.workers.dev')) {
+        return setHuhuWorkerBaseUrl(parsedWorker.workerOrigin);
+      }
+    }
+  }
+
+  return '';
+}
+
+export async function testHuhuWorkerConnection(
+  rawWorkerUrl: string,
+): Promise<{ ok: boolean; workerOrigin: string; message: string }> {
+  const workerOrigin = normalizeHuhuWorkerBaseUrl(rawWorkerUrl);
+  if (!workerOrigin) {
+    return {
+      ok: false,
+      workerOrigin: '',
+      message: 'Gecerli bir HTTPS Worker adresi girin (orn: https://izle-huhu.kullanici.workers.dev).',
+    };
+  }
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const res = await fetch(`${workerOrigin}/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        workerOrigin,
+        message: `Worker yanit verdi fakat HTTP ${res.status} dondu. Kodun dogru yapistirildigindan emin olun.`,
+      };
+    }
+
+    const data = (await res.json()) as { ok?: boolean; service?: string };
+    if (!data?.ok) {
+      return {
+        ok: false,
+        workerOrigin,
+        message: 'Worker saglik yaniti gecersiz.',
+      };
+    }
+
+    return {
+      ok: true,
+      workerOrigin,
+      message: 'Cloudflare Worker TV koprusu dogrulandi ve kaydedildi!',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      workerOrigin,
+      message:
+        err instanceof Error
+          ? `Worker baglantisi kurulamadi: ${err.message}`
+          : 'Worker adresine ulasilamadi.',
+    };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 export function parseHuhuPlayTarget(rawInput: string): ParsedHuhuTarget | null {
   if (typeof rawInput !== 'string') return null;
@@ -69,7 +240,7 @@ export function parseHuhuPlayTarget(rawInput: string): ParsedHuhuTarget | null {
     return null;
   }
 
-  const channelId = match[1];
+  const channelId = match[1].replace(/\.m3u8$/i, '');
   return {
     baseDomain: host,
     channelId,
@@ -77,12 +248,26 @@ export function parseHuhuPlayTarget(rawInput: string): ParsedHuhuTarget | null {
   };
 }
 
+export function parseAnyHuhuTarget(rawInput: string): ParsedHuhuTarget | null {
+  const direct = parseHuhuPlayTarget(rawInput);
+  if (direct) return direct;
+  const workerBacked = parseWorkerBackedHuhuUrl(rawInput);
+  if (workerBacked) {
+    return {
+      baseDomain: workerBacked.baseDomain,
+      channelId: workerBacked.channelId,
+      canonicalPlayUrl: workerBacked.canonicalPlayUrl,
+    };
+  }
+  return null;
+}
+
 export function isHuhuPlayUrl(input: string): boolean {
   return parseHuhuPlayTarget(input) !== null;
 }
 
 export function normalizeHuhuPlayUrl(input: string): string | null {
-  return parseHuhuPlayTarget(input)?.canonicalPlayUrl ?? null;
+  return parseAnyHuhuTarget(input)?.canonicalPlayUrl ?? null;
 }
 
 export function getSourceHuhuFixedUrls(source: StreamSource): string[] {
@@ -107,6 +292,16 @@ export function sourceHasHuhuFixedUrl(source: StreamSource): boolean {
   return getSourceHuhuFixedUrls(source).length > 0;
 }
 
+export function sourceUsesWorkerPlayUrl(source: StreamSource, workerOrigin: string): boolean {
+  const cleanWorker = normalizeHuhuWorkerBaseUrl(workerOrigin);
+  if (!cleanWorker) return false;
+  const candidates = source.urls && source.urls.length > 0 ? source.urls : [source.url];
+  return candidates.some((u) => {
+    const parsed = parseWorkerBackedHuhuUrl(u);
+    return parsed?.workerOrigin.toLowerCase() === cleanWorker.toLowerCase();
+  });
+}
+
 export function buildZeroInterruptionRefreshedUrls(
   existingUrls: string[],
   freshResolvedUrls: string[],
@@ -114,20 +309,19 @@ export function buildZeroInterruptionRefreshedUrls(
 ): string[] {
   const cleanFresh = freshResolvedUrls.map((u) => u.trim()).filter(Boolean);
   const cleanFixed = fixedHuhuUrls
-    .map((u) => normalizeHuhuPlayUrl(u) ?? u.trim())
+    .map((u) => parseHuhuPlayTarget(u)?.canonicalPlayUrl ?? u.trim())
     .filter(Boolean);
 
   const freshLowerSet = new Set(cleanFresh.map((u) => u.toLowerCase()));
   const fixedLowerSet = new Set(cleanFixed.map((u) => u.toLowerCase()));
 
-  // Mevcut listedeki (Huhu sabit linki olmayan) en ustteki aktif yayin linkini Yedek 1 olarak koru;
-  // boylece o an TV'de devam eden mac yayini hic kesilmez, suresi bitince yeni Ana Yayin'a gecer.
   const previousNonHuhu = existingUrls
     .map((u) => u.trim())
     .filter(
       (u) =>
         Boolean(u) &&
         !isHuhuPlayUrl(u) &&
+        !parseWorkerBackedHuhuUrl(u) &&
         !freshLowerSet.has(u.toLowerCase()) &&
         !fixedLowerSet.has(u.toLowerCase()),
     );
@@ -152,6 +346,25 @@ export function buildZeroInterruptionRefreshedUrls(
 export function isChromeHuhuBridgeAvailable(): boolean {
   if (typeof document === 'undefined') return false;
   return Boolean(document.documentElement?.dataset?.izleHuhuBridge);
+}
+
+export function registerStreamHostWithChromeBridge(
+  streamUrl: string,
+  baseDomain = 'huhu.to',
+): void {
+  if (typeof window === 'undefined' || !isChromeHuhuBridgeAvailable() || !streamUrl) return;
+  try {
+    window.postMessage(
+      {
+        type: 'IZLE_HUHU_REGISTER_HOST',
+        streamUrl,
+        baseDomain,
+      },
+      '*',
+    );
+  } catch {
+    // Ignore postMessage errors
+  }
 }
 
 export function subscribeChromeHuhuBridge(onChange: (available: boolean) => void): () => void {
@@ -181,6 +394,82 @@ type BridgeResponsePayload = {
   format?: string;
   error?: string;
 };
+
+async function resolveViaCloudflareWorker(
+  workerOrigin: string,
+  target: ParsedHuhuTarget,
+  region: string,
+  language: string,
+): Promise<HuhuResolveResult> {
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 7000);
+
+  try {
+    const endpoint = `${workerOrigin}/resolve?url=${encodeURIComponent(
+      target.canonicalPlayUrl,
+    )}&region=${encodeURIComponent(region)}&language=${encodeURIComponent(language)}`;
+
+    const response = await fetch(endpoint, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+
+    const payload = (await response.json()) as {
+      ok?: boolean;
+      url?: string;
+      name?: string;
+      live?: boolean;
+      format?: string;
+      error?: string;
+    };
+
+    const workerPlayUrl =
+      (typeof payload?.url === 'string' && payload.url.trim()) ||
+      buildWorkerPlayUrl(workerOrigin, target);
+
+    if (!response.ok || !payload?.ok) {
+      return {
+        ok: false,
+        playUrl: target.canonicalPlayUrl,
+        streamUrl: '',
+        name: '',
+        live: true,
+        format: 'hls',
+        isHttps: true,
+        via: 'cloudflare-worker',
+        errorMessage: payload?.error || `Cloudflare Worker hatasi (HTTP ${response.status}).`,
+      };
+    }
+
+    return {
+      ok: true,
+      playUrl: target.canonicalPlayUrl,
+      streamUrl: workerPlayUrl,
+      name: typeof payload.name === 'string' ? payload.name.trim() : '',
+      live: payload.live !== false,
+      format: typeof payload.format === 'string' ? payload.format.trim().toLowerCase() : 'hls',
+      isHttps: true,
+      via: 'cloudflare-worker',
+      errorMessage: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      playUrl: target.canonicalPlayUrl,
+      streamUrl: '',
+      name: '',
+      live: true,
+      format: 'hls',
+      isHttps: true,
+      via: 'cloudflare-worker',
+      errorMessage:
+        err instanceof Error ? err.message : 'Cloudflare Worker baglanti zaman asimi.',
+    };
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}
 
 function resolveViaChromeBridge(
   target: ParsedHuhuTarget,
@@ -251,6 +540,8 @@ function resolveViaChromeBridge(
         });
         return;
       }
+
+      registerStreamHostWithChromeBridge(streamUrl, target.baseDomain);
 
       resolve({
         ok: true,
@@ -339,6 +630,8 @@ async function resolveViaVercelApi(
       };
     }
 
+    registerStreamHostWithChromeBridge(streamUrl, target.baseDomain);
+
     return {
       ok: true,
       playUrl: target.canonicalPlayUrl,
@@ -371,6 +664,7 @@ async function resolveViaVercelApi(
 export async function resolveHuhuPlayUrl(
   rawUrl: string,
   options?: {
+    preferWorker?: boolean;
     preferBridge?: boolean;
     allowCloudFallback?: boolean;
     bypassCache?: boolean;
@@ -378,7 +672,7 @@ export async function resolveHuhuPlayUrl(
     language?: string;
   },
 ): Promise<HuhuResolveResult> {
-  const target = parseHuhuPlayTarget(rawUrl);
+  const target = parseAnyHuhuTarget(rawUrl);
   if (!target) {
     return {
       ok: false,
@@ -393,17 +687,35 @@ export async function resolveHuhuPlayUrl(
     };
   }
 
+  const preferWorker = options?.preferWorker ?? true;
   const preferBridge = options?.preferBridge ?? true;
   const allowCloudFallback = options?.allowCloudFallback ?? true;
   const bypassCache = options?.bypassCache ?? false;
   const region = options?.region ?? 'TR';
   const language = options?.language ?? 'tr';
-  const cacheKey = `${target.canonicalPlayUrl}:${preferBridge && isChromeHuhuBridgeAvailable() ? 'bridge' : 'cloud'}`;
+  const workerOrigin = preferWorker ? getHuhuWorkerBaseUrl() : '';
+  const modeTag = workerOrigin
+    ? `worker:${workerOrigin}`
+    : preferBridge && isChromeHuhuBridgeAvailable()
+    ? 'bridge'
+    : 'cloud';
+  const cacheKey = `${target.canonicalPlayUrl}:${modeTag}`;
 
   if (!bypassCache) {
     const cached = resolveCache.get(cacheKey);
     if (cached && cached.expiresAt > Date.now()) {
       return cached.result;
+    }
+  }
+
+  if (workerOrigin) {
+    const workerRes = await resolveViaCloudflareWorker(workerOrigin, target, region, language);
+    if (workerRes.ok) {
+      resolveCache.set(cacheKey, {
+        result: workerRes,
+        expiresAt: Date.now() + SHORT_RESOLVE_CACHE_TTL_MS,
+      });
+      return workerRes;
     }
   }
 

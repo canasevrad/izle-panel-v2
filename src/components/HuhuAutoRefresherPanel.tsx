@@ -2,18 +2,25 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { hasCloudConfigured, insertCloudSource } from '../lib/supabase';
 import type { PlayerState, SourceCategory, StorageMode, StreamSource } from '../types/stream';
 import {
+  buildWorkerPlayUrl,
   buildZeroInterruptionRefreshedUrls,
+  getHuhuWorkerBaseUrl,
   getSourceHuhuFixedUrls,
   normalizeHuhuPlayUrl,
+  parseAnyHuhuTarget,
   resolveHuhuPlayUrl,
+  setHuhuWorkerBaseUrl,
   sourceHasHuhuFixedUrl,
+  sourceUsesWorkerPlayUrl,
   subscribeChromeHuhuBridge,
+  syncHuhuWorkerBaseUrlFromSources,
+  testHuhuWorkerConnection,
 } from '../utils/huhuHelpers';
 import { wait } from '../utils/streamHelpers';
 import { isSmartTvBrowser } from '../utils/tvEnvironment';
 
 const AUTO_REFRESH_PREF_KEY = 'stream-hub-huhu-autorefresh-v1';
-const AUTO_REFRESH_INTERVAL_MS = 40 * 60 * 1000; // 40 dakika
+const AUTO_REFRESH_INTERVAL_MS = 40 * 60 * 1000;
 
 type HuhuBatchUpdateItem = {
   id: string;
@@ -66,6 +73,12 @@ export function HuhuAutoRefresherPanel({
 }: HuhuAutoRefresherPanelProps) {
   const [isOpen, setIsOpen] = useState(false);
   const [isBridgeAvailable, setIsBridgeAvailable] = useState(false);
+  const [workerBaseUrl, setWorkerBaseUrlState] = useState<string>(() => getHuhuWorkerBaseUrl());
+  const [workerInput, setWorkerInput] = useState<string>(() => getHuhuWorkerBaseUrl());
+  const [isTestingWorker, setIsTestingWorker] = useState(false);
+  const [isMigratingWorker, setIsMigratingWorker] = useState(false);
+  const [workerFeedback, setWorkerFeedback] = useState('');
+
   const [autoRefreshEnabled, setAutoRefreshEnabled] = useState<boolean>(() => {
     const saved = loadSavedAutoRefreshPref();
     return saved ?? false;
@@ -75,7 +88,6 @@ export function HuhuAutoRefresherPanel({
   const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
   const [minutesUntilNext, setMinutesUntilNext] = useState<number>(40);
 
-  // Hizli Huhu Kanal Coz & Ekle form state
   const [quickPlayInput, setQuickPlayInput] = useState('');
   const [quickChannelName, setQuickChannelName] = useState('');
   const [quickCategory, setQuickCategory] = useState<SourceCategory>('sports');
@@ -90,16 +102,94 @@ export function HuhuAutoRefresherPanel({
   useEffect(() => {
     return subscribeChromeHuhuBridge((ready) => {
       setIsBridgeAvailable(ready);
-      if (ready && !isSmartTvBrowser() && loadSavedAutoRefreshPref() === null) {
+      if (ready && !isSmartTvBrowser() && loadSavedAutoRefreshPref() === null && !getHuhuWorkerBaseUrl()) {
         setAutoRefreshEnabled(true);
       }
     });
   }, []);
 
+  useEffect(() => {
+    if (sources.length === 0) return;
+    const learned = syncHuhuWorkerBaseUrlFromSources(sources);
+    if (learned && learned !== workerBaseUrl) {
+      setWorkerBaseUrlState(learned);
+      setWorkerInput(learned);
+    }
+  }, [sources, workerBaseUrl]);
+
   const huhuSources = useMemo(
     () => sources.filter((source) => source.enabled && sourceHasHuhuFixedUrl(source)),
     [sources],
   );
+
+  const nonWorkerHuhuCount = useMemo(() => {
+    if (!workerBaseUrl) return 0;
+    return huhuSources.filter((s) => !sourceUsesWorkerPlayUrl(s, workerBaseUrl)).length;
+  }, [huhuSources, workerBaseUrl]);
+
+  async function handleSaveAndTestWorker() {
+    setWorkerFeedback('');
+    const trimmed = workerInput.trim();
+    if (!trimmed) {
+      setHuhuWorkerBaseUrl('');
+      setWorkerBaseUrlState('');
+      setWorkerFeedback('Cloudflare Worker adresi kaldirildi.');
+      return;
+    }
+
+    setIsTestingWorker(true);
+    const check = await testHuhuWorkerConnection(trimmed);
+    setIsTestingWorker(false);
+
+    if (!check.ok) {
+      setWorkerFeedback(`⚠ ${check.message}`);
+      return;
+    }
+
+    const saved = setHuhuWorkerBaseUrl(check.workerOrigin);
+    setWorkerBaseUrlState(saved);
+    setWorkerInput(saved);
+    setWorkerFeedback(`✓ ${check.message}`);
+  }
+
+  function handleClearWorker() {
+    setHuhuWorkerBaseUrl('');
+    setWorkerBaseUrlState('');
+    setWorkerInput('');
+    setWorkerFeedback('Worker koprusu temizlendi.');
+  }
+
+  async function handleMigrateAllToWorker() {
+    if (!workerBaseUrl || !requireAdmin() || huhuSources.length === 0) return;
+
+    setIsMigratingWorker(true);
+    const updates: HuhuBatchUpdateItem[] = [];
+
+    for (const channel of huhuSources) {
+      const fixedUrls = getSourceHuhuFixedUrls(channel);
+      const workerUrls: string[] = [];
+      for (const fixed of fixedUrls) {
+        const parsed = parseAnyHuhuTarget(fixed);
+        if (parsed) {
+          workerUrls.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
+        }
+      }
+      if (workerUrls.length > 0) {
+        updates.push({
+          id: channel.id,
+          urls: [...workerUrls, ...fixedUrls],
+        });
+      }
+    }
+
+    const updatedCount = updates.length > 0 ? await onBatchUpdateSourceUrls(updates) : 0;
+    setIsMigratingWorker(false);
+    setWorkerFeedback(
+      updatedCount > 0
+        ? `✓ ${updatedCount} Huhu kanali kalici TV Worker (.m3u8) adresine gecirildi! LG TV ve tum cihazlarda kool.to engeli olmadan acilir.`
+        : 'Guncellenecek Huhu kanali bulunamadi.',
+    );
+  }
 
   const runRefreshAllHuhuChannels = useCallback(
     async (origin: 'manual' | 'auto') => {
@@ -115,14 +205,12 @@ export function HuhuAutoRefresherPanel({
 
       isRefreshingRef.current = true;
       setIsRefreshingAll(true);
-      setRefreshStatusText(
-        `Huhu kanallari tazeleniyor (0/${huhuSources.length})...`,
-      );
+      setRefreshStatusText(`Huhu kanallari tazeleniyor (0/${huhuSources.length})...`);
 
       const batchUpdates: HuhuBatchUpdateItem[] = [];
       let httpsCount = 0;
       let httpSkippedCount = 0;
-      let usedBridgeCount = 0;
+      let usedVia: 'worker' | 'bridge' | 'cloud' = 'cloud';
 
       for (let i = 0; i < huhuSources.length; i += 1) {
         const channel = huhuSources[i];
@@ -131,6 +219,7 @@ export function HuhuAutoRefresherPanel({
 
         for (const fixedUrl of fixedUrls) {
           const resolved = await resolveHuhuPlayUrl(fixedUrl, {
+            preferWorker: true,
             preferBridge: true,
             allowCloudFallback: true,
             bypassCache: true,
@@ -146,8 +235,10 @@ export function HuhuAutoRefresherPanel({
             } else {
               freshStreamUrls.push(resolved.streamUrl);
               httpsCount += 1;
-              if (resolved.via === 'chrome-bridge') {
-                usedBridgeCount += 1;
+              if (resolved.via === 'cloudflare-worker') {
+                usedVia = 'worker';
+              } else if (resolved.via === 'chrome-bridge' && usedVia !== 'worker') {
+                usedVia = 'bridge';
               }
             }
           }
@@ -157,17 +248,14 @@ export function HuhuAutoRefresherPanel({
         if (freshStreamUrls.length > 0) {
           const currentUrls =
             channel.urls && channel.urls.length > 0 ? channel.urls : [channel.url];
-          const nextUrls = buildZeroInterruptionRefreshedUrls(
-            currentUrls,
-            freshStreamUrls,
-            fixedUrls,
-          );
+          const nextUrls =
+            usedVia === 'worker'
+              ? [...freshStreamUrls, ...fixedUrls]
+              : buildZeroInterruptionRefreshedUrls(currentUrls, freshStreamUrls, fixedUrls);
           batchUpdates.push({ id: channel.id, urls: nextUrls });
         }
 
-        setRefreshStatusText(
-          `Huhu kanallari tazeleniyor (${i + 1}/${huhuSources.length})...`,
-        );
+        setRefreshStatusText(`Huhu kanallari tazeleniyor (${i + 1}/${huhuSources.length})...`);
       }
 
       let updatedCount = 0;
@@ -183,11 +271,15 @@ export function HuhuAutoRefresherPanel({
       setIsRefreshingAll(false);
 
       const viaLabel =
-        usedBridgeCount > 0 ? "Ev IP'si (Chrome Koprusu)" : 'Bulut (/api/huhu)';
+        usedVia === 'worker'
+          ? 'TV Worker Koprusu'
+          : usedVia === 'bridge'
+          ? 'Ev IP Chrome Koprusu'
+          : 'Bulut (/api/huhu)';
 
       if (updatedCount > 0) {
         setRefreshStatusText(
-          `✓ ${updatedCount}/${huhuSources.length} Huhu kanali ${viaLabel} ile kesintisiz tazelendi ve TV'ye senkronlandi.`,
+          `✓ ${updatedCount}/${huhuSources.length} Huhu kanali ${viaLabel} ile guncellendi ve TV ile senkronlandi.`,
         );
       } else if (httpSkippedCount > 0 && httpsCount === 0) {
         setRefreshStatusText(
@@ -200,9 +292,8 @@ export function HuhuAutoRefresherPanel({
     [huhuSources, isLoadingSources, onBatchUpdateSourceUrls],
   );
 
-  // 40 dakikalik otomatik tazeleme zamanlayicisi
   useEffect(() => {
-    if (!autoRefreshEnabled || isSmartTvBrowser() || huhuSources.length === 0) {
+    if (!autoRefreshEnabled || isSmartTvBrowser() || huhuSources.length === 0 || Boolean(workerBaseUrl)) {
       return;
     }
 
@@ -224,7 +315,7 @@ export function HuhuAutoRefresherPanel({
     return () => {
       window.clearInterval(intervalId);
     };
-  }, [autoRefreshEnabled, huhuSources.length, runRefreshAllHuhuChannels]);
+  }, [autoRefreshEnabled, huhuSources.length, runRefreshAllHuhuChannels, workerBaseUrl]);
 
   function handleToggleAutoRefresh() {
     setAutoRefreshEnabled((prev) => {
@@ -240,17 +331,17 @@ export function HuhuAutoRefresherPanel({
 
   async function handleQuickResolveClick() {
     setQuickFeedback('');
-    const canonical = normalizeHuhuPlayUrl(quickPlayInput);
-    if (!canonical) {
+    const target = parseAnyHuhuTarget(quickPlayInput);
+    if (!target) {
       setQuickFeedback(
         'Gecerli bir Huhu linki girin (orn: https://huhu.to/live/play/3295699287).',
       );
       return;
     }
 
-    setQuickPlayInput(canonical);
+    setQuickPlayInput(target.canonicalPlayUrl);
     setIsResolvingQuick(true);
-    const res = await resolveHuhuPlayUrl(canonical, { bypassCache: true });
+    const res = await resolveHuhuPlayUrl(target.canonicalPlayUrl, { bypassCache: true });
     setIsResolvingQuick(false);
 
     if (!res.ok || !res.streamUrl) {
@@ -264,11 +355,16 @@ export function HuhuAutoRefresherPanel({
     }
 
     setResolvedPreviewUrl(res.streamUrl);
-    const modeLabel = res.via === 'chrome-bridge' ? "Ev IP'si" : 'Bulut';
+    const modeLabel =
+      res.via === 'cloudflare-worker'
+        ? 'TV Worker Koprusu (Suresiz + kool.to Engelsiz)'
+        : res.via === 'chrome-bridge'
+        ? 'Ev IP Chrome Koprusu'
+        : 'Bulut';
     setQuickFeedback(
       res.isHttps
         ? `✓ ${modeLabel} ile cozuldu${res.name ? ` (${res.name})` : ''}. Kaydedebilir veya anlik test edebilirsiniz.`
-        : `⚠ Cozuldu fakat Huhu sifresiz HTTP sunucu dondurdu (${res.name || 'HTTP'}). HTTPS sitede baska bir kanal alternatifi secmeniz onerilir.`,
+        : `⚠ Cozuldu fakat Huhu sifresiz HTTP sunucu dondurdu (${res.name || 'HTTP'}). Worker koprusu kurarak HTTP kanallari da HTTPS uzerinden acabilirsiniz.`,
     );
   }
 
@@ -277,14 +373,15 @@ export function HuhuAutoRefresherPanel({
     if (!requireAdmin()) return;
     setQuickFeedback('');
 
-    const canonical = normalizeHuhuPlayUrl(quickPlayInput);
-    if (!canonical) {
+    const target = parseAnyHuhuTarget(quickPlayInput);
+    if (!target) {
       setQuickFeedback(
         'Lutfen sabit Huhu linki girin (orn: https://huhu.to/live/play/3295699287).',
       );
       return;
     }
 
+    const canonical = target.canonicalPlayUrl;
     setIsSavingQuick(true);
     let finalName = quickChannelName.trim();
     let freshStream = resolvedPreviewUrl.trim();
@@ -302,13 +399,17 @@ export function HuhuAutoRefresherPanel({
     }
 
     if (!finalName) {
-      finalName = `Huhu Kanal (${canonical.split('/').pop() || 'Canli'})`;
+      finalName = `Huhu Kanal (${target.channelId || 'Canli'})`;
     }
 
+    const primaryPlayUrl = workerBaseUrl
+      ? buildWorkerPlayUrl(workerBaseUrl, target)
+      : freshStream && /^https:\/\//i.test(freshStream)
+      ? freshStream
+      : canonical;
+
     const urlsToSave =
-      freshStream && /^https:\/\//i.test(freshStream)
-        ? [freshStream, canonical]
-        : [canonical];
+      primaryPlayUrl !== canonical ? [primaryPlayUrl, canonical] : [canonical];
 
     const existingDup = sources.find((s) =>
       getSourceHuhuFixedUrls(s).some((u) => u.toLowerCase() === canonical.toLowerCase()),
@@ -348,7 +449,11 @@ export function HuhuAutoRefresherPanel({
     setQuickPlayInput('');
     setQuickChannelName('');
     setResolvedPreviewUrl('');
-    setQuickFeedback(`✓ "${finalName}" kalici Huhu kanali olarak eklendi!`);
+    setQuickFeedback(
+      workerBaseUrl
+        ? `✓ "${finalName}" kalici TV Worker kanali olarak eklendi (1 saat siniri ve kool.to engeli yok)!`
+        : `✓ "${finalName}" kalici Huhu kanali olarak eklendi!`,
+    );
   }
 
   return (
@@ -362,12 +467,18 @@ export function HuhuAutoRefresherPanel({
           <span>🔄 Huhu Kalici Kanal &amp; Oto-Tazeleyici</span>
           <span
             className={`shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-              isBridgeAvailable
+              workerBaseUrl
+                ? 'border-purple-400/60 bg-purple-500/15 text-purple-200'
+                : isBridgeAvailable
                 ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
                 : 'border-cyan-500/40 bg-cyan-500/10 text-cyan-200'
             }`}
           >
-            {isBridgeAvailable ? '🟢 Ev IP Koprusu' : '☁️ Bulut (/api/huhu)'}
+            {workerBaseUrl
+              ? '🟣 TV Worker Aktif'
+              : isBridgeAvailable
+              ? '🟢 Ev IP Koprusu'
+              : '☁️ Bulut (/api/huhu)'}
           </span>
         </button>
 
@@ -383,78 +494,129 @@ export function HuhuAutoRefresherPanel({
       {!isOpen && huhuSources.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-xs">
           <span className="text-zinc-400">
-            {huhuSources.length} sabit Huhu kanali •{' '}
-            {autoRefreshEnabled ? `Oto-tazeleme acik (${minutesUntilNext} dk)` : 'Manuel tazeleme'}
+            {huhuSources.length} Huhu kanali •{' '}
+            {workerBaseUrl
+              ? 'TV Worker uzerinden otomatik yenileniyor'
+              : autoRefreshEnabled
+              ? `Oto-tazeleme acik (${minutesUntilNext} dk)`
+              : 'Manuel tazeleme'}
           </span>
-          <button
-            type="button"
-            disabled={isRefreshingAll || isLoadingSources}
-            onClick={() => void runRefreshAllHuhuChannels('manual')}
-            className="rounded border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25 disabled:opacity-50"
-          >
-            {isRefreshingAll ? 'Tazeleniyor...' : '⚡ Simdi Tazele'}
-          </button>
+          {!workerBaseUrl && (
+            <button
+              type="button"
+              disabled={isRefreshingAll || isLoadingSources}
+              onClick={() => void runRefreshAllHuhuChannels('manual')}
+              className="rounded border border-emerald-500/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25 disabled:opacity-50"
+            >
+              {isRefreshingAll ? 'Tazeleniyor...' : '⚡ Simdi Tazele'}
+            </button>
+          )}
         </div>
       )}
 
       {isOpen && (
         <div className="space-y-3 border-t border-zinc-800/90 pt-3 text-xs">
-          <p className="leading-relaxed text-zinc-300">
-            {isBridgeAvailable ? (
-              <>
-                <strong className="text-emerald-300">Ev Agi Chrome Koprusu bagli:</strong> Huhu
-                tokenlari kendi modem IP&apos;nizle uretilir ve 40 dakikada bir TV&apos;deki yayini
-                kesmeden arka planda tazelenir.
-              </>
-            ) : (
-              <>
-                <strong className="text-cyan-300">Bulut Cozucu aktif:</strong> IP kilitsiz Huhu
-                kanallari PC kapaliyken bile dogrudan TV&apos;de acilir.{' '}
-                <code className="text-zinc-400">/sunshine/</code> gibi ev IP&apos;si isteyen
-                kanallar icin PC&apos;de Chrome Koprusu eklentisini acip tazeleyebilirsiniz.
-              </>
-            )}
-          </p>
+          <div className="space-y-2 rounded-lg border border-purple-500/35 bg-black/75 p-2.5">
+            <p className="font-semibold text-purple-200">
+              📺 LG TV &amp; Tum Cihazlar Icin Cloudflare Worker Koprusu (kool.to Engel Cozucu)
+            </p>
+            <p className="text-[11px] leading-relaxed text-zinc-400">
+              LG TV tarayicisinda eklenti olmadigi icin <code className="text-zinc-300">/sunshine/</code>{' '}
+              yayinlarindaki <em>&quot;Want to continue watching? www.kool.to&quot;</em> ekranini ve
+              1 saat sinirini kalici olarak kaldirir; Vercel kotasini hic harcamaz.
+            </p>
 
-          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-black/70 p-2.5">
-            <button
-              type="button"
-              disabled={isRefreshingAll || isLoadingSources || huhuSources.length === 0}
-              onClick={() => void runRefreshAllHuhuChannels('manual')}
-              className="rounded-md bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {isRefreshingAll
-                ? 'Tazeleniyor...'
-                : isBridgeAvailable
-                ? `⚡ Simdi Ev IP'siyle Tazele (${huhuSources.length})`
-                : `⚡ Simdi Buluttan Tazele (${huhuSources.length})`}
-            </button>
-
-            {!isSmartTvBrowser() && (
+            <div className="flex flex-wrap gap-1.5">
+              <input
+                value={workerInput}
+                onChange={(event) => {
+                  setWorkerInput(event.target.value);
+                  if (workerFeedback) setWorkerFeedback('');
+                }}
+                placeholder="https://izle-huhu.kullanici.workers.dev"
+                disabled={isTestingWorker || isMigratingWorker}
+                className="min-w-[190px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none transition focus:border-purple-400"
+              />
               <button
                 type="button"
-                onClick={handleToggleAutoRefresh}
-                className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
-                  autoRefreshEnabled
-                    ? 'border-emerald-400/70 bg-emerald-500/15 text-emerald-200'
-                    : 'border-zinc-700 text-zinc-300 hover:border-zinc-500'
-                }`}
-                title="Bu sekme acikken her 40 dakikada bir taze 1 saatlik link uretip TV'deki yayini kesmeden yedek sirasini gunceller"
+                disabled={isTestingWorker || isMigratingWorker}
+                onClick={() => void handleSaveAndTestWorker()}
+                className="rounded bg-purple-400 px-2.5 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-purple-300 disabled:opacity-50"
               >
-                Oto-Tazele (40 dk): {autoRefreshEnabled ? `Acik (${minutesUntilNext} dk)` : 'Kapali'}
+                {isTestingWorker ? 'Test Ediliyor...' : 'Test Et & Kaydet'}
+              </button>
+              {workerBaseUrl && (
+                <button
+                  type="button"
+                  disabled={isTestingWorker || isMigratingWorker}
+                  onClick={handleClearWorker}
+                  className="rounded border border-zinc-700 px-2 py-1.5 text-xs text-zinc-300 transition hover:border-rose-400 hover:text-rose-200"
+                >
+                  Kaldir
+                </button>
+              )}
+            </div>
+
+            {workerBaseUrl && nonWorkerHuhuCount > 0 && (
+              <button
+                type="button"
+                disabled={isMigratingWorker}
+                onClick={() => void handleMigrateAllToWorker()}
+                className="w-full rounded border border-purple-400/60 bg-purple-500/15 px-2.5 py-1.5 text-xs font-semibold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25 disabled:opacity-50"
+              >
+                {isMigratingWorker
+                  ? 'Kanallar Geciriliyor...'
+                  : `⚡ Kayitli ${nonWorkerHuhuCount} Huhu Kanalini TV Worker Koprusune Gecir`}
               </button>
             )}
 
-            {lastRefreshedAt && (
-              <span className="ml-auto text-[11px] text-zinc-400">
-                Son:{' '}
-                {new Date(lastRefreshedAt).toLocaleTimeString('tr-TR', {
-                  hour: '2-digit',
-                  minute: '2-digit',
-                })}
-              </span>
+            {workerFeedback && (
+              <p className="text-[11px] leading-snug text-purple-200">{workerFeedback}</p>
             )}
           </div>
+
+          {!workerBaseUrl && (
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-black/70 p-2.5">
+              <button
+                type="button"
+                disabled={isRefreshingAll || isLoadingSources || huhuSources.length === 0}
+                onClick={() => void runRefreshAllHuhuChannels('manual')}
+                className="rounded-md bg-emerald-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isRefreshingAll
+                  ? 'Tazeleniyor...'
+                  : isBridgeAvailable
+                  ? `⚡ Simdi Ev IP'siyle Tazele (${huhuSources.length})`
+                  : `⚡ Simdi Buluttan Tazele (${huhuSources.length})`}
+              </button>
+
+              {!isSmartTvBrowser() && (
+                <button
+                  type="button"
+                  onClick={handleToggleAutoRefresh}
+                  className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition ${
+                    autoRefreshEnabled
+                      ? 'border-emerald-400/70 bg-emerald-500/15 text-emerald-200'
+                      : 'border-zinc-700 text-zinc-300 hover:border-zinc-500'
+                  }`}
+                  title="Bu sekme acikken her 40 dakikada bir taze 1 saatlik link uretip TV'deki yayini kesmeden yedek sirasini gunceller"
+                >
+                  Oto-Tazele (40 dk):{' '}
+                  {autoRefreshEnabled ? `Acik (${minutesUntilNext} dk)` : 'Kapali'}
+                </button>
+              )}
+
+              {lastRefreshedAt && (
+                <span className="ml-auto text-[11px] text-zinc-400">
+                  Son:{' '}
+                  {new Date(lastRefreshedAt).toLocaleTimeString('tr-TR', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </div>
+          )}
 
           {refreshStatusText && (
             <p className="rounded border border-emerald-500/30 bg-black/80 px-2.5 py-1.5 text-[11px] text-emerald-200">
@@ -527,9 +689,10 @@ export function HuhuAutoRefresherPanel({
                   type="button"
                   onClick={() => {
                     const canonical = normalizeHuhuPlayUrl(quickPlayInput);
-                    const urls = canonical
-                      ? [resolvedPreviewUrl, canonical]
-                      : [resolvedPreviewUrl];
+                    const urls =
+                      canonical && canonical !== resolvedPreviewUrl
+                        ? [resolvedPreviewUrl, canonical]
+                        : [resolvedPreviewUrl];
                     onTestInstantStream(urls, quickChannelName.trim() || 'Huhu Test');
                   }}
                   className="rounded border border-amber-400/60 bg-amber-400/15 px-2.5 py-1.5 text-xs font-semibold text-amber-200 transition hover:border-amber-300"

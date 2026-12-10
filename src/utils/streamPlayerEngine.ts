@@ -6,7 +6,17 @@ import {
   isMpegTsUrl,
   isStaticDirectMediaUrl,
 } from './streamHelpers';
-import { isHuhuPlayUrl, resolveHuhuPlayUrl, type HuhuResolveVia } from './huhuHelpers';
+import {
+  buildWorkerStreamProxyUrl,
+  getHuhuWorkerBaseUrl,
+  isChromeHuhuBridgeAvailable,
+  isHuhuPlayUrl,
+  isSunshineStreamUrl,
+  parseWorkerBackedHuhuUrl,
+  registerStreamHostWithChromeBridge,
+  resolveHuhuPlayUrl,
+  type HuhuResolveVia,
+} from './huhuHelpers';
 import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
@@ -463,8 +473,31 @@ export function attachStreamToVideo(
   };
 
   const isHuhuFixedSource = isHuhuPlayUrl(url);
-  let activeStreamUrl = url;
-  let huhuResolvedVia: HuhuResolveVia | null = null;
+  const isWorkerBackedHuhu = Boolean(parseWorkerBackedHuhuUrl(url));
+  const prepareDirectSunshineUrl = (candidateUrl: string): {
+    finalUrl: string;
+    via: HuhuResolveVia | null;
+  } => {
+    if (!isSunshineStreamUrl(candidateUrl)) {
+      return { finalUrl: candidateUrl, via: isWorkerBackedHuhu ? 'cloudflare-worker' : null };
+    }
+    if (isChromeHuhuBridgeAvailable()) {
+      registerStreamHostWithChromeBridge(candidateUrl, 'huhu.to');
+      return { finalUrl: candidateUrl, via: 'chrome-bridge' };
+    }
+    const workerBase = getHuhuWorkerBaseUrl();
+    if (workerBase) {
+      return {
+        finalUrl: buildWorkerStreamProxyUrl(workerBase, candidateUrl, 'huhu.to'),
+        via: 'cloudflare-worker',
+      };
+    }
+    return { finalUrl: candidateUrl, via: null };
+  };
+
+  const initialPrepared = prepareDirectSunshineUrl(url);
+  let activeStreamUrl = initialPrepared.finalUrl;
+  let huhuResolvedVia: HuhuResolveVia | null = initialPrepared.via;
   let huhuPreRefreshTimerId: number | null = null;
 
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
@@ -477,10 +510,11 @@ export function attachStreamToVideo(
   };
 
   const formatEngineDisplay = (base: string): string => {
-    if (!isHuhuFixedSource) return base;
+    if (huhuResolvedVia === 'cloudflare-worker') return `${base} • Huhu TV Worker`;
     if (huhuResolvedVia === 'chrome-bridge') return `${base} • Huhu Ev Koprusu`;
     if (huhuResolvedVia === 'vercel-api') return `${base} • Huhu Bulut`;
-    return `${base} • Huhu`;
+    if (isHuhuFixedSource || isWorkerBackedHuhu) return `${base} • Huhu`;
+    return base;
   };
 
   let engineOrder: EngineKind[] = computeEngineOrderForUrl(activeStreamUrl);
@@ -731,8 +765,9 @@ export function attachStreamToVideo(
               );
               return;
             }
-            activeStreamUrl = fresh.streamUrl;
-            huhuResolvedVia = fresh.via;
+            const preparedFresh = prepareDirectSunshineUrl(fresh.streamUrl);
+            activeStreamUrl = preparedFresh.finalUrl;
+            huhuResolvedVia = preparedFresh.via ?? fresh.via;
             engineOrder = computeEngineOrderForUrl(activeStreamUrl, fresh.format);
             currentStepIndex = 0;
             nextKind = engineOrder[0];
@@ -1262,8 +1297,9 @@ export function attachStreamToVideo(
         return;
       }
 
-      activeStreamUrl = resolved.streamUrl;
-      huhuResolvedVia = resolved.via;
+      const preparedResolved = prepareDirectSunshineUrl(resolved.streamUrl);
+      activeStreamUrl = preparedResolved.finalUrl;
+      huhuResolvedVia = preparedResolved.via ?? resolved.via;
       engineOrder = computeEngineOrderForUrl(activeStreamUrl, resolved.format);
       currentStepIndex = 0;
 

@@ -1,4 +1,4 @@
-import { isHuhuPlayUrl, normalizeHuhuPlayUrl } from './huhuHelpers';
+import { isHuhuPlayUrl, parseHuhuPlayTarget } from './huhuHelpers';
 import type {
   SourceCategory,
   StoredSourceCategory,
@@ -71,8 +71,8 @@ export function isValidUrl(url: string): boolean {
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
-  const canonicalHuhu = normalizeHuhuPlayUrl(trimmed);
-  if (canonicalHuhu) return canonicalHuhu;
+  const directHuhu = parseHuhuPlayTarget(trimmed);
+  if (directHuhu) return directHuhu.canonicalPlayUrl;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   return `https://${trimmed}`;
 }
