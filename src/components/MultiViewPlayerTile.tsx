@@ -6,7 +6,13 @@ import {
   isVideoInPip,
   toggleVideoPip,
 } from '../utils/pipHelpers';
-import { getSourceVariantShortLabel, isDirectMediaUrl } from '../utils/streamHelpers';
+import {
+  formatResolution,
+  getResolutionTierLabel,
+  getSourceVariantShortLabel,
+  isDirectMediaUrl,
+  readDecodedFrameCount,
+} from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
   EMPTY_LIVE_EDGE_STATE,
@@ -65,6 +71,13 @@ export function MultiViewPlayerTile({
   const [isTilePipActive, setIsTilePipActive] = useState(false);
   const [qualityState, setQualityState] = useState<QualityStateSnapshot>(EMPTY_QUALITY_STATE);
   const [liveEdgeState, setLiveEdgeState] = useState<LiveEdgeStateSnapshot>(EMPTY_LIVE_EDGE_STATE);
+  const [tileResolution, setTileResolution] = useState('-');
+  const [tileQualityTier, setTileQualityTier] = useState('');
+  const [tileFps, setTileFps] = useState('-');
+  const [tileNumericFps, setTileNumericFps] = useState<number | null>(null);
+  const [showTileInfoOsd, setShowTileInfoOsd] = useState(false);
+  const tileInfoTimerRef = useRef<number | null>(null);
+  const lastTileResRef = useRef('');
 
   const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
@@ -215,6 +228,119 @@ export function MultiViewPlayerTile({
       controllerRef.current = null;
     };
   }, [source?.id, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, tryAdvanceBackupOrFail]);
+
+  const triggerTileStartupInfo = useCallback((durationMs = 5500) => {
+    if (tileInfoTimerRef.current !== null) {
+      window.clearTimeout(tileInfoTimerRef.current);
+    }
+    setShowTileInfoOsd(true);
+    tileInfoTimerRef.current = window.setTimeout(() => {
+      setShowTileInfoOsd(false);
+      tileInfoTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (tileInfoTimerRef.current !== null) {
+        window.clearTimeout(tileInfoTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    lastTileResRef.current = '';
+    setTileResolution('-');
+    setTileQualityTier('');
+    setTileFps('-');
+    setTileNumericFps(null);
+    setShowTileInfoOsd(false);
+    if (tileInfoTimerRef.current !== null) {
+      window.clearTimeout(tileInfoTimerRef.current);
+      tileInfoTimerRef.current = null;
+    }
+
+    if (!video || !source || !activeUrl || playbackMode !== 'video') {
+      return;
+    }
+
+    let lastFrames = readDecodedFrameCount(video);
+    let lastTs = performance.now();
+    let warm1: number | null = null;
+    let warm2: number | null = null;
+
+    const clearWarm = () => {
+      if (warm1 !== null) {
+        window.clearTimeout(warm1);
+        warm1 = null;
+      }
+      if (warm2 !== null) {
+        window.clearTimeout(warm2);
+        warm2 = null;
+      }
+    };
+
+    const syncRes = (announce: boolean) => {
+      const nextRes = formatResolution(video.videoWidth, video.videoHeight);
+      setTileResolution(nextRes);
+      setTileQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
+      if (announce && nextRes !== '-' && nextRes !== lastTileResRef.current) {
+        lastTileResRef.current = nextRes;
+        triggerTileStartupInfo(5500);
+      }
+    };
+
+    const measureTileFps = () => {
+      if (video.paused || video.ended) return;
+      const now = performance.now();
+      const cur = readDecodedFrameCount(video);
+      if (cur !== null && lastFrames !== null) {
+        const elapsed = now - lastTs;
+        if (elapsed >= 450) {
+          const fps = (cur - lastFrames) / (elapsed / 1000);
+          if (Number.isFinite(fps) && fps >= 0) {
+            setTileFps(`${fps.toFixed(1)} FPS`);
+            setTileNumericFps(fps);
+          }
+          lastFrames = cur;
+          lastTs = now;
+        }
+      }
+    };
+
+    const onMeta = () => syncRes(false);
+    const onResize = () => syncRes(true);
+    const onPlaying = () => {
+      syncRes(true);
+      triggerTileStartupInfo(5500);
+      clearWarm();
+      lastFrames = readDecodedFrameCount(video);
+      lastTs = performance.now();
+      warm1 = window.setTimeout(() => {
+        warm1 = null;
+        measureTileFps();
+      }, 650);
+      warm2 = window.setTimeout(() => {
+        warm2 = null;
+        measureTileFps();
+      }, 1450);
+    };
+
+    video.addEventListener('loadedmetadata', onMeta);
+    video.addEventListener('resize', onResize);
+    video.addEventListener('playing', onPlaying);
+
+    const intervalId = window.setInterval(measureTileFps, 2000);
+
+    return () => {
+      clearWarm();
+      window.clearInterval(intervalId);
+      video.removeEventListener('loadedmetadata', onMeta);
+      video.removeEventListener('resize', onResize);
+      video.removeEventListener('playing', onPlaying);
+    };
+  }, [source, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, triggerTileStartupInfo]);
 
   useEffect(() => {
     if (!source || !activeUrl || playbackMode !== 'iframe') {
@@ -426,10 +552,32 @@ export function MultiViewPlayerTile({
       </div>
 
       <div
-        className={`w-full overflow-hidden rounded bg-black ${
+        className={`relative w-full overflow-hidden rounded bg-black ${
           compact ? 'min-h-0 flex-1' : 'aspect-video'
         }`}
       >
+        {playbackMode === 'video' && showTileInfoOsd && tileState !== 'failed' && (
+          <div className="pointer-events-none absolute left-2 top-2 z-20 flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-700/85 bg-black/80 px-2.5 py-1 text-[11px] shadow-lg backdrop-blur-sm">
+            {tileQualityTier && (
+              <span className="rounded border border-cyan-400/50 bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                {tileQualityTier}
+              </span>
+            )}
+            <span className="font-semibold text-white">
+              {tileResolution !== '-' ? tileResolution : 'Okunuyor...'}
+            </span>
+            <span className="text-zinc-500">•</span>
+            <span
+              className={
+                tileNumericFps !== null && tileNumericFps >= 45
+                  ? 'font-semibold text-emerald-300'
+                  : 'text-zinc-300'
+              }
+            >
+              {tileFps !== '-' ? tileFps : 'FPS...'}
+            </span>
+          </div>
+        )}
         {!source || !activeUrl ? (
           <div className="flex h-full items-center justify-center text-xs text-zinc-500">
             Kaynak secin

@@ -7,6 +7,7 @@ import type {
 
 export const STORAGE_KEY = 'stream-hub-sources-v1';
 export const PLAYER_MODE_STORAGE_KEY = 'stream-hub-player-mode-v2';
+export const STREAM_INFO_OSD_MODE_KEY = 'stream-hub-info-osd-mode-v1';
 export const LEGACY_FILM_PREFIX = '[FILM] ';
 export const MUSIC_CATEGORY_PREFIX = '[MUZIK] ';
 export const HIDDEN_CATEGORY_PREFIX = '[GIZLI] ';
@@ -19,6 +20,7 @@ export const LEFT_PANEL_OPEN_DELAY_MS = 70;
 export const LEFT_PANEL_CLOSE_DELAY_MS = 320;
 
 export type PlayerModeOverride = 'auto' | 'video' | 'iframe';
+export type StreamInfoOsdMode = 'startup' | 'always' | 'off';
 
 const KNOWN_EMBED_HOST_PATTERNS = [
   /(^|\.)youtube\.com$/i,
@@ -374,6 +376,40 @@ export function formatDateTime(value: string): string {
 export function formatResolution(width: number, height: number): string {
   if (!width || !height) return '-';
   return `${width}x${height}`;
+}
+
+export function getResolutionTierLabel(width: number, height: number): string {
+  if (!width || !height) return '';
+  const maxDim = Math.max(width, height);
+  const minDim = Math.min(width, height);
+  if (minDim >= 2160 || maxDim >= 3840) return '4K UHD';
+  if (minDim >= 1440 || maxDim >= 2560) return '2K QHD';
+  if (minDim >= 1080 || maxDim >= 1920) return '1080p FHD';
+  if (minDim >= 720 || maxDim >= 1280) return '720p HD';
+  if (minDim >= 540) return '576p SD';
+  return 'SD';
+}
+
+export function getStreamInfoOsdMode(): StreamInfoOsdMode {
+  if (typeof window === 'undefined') return 'startup';
+  try {
+    const raw = localStorage.getItem(STREAM_INFO_OSD_MODE_KEY);
+    if (raw === 'startup' || raw === 'always' || raw === 'off') {
+      return raw;
+    }
+    return 'startup';
+  } catch {
+    return 'startup';
+  }
+}
+
+export function setStreamInfoOsdMode(mode: StreamInfoOsdMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(STREAM_INFO_OSD_MODE_KEY, mode);
+  } catch {
+    // Ignore storage quota errors.
+  }
 }
 
 export function readDecodedFrameCount(video: HTMLVideoElement): number | null {
