@@ -887,7 +887,7 @@ export function attachStreamToVideo(
 
           const huhuIpHint =
             isHuhuFixedSource && huhuResolvedVia === 'vercel-api' && !hasMediaLoaded
-              ? 'Huhu alt sunucusu (/sunshine/) ev modemi IP eslesmesi istiyor olabilir. PC Chrome Koprusu ile "Simdi Ev IP'siyle Tazele" butonunu kullanin.'
+              ? 'Huhu alt sunucusu (/sunshine/) ev modemi IP eslesmesi istiyor olabilir. PC Chrome Koprusu ile "Simdi Ev IP\'siyle Tazele" butonunu kullanin.'
               : 'HLS oynatici bu yayini acamadi. Yayini Yenile butonunu veya sonraki kaynagi deneyin.';
 
           scheduleAutoReconnect(
