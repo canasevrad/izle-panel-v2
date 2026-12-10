@@ -83,6 +83,7 @@ export default function App() {
   const [activeSourceId, setActiveSourceId] = useState('');
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<'channels' | 'remote' | 'manage'>('channels');
   const [leftPanelMode, setLeftPanelMode] = useState<LeftPanelMode>('open');
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
   const [selectedCategoryFilter, setSelectedCategoryFilter] = useState<CategoryFilter>('sports');
@@ -110,6 +111,12 @@ export default function App() {
   const [initialPairCodeFromUrl, setInitialPairCodeFromUrl] = useState<string>(() =>
     readUrlPairingCode(),
   );
+
+  useEffect(() => {
+    if (initialPairCodeFromUrl && authUserEmail) {
+      setSidebarTab('manage');
+    }
+  }, [initialPairCodeFromUrl, authUserEmail]);
   const [viewerEmails, setViewerEmails] = useState<string[]>([]);
   const [isLoadingViewers, setIsLoadingViewers] = useState(false);
   const [accessLogs, setAccessLogs] = useState<AccessLogRecord[]>([]);
@@ -301,6 +308,7 @@ export default function App() {
   const openLeftPanel = useCallback(() => {
     clearLeftPanelOpenTimer();
     clearLeftPanelCloseTimer();
+    setSidebarTab('channels');
     setIsLeftPanelOpen(true);
   }, [clearLeftPanelCloseTimer, clearLeftPanelOpenTimer]);
 
@@ -2101,10 +2109,10 @@ export default function App() {
         />
       )}
       <main
-        className="mx-auto w-full max-w-7xl space-y-5 px-4 py-4 lg:grid lg:h-full lg:min-h-0 lg:grid-rows-[minmax(0,1fr)] lg:gap-5 lg:space-y-0 lg:px-6 lg:py-4 lg:transition-[grid-template-columns] lg:duration-300"
+        className="mx-auto w-full max-w-[1600px] space-y-4 px-3 py-3 lg:grid lg:h-full lg:min-h-0 lg:grid-rows-[minmax(0,1fr)] lg:gap-4 lg:space-y-0 lg:px-4 lg:py-3 lg:transition-[grid-template-columns] lg:duration-300"
         style={{
           gridTemplateColumns: isLeftPanelOpen
-            ? 'minmax(340px,430px) minmax(0,1fr)'
+            ? 'minmax(320px,390px) minmax(0,1fr)'
             : '0px minmax(0,1fr)',
         }}
       >
@@ -2116,28 +2124,29 @@ export default function App() {
           onMouseLeave={scheduleLeftPanelClose}
         >
           <section
-            className={`space-y-3 transition-all duration-300 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pb-8 lg:pr-2 ${
+            className={`space-y-2.5 transition-all duration-300 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pb-6 lg:pr-1.5 ${
               isLeftPanelOpen
                 ? 'translate-x-0 opacity-100'
                 : 'pointer-events-none -translate-x-3 opacity-0'
             }`}
           >
-            <div className="rounded-xl border border-zinc-800/80 bg-zinc-900/50 px-3.5 py-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-cyan-300">
-                  İzle Panel
-                </p>
-                <div className="flex items-center gap-2">
+            {/* Kompakt Tek Satir Ust Baslik */}
+            <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/60 px-3 py-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="text-xs font-bold uppercase tracking-[0.18em] text-cyan-300">
+                    İzle Panel
+                  </span>
                   {storageMode === 'cloud' && authUserEmail && (
                     <span
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium ${
                         realtimeStatus === 'connected'
                           ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
                           : realtimeStatus === 'connecting'
                           ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
                           : 'border-zinc-700 bg-zinc-800/80 text-zinc-400'
                       }`}
-                      title="Degisiklikler sayfayi yenilemeden (F5 yapmadan) tum cihazlara anlik yansir"
+                      title="Canli bulut senkronizasyonu durumu"
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
@@ -2149,173 +2158,259 @@ export default function App() {
                         }`}
                       />
                       {realtimeStatus === 'connected'
-                        ? 'Canli Senkron'
+                        ? 'Canli'
                         : realtimeStatus === 'connecting'
-                        ? 'Baglaniyor...'
-                        : 'Oto Senkron'}
+                        ? 'Senkron...'
+                        : 'Bulut'}
                     </span>
                   )}
-                  <span className="text-[11px] text-zinc-500">
-                    {storageMode === 'cloud' ? 'Bulut' : 'Lokal'}
-                  </span>
+                </div>
+
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {authUserEmail && (
+                    <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                      {isAdmin ? 'Admin' : 'Izleyici'}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={closeLeftPanel}
+                    className="rounded-md border border-zinc-800 bg-zinc-950 px-2 py-0.5 text-xs text-zinc-400 transition hover:border-zinc-600 hover:text-white"
+                    title="Sol paneli gizle"
+                  >
+                    ◀
+                  </button>
                 </div>
               </div>
-              <h1 className="mt-1 text-lg font-semibold tracking-tight text-zinc-100">
-                Kaynak Yonetimi ve Hizli Gecis
-              </h1>
-              {isViewerOnlyMode && (
-                <p className="mt-0.5 text-xs text-zinc-400">
-                  Kategori secip kanallari ac, kumandadan hizli gecis yap.
-                </p>
-              )}
+
               {syncBanner && (
-                <p className="mt-2 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2.5 py-1 text-xs font-medium text-cyan-200">
+                <p className="mt-1.5 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-[11px] font-medium text-cyan-200">
                   ↻ {syncBanner}
                 </p>
               )}
             </div>
 
-            <AuthPanel
-              storageMode={storageMode}
-              hasCloudConfigured={hasCloudConfigured}
-              adminEmail={ADMIN_EMAIL}
-              authUserEmail={authUserEmail}
-              isAdmin={isAdmin}
-              isViewerOnlyMode={isViewerOnlyMode}
-              tvPairingReceiver={tvPairingReceiver}
-              initialPairCodeFromUrl={initialPairCodeFromUrl}
-              onClearUrlPairCode={handleClearUrlPairCode}
-              onLoginSuccess={handleLoginSuccess}
-              onLogout={handleLogout}
-            />
-
-            {isAdmin && storageMode === 'cloud' && (
-              <AdminAccessPanels
+            {/* Giris Yapilmamissa Dogrudan Giris / TV Kodu Kartini Goster */}
+            {!canViewContent && (
+              <AuthPanel
+                storageMode={storageMode}
+                hasCloudConfigured={hasCloudConfigured}
                 adminEmail={ADMIN_EMAIL}
                 authUserEmail={authUserEmail}
-                viewerEmails={viewerEmails}
-                isLoadingViewers={isLoadingViewers}
-                accessLogs={accessLogs}
-                isLoadingAccessLogs={isLoadingAccessLogs}
-                accessLogsError={accessLogsError}
-                requireAdmin={requireAdmin}
-                onReloadViewers={loadViewerEmails}
-                onReloadAccessLogs={loadAccessLogs}
-                onStatusMessage={handleStatusMessage}
+                isAdmin={isAdmin}
+                isViewerOnlyMode={isViewerOnlyMode}
+                tvPairingReceiver={tvPairingReceiver}
+                initialPairCodeFromUrl={initialPairCodeFromUrl}
+                onClearUrlPairCode={handleClearUrlPairCode}
+                onLoginSuccess={handleLoginSuccess}
+                onLogout={handleLogout}
               />
             )}
 
-            {isAdmin && (
-              <SourceManagementPanels
-                sources={sources}
-                isLoadingSources={isLoadingSources}
-                canViewContent={canViewContent}
-                storageMode={storageMode}
-                supportsCloudOrdering={supportsCloudOrdering}
-                requireAdmin={requireAdmin}
-                onSourceAdded={handleSourceAdded}
-                onAppendUrlsToSource={handleAppendUrlsToSource}
-                onStatusMessage={handleStatusMessage}
-              />
-            )}
-
-            {isAdmin && (
-              <HuhuAutoRefresherPanel
-                sources={sources}
-                isLoadingSources={isLoadingSources}
-                storageMode={storageMode}
-                supportsCloudOrdering={supportsCloudOrdering}
-                requireAdmin={requireAdmin}
-                onSourceAdded={handleSourceAdded}
-                onBatchUpdateSourceUrls={handleBatchUpdateHuhuUrls}
-                onTestInstantStream={(urls, title) => {
-                  launchInstantStream(urls, title, 'video', 0);
-                }}
-                onStatusMessage={handleStatusMessage}
-              />
-            )}
-
+            {/* Giris Yapilmissa 3 Sekmeli Temiz Navigasyon: Kanallar | Kumanda | Yonetim/Hesap */}
             {canViewContent && (
-              <TvRemoteControlPanel
-                storageMode={storageMode}
-                isTvMode={isTvMode}
-                isTvReceiver={isTvReceiver}
-                onToggleTvReceiver={toggleTvReceiverMode}
-                thisDeviceName={thisDeviceName}
-                remoteReceivers={remoteReceivers}
-                selectedTargetId={selectedTargetId}
-                onSelectTargetId={setSelectedTargetId}
-                activeTargetReceiver={activeTargetReceiver}
-                castStatusNotice={castStatusNotice}
-                localActiveSource={activeSource}
-                localActiveVariantIndex={safeActiveVariantIndex}
-                onCastSourceToTv={castSourceToTv}
-                onCastInstantUrlsToTv={castInstantUrlsToTv}
-                onPlayInstantUrlsLocally={({ urls, title, playerMode }) => {
-                  launchInstantStream(urls, title ?? '', playerMode ?? 'auto', 0);
-                }}
-                onSendTvCommand={sendTvCommand}
-              />
+              <div className="grid grid-cols-3 gap-1 rounded-xl border border-zinc-800/90 bg-zinc-950/90 p-1">
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('channels')}
+                  className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+                    sidebarTab === 'channels'
+                      ? 'bg-cyan-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-300 hover:bg-zinc-900 hover:text-white'
+                  }`}
+                >
+                  <span>📺 Kanallar</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('remote')}
+                  className={`relative flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+                    sidebarTab === 'remote'
+                      ? 'bg-cyan-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-300 hover:bg-zinc-900 hover:text-white'
+                  }`}
+                >
+                  <span>📱 Kumanda</span>
+                  {(canCastToTv || isTvReceiver) && (
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        sidebarTab === 'remote' ? 'bg-zinc-950' : 'bg-emerald-400'
+                      }`}
+                    />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSidebarTab('manage')}
+                  className={`relative flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition ${
+                    sidebarTab === 'manage'
+                      ? 'bg-cyan-500 text-zinc-950 shadow-sm'
+                      : 'text-zinc-300 hover:bg-zinc-900 hover:text-white'
+                  }`}
+                >
+                  <span>{isAdmin ? '⚙️ Yonetim' : '👤 Hesap'}</span>
+                  {initialPairCodeFromUrl && (
+                    <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
+                  )}
+                </button>
+              </div>
             )}
 
-            <SourceListPanel
-              allSources={sources}
-              accessibleSourcesCount={accessibleSources.length}
-              disabledSourcesCount={disabledSourcesCount}
-              visibleSources={visibleSources}
-              activeSourceId={activeSourceId}
-              activeVariantIndex={safeActiveVariantIndex}
-              isAdmin={isAdmin}
-              canViewContent={canViewContent}
-              isLoadingSources={isLoadingSources}
-              storageMode={storageMode}
-              supportsCloudOrdering={supportsCloudOrdering}
-              showSourceList={showSourceList}
-              onToggleShowSourceList={() => setShowSourceList((prev) => !prev)}
-              isTvMode={isTvMode}
-              onToggleTvMode={toggleTvMode}
-              selectedCategoryFilter={selectedCategoryFilter}
-              onSelectCategoryFilter={setSelectedCategoryFilter}
-              statusFilter={statusFilter}
-              onSelectStatusFilter={setStatusFilter}
-              searchQuery={searchQuery}
-              onChangeSearchQuery={setSearchQuery}
-              favoriteIds={favoriteIds}
-              favoritesCount={favoritesCount}
-              onToggleFavorite={handleToggleFavorite}
-              tvCategoryOptions={tvCategoryOptions}
-              tvFocusArea={tvFocusArea}
-              tvCategoryIndex={tvCategoryIndex}
-              focusedSourceId={focusedSourceId}
-              onTvFocusCategory={(index) => {
-                setTvCategoryIndex(index);
-                setTvFocusArea('categories');
-              }}
-              onTvFocusSource={(sourceId) => {
-                setFocusedSourceId(sourceId);
-                setTvFocusArea('sources');
-              }}
-              sourceHealthById={sourceHealthById}
-              healthSummary={healthSummary}
-              autoHealthCheckEnabled={autoHealthCheckEnabled}
-              onToggleAutoHealthCheck={() => setAutoHealthCheckEnabled((prev) => !prev)}
-              isHealthScanRunning={isHealthScanRunning}
-              healthScanMessage={healthScanMessage}
-              onRunManualHealthScan={() => void runSourceHealthScan('manual')}
-              onApplyAlphabeticalSort={() => void applyAlphabeticalSort()}
-              canCastToTv={canCastToTv}
-              tvActiveSourceId={activeTargetReceiver?.activeSourceId ?? ''}
-              tvActiveVariantIndex={activeTargetReceiver?.activeVariantIndex ?? 0}
-              onCastSourceToTv={castSourceToTv}
-              onSelectSource={selectSource}
-              onSelectSourceVariant={handleSelectSourceVariant}
-              onReorderPreview={handleReorderPreview}
-              onReorderDrop={handleReorderDrop}
-              onToggleSourceEnabled={handleToggleSourceEnabled}
-              onUpdateSource={handleUpdateSource}
-              onMergeSourceIntoTarget={handleMergeSourceIntoTarget}
-              onRemoveSource={handleRemoveSource}
-            />
+            {/* SEKME 1: KANALLAR (Varsayilan Acik) */}
+            <div className={!canViewContent || sidebarTab === 'channels' ? 'block' : 'hidden'}>
+              <SourceListPanel
+                allSources={sources}
+                accessibleSourcesCount={accessibleSources.length}
+                disabledSourcesCount={disabledSourcesCount}
+                visibleSources={visibleSources}
+                activeSourceId={activeSourceId}
+                activeVariantIndex={safeActiveVariantIndex}
+                isAdmin={isAdmin}
+                canViewContent={canViewContent}
+                isLoadingSources={isLoadingSources}
+                storageMode={storageMode}
+                supportsCloudOrdering={supportsCloudOrdering}
+                isTvMode={isTvMode}
+                onToggleTvMode={toggleTvMode}
+                selectedCategoryFilter={selectedCategoryFilter}
+                onSelectCategoryFilter={setSelectedCategoryFilter}
+                statusFilter={statusFilter}
+                onSelectStatusFilter={setStatusFilter}
+                searchQuery={searchQuery}
+                onChangeSearchQuery={setSearchQuery}
+                favoriteIds={favoriteIds}
+                favoritesCount={favoritesCount}
+                onToggleFavorite={handleToggleFavorite}
+                tvCategoryOptions={tvCategoryOptions}
+                tvFocusArea={tvFocusArea}
+                tvCategoryIndex={tvCategoryIndex}
+                focusedSourceId={focusedSourceId}
+                onTvFocusCategory={(index) => {
+                  setTvCategoryIndex(index);
+                  setTvFocusArea('categories');
+                }}
+                onTvFocusSource={(sourceId) => {
+                  setFocusedSourceId(sourceId);
+                  setTvFocusArea('sources');
+                }}
+                sourceHealthById={sourceHealthById}
+                healthSummary={healthSummary}
+                autoHealthCheckEnabled={autoHealthCheckEnabled}
+                onToggleAutoHealthCheck={() => setAutoHealthCheckEnabled((prev) => !prev)}
+                isHealthScanRunning={isHealthScanRunning}
+                healthScanMessage={healthScanMessage}
+                onRunManualHealthScan={() => void runSourceHealthScan('manual')}
+                onApplyAlphabeticalSort={() => void applyAlphabeticalSort()}
+                onQuickOpenAddSource={isAdmin ? () => setSidebarTab('manage') : undefined}
+                canCastToTv={canCastToTv}
+                tvActiveSourceId={activeTargetReceiver?.activeSourceId ?? ''}
+                tvActiveVariantIndex={activeTargetReceiver?.activeVariantIndex ?? 0}
+                onCastSourceToTv={castSourceToTv}
+                onSelectSource={selectSource}
+                onSelectSourceVariant={handleSelectSourceVariant}
+                onReorderPreview={handleReorderPreview}
+                onReorderDrop={handleReorderDrop}
+                onToggleSourceEnabled={handleToggleSourceEnabled}
+                onUpdateSource={handleUpdateSource}
+                onMergeSourceIntoTarget={handleMergeSourceIntoTarget}
+                onRemoveSource={handleRemoveSource}
+              />
+            </div>
+
+            {/* SEKME 2: KUMANDA & ANLIK LINK OYNAT */}
+            {canViewContent && (
+              <div className={sidebarTab === 'remote' ? 'space-y-2.5' : 'hidden'}>
+                <TvRemoteControlPanel
+                  storageMode={storageMode}
+                  isTvMode={isTvMode}
+                  isTvReceiver={isTvReceiver}
+                  onToggleTvReceiver={toggleTvReceiverMode}
+                  thisDeviceName={thisDeviceName}
+                  remoteReceivers={remoteReceivers}
+                  selectedTargetId={selectedTargetId}
+                  onSelectTargetId={setSelectedTargetId}
+                  activeTargetReceiver={activeTargetReceiver}
+                  castStatusNotice={castStatusNotice}
+                  localActiveSource={activeSource}
+                  localActiveVariantIndex={safeActiveVariantIndex}
+                  onCastSourceToTv={castSourceToTv}
+                  onCastInstantUrlsToTv={castInstantUrlsToTv}
+                  onPlayInstantUrlsLocally={({ urls, title, playerMode }) => {
+                    launchInstantStream(urls, title ?? '', playerMode ?? 'auto', 0);
+                  }}
+                  onSendTvCommand={sendTvCommand}
+                />
+              </div>
+            )}
+
+            {/* SEKME 3: YONETIM (Yeni Kanal, Huhu & Worker, Izinler, Hesap) */}
+            {canViewContent && (
+              <div className={sidebarTab === 'manage' ? 'space-y-2.5' : 'hidden'}>
+                {isAdmin && (
+                  <SourceManagementPanels
+                    sources={sources}
+                    isLoadingSources={isLoadingSources}
+                    canViewContent={canViewContent}
+                    storageMode={storageMode}
+                    supportsCloudOrdering={supportsCloudOrdering}
+                    requireAdmin={requireAdmin}
+                    onSourceAdded={(added) => {
+                      handleSourceAdded(added);
+                    }}
+                    onAppendUrlsToSource={handleAppendUrlsToSource}
+                    onStatusMessage={handleStatusMessage}
+                  />
+                )}
+
+                {isAdmin && (
+                  <HuhuAutoRefresherPanel
+                    sources={sources}
+                    isLoadingSources={isLoadingSources}
+                    storageMode={storageMode}
+                    supportsCloudOrdering={supportsCloudOrdering}
+                    requireAdmin={requireAdmin}
+                    onSourceAdded={handleSourceAdded}
+                    onBatchUpdateSourceUrls={handleBatchUpdateHuhuUrls}
+                    onTestInstantStream={(urls, title) => {
+                      launchInstantStream(urls, title, 'video', 0);
+                    }}
+                    onStatusMessage={handleStatusMessage}
+                  />
+                )}
+
+                {isAdmin && storageMode === 'cloud' && (
+                  <AdminAccessPanels
+                    adminEmail={ADMIN_EMAIL}
+                    authUserEmail={authUserEmail}
+                    viewerEmails={viewerEmails}
+                    isLoadingViewers={isLoadingViewers}
+                    accessLogs={accessLogs}
+                    isLoadingAccessLogs={isLoadingAccessLogs}
+                    accessLogsError={accessLogsError}
+                    requireAdmin={requireAdmin}
+                    onReloadViewers={loadViewerEmails}
+                    onReloadAccessLogs={loadAccessLogs}
+                    onStatusMessage={handleStatusMessage}
+                  />
+                )}
+
+                <AuthPanel
+                  storageMode={storageMode}
+                  hasCloudConfigured={hasCloudConfigured}
+                  adminEmail={ADMIN_EMAIL}
+                  authUserEmail={authUserEmail}
+                  isAdmin={isAdmin}
+                  isViewerOnlyMode={isViewerOnlyMode}
+                  tvPairingReceiver={tvPairingReceiver}
+                  initialPairCodeFromUrl={initialPairCodeFromUrl}
+                  onClearUrlPairCode={handleClearUrlPairCode}
+                  onLoginSuccess={handleLoginSuccess}
+                  onLogout={handleLogout}
+                />
+              </div>
+            )}
           </section>
         </aside>
 
@@ -2366,6 +2461,8 @@ export default function App() {
             setTvPlayerControlIndex(index);
             setTvFocusArea('playerControls');
           }}
+          isLeftPanelOpen={isLeftPanelOpen}
+          onToggleLeftPanel={toggleLeftPanel}
           leftPanelMode={leftPanelMode}
           onChangeLeftPanelMode={setLeftPanelMode}
           multiViewMode={multiViewMode}
@@ -2374,6 +2471,7 @@ export default function App() {
           multiViewSourceIds={multiViewSourceIds}
           enabledVisibleSources={enabledVisibleSources}
           onUpdateMultiViewSource={updateMultiViewSource}
+          autoSwitch={autoSwitch}
           autoOpenInNewTabOnFail={autoOpenInNewTabOnFail}
           onToggleAutoOpenInNewTabOnFail={() => setAutoOpenInNewTabOnFail((prev) => !prev)}
           onToggleAutoSwitch={() => setAutoSwitch((prev) => !prev)}

@@ -62,6 +62,8 @@ type PlayerSectionProps = {
   tvPlayerControls: ReadonlyArray<{ key: TvPlayerControl; label: string }>;
   tvPlayerControlIndex: number;
   onTvSelectPlayerControl: (index: number) => void;
+  isLeftPanelOpen: boolean;
+  onToggleLeftPanel: () => void;
   leftPanelMode: LeftPanelMode;
   onChangeLeftPanelMode: (mode: LeftPanelMode) => void;
   multiViewMode: MultiViewMode;
@@ -70,6 +72,7 @@ type PlayerSectionProps = {
   multiViewSourceIds: string[];
   enabledVisibleSources: StreamSource[];
   onUpdateMultiViewSource: (slotIndex: number, sourceId: string) => void;
+  autoSwitch: boolean;
   autoOpenInNewTabOnFail: boolean;
   onToggleAutoOpenInNewTabOnFail: () => void;
   onToggleAutoSwitch: () => void;
@@ -117,6 +120,8 @@ export function PlayerSection({
   tvPlayerControls,
   tvPlayerControlIndex,
   onTvSelectPlayerControl,
+  isLeftPanelOpen,
+  onToggleLeftPanel,
   leftPanelMode,
   onChangeLeftPanelMode,
   multiViewMode,
@@ -125,6 +130,7 @@ export function PlayerSection({
   multiViewSourceIds,
   enabledVisibleSources,
   onUpdateMultiViewSource,
+  autoSwitch,
   autoOpenInNewTabOnFail,
   onToggleAutoOpenInNewTabOnFail,
   onToggleAutoSwitch,
@@ -171,6 +177,32 @@ export function PlayerSection({
   const [isReconnecting, setIsReconnecting] = useState(false);
   const [isAutoplayMuted, setIsAutoplayMuted] = useState(false);
   const [isStageUiVisible, setIsStageUiVisible] = useState(true);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const settingsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!isSettingsOpen) return;
+
+    function handlePointerDown(event: MouseEvent) {
+      const target = event.target as Node | null;
+      if (settingsMenuRef.current && target && !settingsMenuRef.current.contains(target)) {
+        setIsSettingsOpen(false);
+      }
+    }
+
+    function handleKeyDown(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setIsSettingsOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isSettingsOpen]);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoCatchUpRef = useRef(autoCatchUpEnabled);
@@ -957,6 +989,11 @@ export function PlayerSection({
   const shouldHideStageChrome =
     isOledStageMode && !isStageUiVisible && playerState !== 'failed';
 
+  const floatingOverlayText =
+    recoveryNotice ||
+    actionNotice ||
+    (!isMultiView && playerState === 'loading' ? playerMessage : '');
+
   return (
     <section
       className={
@@ -964,7 +1001,7 @@ export function PlayerSection({
           ? `fixed inset-0 z-50 flex flex-col bg-black ${
               shouldHideStageChrome ? 'oled-hide-cursor' : ''
             }`
-          : 'space-y-4 lg:h-full lg:min-h-0'
+          : 'space-y-3 lg:h-full lg:min-h-0'
       }
     >
       <div
@@ -972,7 +1009,7 @@ export function PlayerSection({
           isOledStageMode
             ? 'relative flex h-full w-full min-h-0 flex-col overflow-hidden bg-black'
             : `overflow-hidden rounded-xl border lg:flex lg:h-full lg:min-h-0 lg:flex-col ${
-                isTvMode ? 'border-zinc-900 bg-black' : 'border-zinc-800 bg-zinc-950/90'
+                isTvMode ? 'border-zinc-900 bg-black' : 'border-zinc-800/90 bg-zinc-950/95'
               }`
         }
       >
@@ -989,95 +1026,73 @@ export function PlayerSection({
           onMouseMove={isOledStageMode ? wakeStageUi : undefined}
           className={
             isOledStageMode
-              ? `absolute inset-x-0 top-0 z-30 flex flex-wrap items-center gap-2.5 border-b border-zinc-800/60 bg-black/85 px-5 py-3 backdrop-blur-sm transition-opacity duration-300 ${
+              ? `absolute inset-x-0 top-0 z-30 flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800/60 bg-black/85 px-4 py-2.5 backdrop-blur-md transition-opacity duration-300 ${
                   shouldHideStageChrome ? 'pointer-events-none opacity-0' : 'opacity-100'
                 }`
-              : 'flex shrink-0 flex-wrap items-center gap-2.5 border-b border-zinc-800 px-4 py-2.5'
+              : 'relative z-20 flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-800/90 bg-zinc-950/95 px-3 py-2'
           }
         >
-          {isOledStageMode && (
+          {/* Sol Grup: Kanal Paneli Tetikleyici + Aktif Kanal Adi + Canliya Sar + Yedek Secici */}
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onOpenChannelsFromStage}
-              className="rounded-md border border-cyan-400/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25"
-              title="Kanal listesini ac (Kumanda Sari Tus)"
+              onClick={isOledStageMode ? onOpenChannelsFromStage : onToggleLeftPanel}
+              className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                !isOledStageMode && isLeftPanelOpen
+                  ? 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
+                  : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300 hover:bg-cyan-500/25'
+              }`}
+              title={
+                isOledStageMode
+                  ? 'Kanal listesini ac (Kumanda Sari Tus)'
+                  : isLeftPanelOpen
+                  ? 'Sol kanal panelini gizle'
+                  : 'Sol kanal panelini ac'
+              }
             >
-              ☰ Kanallar
+              {!isOledStageMode && isLeftPanelOpen ? '☰' : '☰ Kanallar'}
             </button>
-          )}
-          <p className={isTvMode ? 'text-base text-zinc-200' : 'text-sm text-zinc-300'}>
-            Aktif Kaynak:{' '}
-            <span className="font-semibold text-white">{activeSource?.name ?? 'Secilmedi'}</span>
-          </p>
 
-          {!isMultiView && activeSource && isEphemeralSourceId(activeSource.id) && (
-            <div className="flex items-center gap-1.5">
-              <span className="rounded border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[11px] font-semibold text-amber-200">
-                ⚡ Anlik Link (Kaydedilmedi)
-              </span>
-              <button
-                type="button"
-                onClick={onExitEphemeralSource}
-                className="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px] text-zinc-200 transition hover:border-amber-400 hover:text-amber-200"
-                title="Anlik yayini kapatip kayitli kanala don (Kisayol: 0 / Zap)"
+            <div className="flex min-w-0 items-center gap-1.5">
+              <span
+                className={`max-w-[165px] truncate font-semibold text-white sm:max-w-[240px] md:max-w-[320px] ${
+                  isTvMode ? 'text-base' : 'text-sm'
+                }`}
+                title={activeSource?.name ?? 'Kanal secilmedi'}
               >
-                ✕ Kapat
-              </button>
-            </div>
-          )}
+                {isMultiView
+                  ? `Coklu Izleme (${multiViewSlotCount} Ekran)`
+                  : activeSource?.name ?? 'Kanal Secin'}
+              </span>
 
-          {!isMultiView && canViewContent && activeSource && activeVariantCount > 1 && (
-            <div
-              className="flex flex-wrap items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/5 px-2 py-1"
-              title="Alternatif (Yedek) yayin linkleri arasinda gecis yap (Kisayol: Y)"
-            >
-              <span className="mr-0.5 text-[11px] text-amber-200/90">Link:</span>
-              {activeVariantCount <= 5 ? (
-                Array.from({ length: activeVariantCount }).map((_, vIdx) => {
-                  const selected = activeVariantIndex === vIdx;
-                  return (
-                    <button
-                      key={`top-var-${vIdx}`}
-                      type="button"
-                      onClick={() => onSelectVariant(vIdx)}
-                      className={`rounded px-2 py-0.5 text-xs font-medium transition ${
-                        selected
-                          ? 'bg-amber-400 text-zinc-950'
-                          : 'text-amber-100 hover:bg-zinc-800'
-                      }`}
-                    >
-                      {getSourceVariantLabel(vIdx)}
-                    </button>
-                  );
-                })
-              ) : (
-                <select
-                  value={activeVariantIndex}
-                  onChange={(event) => onSelectVariant(Number(event.target.value))}
-                  className="rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-xs text-amber-100"
-                >
-                  {Array.from({ length: activeVariantCount }).map((_, vIdx) => (
-                    <option key={`top-var-opt-${vIdx}`} value={vIdx}>
-                      {getSourceVariantLabel(vIdx)}
-                    </option>
-                  ))}
-                </select>
+              {!isMultiView && activeSource && isEphemeralSourceId(activeSource.id) && (
+                <div className="flex shrink-0 items-center gap-1">
+                  <span className="rounded border border-amber-400/50 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                    ⚡ Anlik
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onExitEphemeralSource}
+                    className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-200 transition hover:border-amber-400 hover:text-amber-200"
+                    title="Anlik yayini kapatip kayitli kanala don"
+                  >
+                    ✕
+                  </button>
+                </div>
               )}
             </div>
-          )}
 
-          {!isMultiView &&
-            canViewContent &&
-            activeSource?.enabled &&
-            effectivePlaybackMode === 'video' &&
-            liveEdgeState.isLive && (
-              <div className="flex items-center gap-1 rounded-md border border-zinc-800 bg-black/80 p-0.5">
+            {!isMultiView &&
+              canViewContent &&
+              activeSource?.enabled &&
+              effectivePlaybackMode === 'video' &&
+              liveEdgeState.isLive && (
                 <button
                   type="button"
                   onClick={() => {
                     handleSeekToLive();
                   }}
-                  className={`inline-flex items-center gap-1.5 rounded px-2.5 py-1 text-xs font-semibold transition ${
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
                     liveEdgeState.isAtLiveEdge
                       ? 'border border-red-500/45 bg-red-500/15 text-red-100 hover:border-red-400 hover:bg-red-500/25'
                       : liveEdgeState.isCatchingUp
@@ -1090,7 +1105,7 @@ export function PlayerSection({
                       : `Canli yayinin ${Math.max(
                           1,
                           Math.round(liveEdgeState.behindSeconds),
-                        )} sn gerisindesiniz — En uç canli saniyeye sicramak icin tiklayin (Kisayol: L)`
+                        )} sn gerisindesiniz — Canli uca sicramak icin tiklayin (Kisayol: L)`
                   }
                 >
                   {liveEdgeState.isAtLiveEdge ? (
@@ -1102,230 +1117,81 @@ export function PlayerSection({
                     <span>
                       {liveEdgeState.isCatchingUp ? '⚡' : '⏪'} -
                       {Math.max(1, Math.round(liveEdgeState.behindSeconds))} sn • Canliya Sar
-                      {liveEdgeState.isCatchingUp ? ' (1.04x)' : ''}
                     </span>
                   )}
                 </button>
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleToggleAutoCatchUp();
-                  }}
-                  className={`rounded px-2 py-1 text-[11px] font-medium transition ${
-                    autoCatchUpEnabled
-                      ? 'text-emerald-300 hover:bg-zinc-900'
-                      : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
-                  }`}
-                  title="Gecikme Yakalayici: Yayin anlik takilma sonrasi geride kaldiginda sesi bozmadan 1.04x hizla canli ucu otomatik yakalar (30 sn ustu farkta aninda canliya sicrar)"
-                >
-                  Oto Yakala: {autoCatchUpEnabled ? 'Acik' : 'Kapali'}
-                </button>
-              </div>
-            )}
-
-          <p className="text-xs text-zinc-500">
-            Mod:{' '}
-            {effectivePlaybackMode === 'video'
-              ? engineLabel
-                ? `Dahili (${engineLabel})`
-                : 'Dahili Oynatici'
-              : 'Iframe'}
-          </p>
-          {!isMultiView && (
-            <>
-              <p className="text-xs text-zinc-500">Cozunurluk: {videoResolution}</p>
-              <p className="text-xs text-zinc-500">FPS: {videoFps}</p>
-            </>
-          )}
-
-          {!isMultiView && activeSource && canViewContent && (
-            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <span>Oynatici:</span>
-              <select
-                value={modeOverride}
-                onChange={(event) =>
-                  handleChangePlayerModeOverride(event.target.value as PlayerModeOverride)
-                }
-                className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
-                title="Uzantisiz IPTV linkleri veya ozel siteler icin oynatici modunu secin"
-              >
-                <option value="auto">Otomatik</option>
-                <option value="video">Video (HLS / .ts)</option>
-                <option value="iframe">Web Iframe</option>
-              </select>
-            </div>
-          )}
-
-          {!isMultiView && activeSource && canViewContent && effectivePlaybackMode === 'video' && (
-            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <span>Kalite:</span>
-              {qualityState.levels.length > 1 ? (
-                <select
-                  value={String(qualityState.selection)}
-                  onChange={(event) => handleQualitySelectChange(event.target.value)}
-                  className="rounded border border-cyan-500/50 bg-zinc-950 px-2 py-1 text-xs text-cyan-100"
-                  title="HLS yayin cozunurlugunu secin (Kisayol: Q)"
-                >
-                  <option value="auto">
-                    {qualityState.selection === 'auto' && qualityState.playingShortLabel
-                      ? `Otomatik (${qualityState.playingShortLabel})`
-                      : 'Otomatik'}
-                  </option>
-                  <option value="highest">
-                    {qualityState.levels[0]?.shortLabel
-                      ? `Hep En Yuksek (${qualityState.levels[0].shortLabel})`
-                      : 'Hep En Yuksek'}
-                  </option>
-                  {qualityState.levels.map((lvl) => (
-                    <option key={lvl.index} value={String(lvl.index)}>
-                      {lvl.label}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <select
-                  value="fixed"
-                  disabled
-                  className="cursor-not-allowed rounded border border-zinc-800 bg-zinc-950/70 px-2 py-1 text-xs text-zinc-400"
-                  title="Bu yayin kaynagi tek bir sabit cozunurluk sunuyor. Coklu kalite (1080p / 720p / 480p) iceren HLS yayinlarinda liste otomatik aktiflesir."
-                >
-                  <option value="fixed">
-                    {videoResolution !== '-' && videoResolution !== 'Iframe kaynagi'
-                      ? `Sabit (${videoResolution})`
-                      : 'Tek Kalite'}
-                  </option>
-                </select>
               )}
-            </div>
-          )}
 
-          {!isMultiView && effectivePlaybackMode === 'video' && audioTracks.length > 1 && (
-            <div className="flex items-center gap-1.5 text-xs text-zinc-400">
-              <span>Ses Dili:</span>
-              <select
-                value={activeAudioTrack}
-                onChange={(event) => {
-                  const idx = Number(event.target.value);
-                  setActiveAudioTrack(idx);
-                  streamControllerRef.current?.setAudioTrack(idx);
-                }}
-                className="rounded border border-cyan-500/50 bg-zinc-950 px-2 py-1 text-xs text-cyan-100"
+            {!isMultiView && !isTvMode && canViewContent && activeSource && activeVariantCount > 1 && (
+              <div
+                className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
+                title="Alternatif (Yedek) yayin linkleri arasinda gecis yap (Kisayol: Y)"
               >
-                {audioTracks.map((track) => (
-                  <option key={track.index} value={track.index}>
-                    {track.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-
-          {isMultiView && canViewContent && (
-            <div className="flex flex-wrap items-center gap-1 rounded-md border border-zinc-700 px-2 py-1 text-xs">
-              <span className="mr-1 text-zinc-400">Ses:</span>
-              {Array.from({ length: multiViewSlotCount }).map((_, idx) => (
-                <button
-                  key={`audio-btn-${idx}`}
-                  type="button"
-                  onClick={() => handleSelectMultiViewAudio(idx)}
-                  className={`rounded px-2 py-0.5 text-xs font-medium transition ${
-                    activeAudioSlot === idx
-                      ? 'bg-emerald-500 text-zinc-950'
-                      : 'text-zinc-300 hover:bg-zinc-800'
-                  }`}
-                >
-                  P{idx + 1}
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setActiveAudioSlot(null)}
-                className={`rounded px-2 py-0.5 text-xs transition ${
-                  activeAudioSlot === null
-                    ? 'bg-amber-400 font-medium text-zinc-950'
-                    : 'text-zinc-400 hover:bg-zinc-800'
-                }`}
-              >
-                Sessiz
-              </button>
-            </div>
-          )}
-
-          <div className="ml-auto flex flex-wrap items-center gap-2">
-            {!isOledStageMode && (
-              <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
-              <button
-                type="button"
-                onClick={() => onChangeLeftPanelMode('closed')}
-                className={`rounded px-2 py-1 text-xs ${
-                  leftPanelMode === 'closed'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                Sol Panel: Kapali
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLeftPanelMode('open')}
-                className={`rounded px-2 py-1 text-xs ${
-                  leftPanelMode === 'open'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                Acik
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeLeftPanelMode('auto')}
-                className={`rounded px-2 py-1 text-xs ${
-                  leftPanelMode === 'auto'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                Otomatik
-              </button>
+                {activeVariantCount <= 3 ? (
+                  Array.from({ length: activeVariantCount }).map((_, vIdx) => {
+                    const selected = activeVariantIndex === vIdx;
+                    return (
+                      <button
+                        key={`top-var-${vIdx}`}
+                        type="button"
+                        onClick={() => onSelectVariant(vIdx)}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                          selected
+                            ? 'bg-amber-400 text-zinc-950'
+                            : 'text-amber-100 hover:bg-zinc-800'
+                        }`}
+                      >
+                        {vIdx === 0 ? 'Ana' : `Y${vIdx}`}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <select
+                    value={activeVariantIndex}
+                    onChange={(event) => onSelectVariant(Number(event.target.value))}
+                    className="rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11px] text-amber-100"
+                  >
+                    {Array.from({ length: activeVariantCount }).map((_, vIdx) => (
+                      <option key={`top-var-opt-${vIdx}`} value={vIdx}>
+                        {getSourceVariantLabel(vIdx)}
+                      </option>
+                    ))}
+                  </select>
+                )}
               </div>
             )}
+          </div>
 
-            {!isOledStageMode && (
-              <div className="flex items-center gap-1 rounded-md border border-zinc-700 p-1">
-              <button
-                type="button"
-                onClick={() => onChangeMultiViewMode('single')}
-                className={`rounded px-2 py-1 text-xs ${
-                  multiViewMode === 'single'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                Tekli
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeMultiViewMode('double')}
-                className={`rounded px-2 py-1 text-xs ${
-                  multiViewMode === 'double'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                2&apos;li
-              </button>
-              <button
-                type="button"
-                onClick={() => onChangeMultiViewMode('quad')}
-                className={`rounded px-2 py-1 text-xs ${
-                  multiViewMode === 'quad'
-                    ? 'bg-cyan-500 text-zinc-950'
-                    : 'text-zinc-300 hover:bg-zinc-800'
-                }`}
-              >
-                4&apos;lu
-              </button>
+          {/* Sag Grup: Temel Kontroller + Coklu Ekran + TV Gonder + Oynatici Ayarlari */}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {isMultiView && canViewContent && (
+              <div className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-black/80 px-2 py-1 text-xs">
+                <span className="text-[11px] text-zinc-400">Ses:</span>
+                {Array.from({ length: multiViewSlotCount }).map((_, idx) => (
+                  <button
+                    key={`audio-btn-${idx}`}
+                    type="button"
+                    onClick={() => handleSelectMultiViewAudio(idx)}
+                    className={`rounded px-1.5 py-0.5 text-[11px] font-medium transition ${
+                      activeAudioSlot === idx
+                        ? 'bg-emerald-500 text-zinc-950'
+                        : 'text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                  >
+                    P{idx + 1}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setActiveAudioSlot(null)}
+                  className={`rounded px-1.5 py-0.5 text-[11px] transition ${
+                    activeAudioSlot === null
+                      ? 'bg-amber-400 font-medium text-zinc-950'
+                      : 'text-zinc-400 hover:bg-zinc-800'
+                  }`}
+                >
+                  Sessiz
+                </button>
               </div>
             )}
 
@@ -1334,17 +1200,16 @@ export function PlayerSection({
                 isTvMode && tvFocusArea === 'playerControls' && tvPlayerControlIndex === index;
 
               if (control.key === 'toggleAutoSwitch') {
+                if (!isTvMode) return null;
                 return (
                   <button
                     key={control.key}
                     type="button"
                     onClick={() => {
                       onToggleAutoSwitch();
-                      if (isTvMode) {
-                        onTvSelectPlayerControl(index);
-                      }
+                      onTvSelectPlayerControl(index);
                     }}
-                    className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 ${
+                    className={`rounded-lg border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
@@ -1364,7 +1229,7 @@ export function PlayerSection({
                       onTvSelectPlayerControl(index);
                     }}
                     title="Alternatif (Yedek) yayin linkine gec (Kisayol: Y)"
-                    className={`rounded-md border border-amber-500/50 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:border-amber-400 ${
+                    className={`rounded-lg border border-amber-500/50 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-200 transition hover:border-amber-400 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
@@ -1387,7 +1252,7 @@ export function PlayerSection({
                     }}
                     disabled={!canViewContent || (!isMultiView && !activeSource?.enabled)}
                     title="Canli yayin gerideyse en guncel saniyeye sicratir (Kisayol: L)"
-                    className={`rounded-md border px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                       !isMultiView && !liveEdgeState.isAtLiveEdge
                         ? 'border-amber-300 bg-amber-400 text-zinc-950 hover:bg-amber-300'
                         : 'border-red-500/50 bg-red-500/15 text-red-100 hover:border-red-400'
@@ -1396,6 +1261,27 @@ export function PlayerSection({
                     }`}
                   >
                     {control.label}
+                  </button>
+                );
+              }
+
+              if (control.key === 'previousSource') {
+                return (
+                  <button
+                    key={control.key}
+                    type="button"
+                    onClick={() => {
+                      onPreviousSource();
+                      if (isTvMode) {
+                        onTvSelectPlayerControl(index);
+                      }
+                    }}
+                    title="Onceki Kanal"
+                    className={`rounded-lg border border-zinc-700/90 bg-zinc-900/70 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 hover:text-white ${
+                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
+                    }`}
+                  >
+                    {isTvMode ? control.label : '◀'}
                   </button>
                 );
               }
@@ -1415,33 +1301,13 @@ export function PlayerSection({
                     title={
                       isMultiView
                         ? 'Acik olan tum pencereleri yenile (Kisayol: R)'
-                        : 'Sayfayi yenilemeden sadece aktif yayini tazele (Kisayol: R)'
+                        : 'Sayfayi yenilemeden aktif yayini tazele (Kisayol: R)'
                     }
-                    className={`rounded-md border border-cyan-500/50 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50 ${
+                    className={`rounded-lg border border-cyan-500/45 bg-cyan-500/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:cursor-not-allowed disabled:opacity-50 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
-                    ↻ {control.label}
-                  </button>
-                );
-              }
-
-              if (control.key === 'previousSource') {
-                return (
-                  <button
-                    key={control.key}
-                    type="button"
-                    onClick={() => {
-                      onPreviousSource();
-                      if (isTvMode) {
-                        onTvSelectPlayerControl(index);
-                      }
-                    }}
-                    className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 ${
-                      isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
-                    }`}
-                  >
-                    {control.label}
+                    {isTvMode ? `↻ ${control.label}` : isMultiView ? '↻ Tumu' : '↻ Yenile'}
                   </button>
                 );
               }
@@ -1457,11 +1323,12 @@ export function PlayerSection({
                         onTvSelectPlayerControl(index);
                       }
                     }}
-                    className={`rounded-md bg-cyan-500 px-2.5 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400 ${
+                    title="Sonraki Kanal"
+                    className={`rounded-lg border border-zinc-700/90 bg-zinc-900/70 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200 ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                     }`}
                   >
-                    {control.label}
+                    {isTvMode ? control.label : '▶'}
                   </button>
                 );
               }
@@ -1478,16 +1345,16 @@ export function PlayerSection({
                       }
                     }}
                     disabled={!activeSource || !canViewContent}
-                    title="OLED piksel korumali tam sahne modu — 4 sn hareketsizlikte tum cubuklari ve imleci gizler (Kisayol: F veya Mavi Tus)"
-                    className={`rounded-md border px-3 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                    title="OLED Sahne Modu — 4 sn hareketsizlikte tum cubuklari ve imleci gizler (Kisayol: F veya Mavi Tus)"
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
                       isOledStageMode
                         ? 'border-amber-400/70 bg-amber-400/15 text-amber-100 hover:border-amber-300'
-                        : 'border-emerald-500/60 bg-emerald-500/15 text-emerald-200 hover:border-emerald-400'
+                        : 'border-emerald-500/55 bg-emerald-500/15 text-emerald-200 hover:border-emerald-400'
                     } ${
                       isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-black' : ''
                     }`}
                   >
-                    {control.label}
+                    {isOledStageMode ? '✕ Sahne' : 'Sahne'}
                   </button>
                 );
               }
@@ -1503,11 +1370,12 @@ export function PlayerSection({
                     }
                   }}
                   disabled={!activeSource || !canViewContent}
-                  className={`rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60 ${
+                  title={control.label}
+                  className={`rounded-lg border border-zinc-700/90 bg-zinc-900/70 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60 ${
                     isTvFocused ? 'ring-2 ring-emerald-400 ring-offset-2 ring-offset-zinc-900' : ''
                   }`}
                 >
-                  {control.label}
+                  {isTvMode ? control.label : '⛶'}
                 </button>
               );
             })}
@@ -1516,54 +1384,305 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={onCastActiveSourceToTv}
-                className="rounded-md border border-emerald-500/60 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25"
-                title="Su an acik olan kanali (ve secili yedek linki) dogrudan TV ekraninda ac"
+                className="rounded-lg border border-emerald-500/60 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/25"
+                title="Acik olan kanali dogrudan TV ekranina gonder"
               >
                 📺 TV&apos;de Ac
               </button>
             )}
 
-            {!isMultiView && !isTvMode && browserSupportsPip && (
-              <button
-                type="button"
-                onClick={() => void handleTogglePip()}
-                disabled={!canTogglePip}
-                className={`rounded-md border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                  isPipActive
-                    ? 'border-emerald-400 bg-emerald-500/15 text-emerald-200 hover:border-emerald-300'
-                    : 'border-zinc-700 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
-                }`}
-                title={
-                  effectivePlaybackMode !== 'video'
-                    ? 'Kucuk Pencere (PiP) yalnizca dahili video (.m3u8 / .ts / IPTV) yayinlarinda kullanilabilir'
-                    : isPipActive
-                    ? 'Kucuk pencereyi kapat (Kisayol: P)'
-                    : 'Yayini ekran kosesinde kucuk pencere olarak ac (Kisayol: P)'
-                }
+            {!isOledStageMode && !isTvMode && canViewContent && (
+              <div
+                className="hidden items-center gap-0.5 rounded-lg border border-zinc-800 bg-black/75 p-0.5 sm:flex"
+                title="Tekli / 2'li / 4'lu coklu ekran gorunumu"
               >
-                {isPipActive ? 'PiP Kapat' : 'Kucuk Pencere (PiP)'}
-              </button>
+                {(['single', 'double', 'quad'] as const).map((mode) => {
+                  const selected = multiViewMode === mode;
+                  const label = mode === 'single' ? '1x' : mode === 'double' ? "2'li" : "4'lu";
+                  return (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => onChangeMultiViewMode(mode)}
+                      className={`rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                        selected
+                          ? 'bg-cyan-500 text-zinc-950'
+                          : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             )}
 
-            {isAdmin && !isTvMode && !isOledStageMode && (
-              <button
-                type="button"
-                onClick={onToggleAutoOpenInNewTabOnFail}
-                className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500"
-              >
-                Acilmazsa Yeni Sekme: {autoOpenInNewTabOnFail ? 'Acik' : 'Kapali'}
-              </button>
-            )}
+            {/* ⚙️ Oynatici Ayarlari ve Teknik Bilgi Menusu */}
+            {canViewContent && (
+              <div ref={settingsMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => setIsSettingsOpen((prev) => !prev)}
+                  className={`relative rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                    isSettingsOpen
+                      ? 'border-cyan-400 bg-cyan-500/15 text-cyan-100'
+                      : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-zinc-500'
+                  }`}
+                  title="Kalite, oynatici motoru, sol panel davranisi ve teknik yayın bilgileri"
+                >
+                  ⚙️
+                  {hasMultipleQualities && (
+                    <span className="absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full bg-cyan-400" />
+                  )}
+                </button>
 
-            {!isMultiView && (
-              <button
-                type="button"
-                onClick={onOpenActiveSourceInNewTab}
-                disabled={!activeSource}
-                className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                Yeni Sekmede Ac
-              </button>
+                {isSettingsOpen && (
+                  <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-3 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-2xl backdrop-blur-md">
+                    <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                      <span className="font-semibold text-white">Oynatici Ayarlari</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsSettingsOpen(false)}
+                        className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    {!isMultiView && (
+                      <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-zinc-800/90 bg-black/70 p-2 text-[11px]">
+                        <div>
+                          <p className="text-[10px] text-zinc-500">Motor</p>
+                          <p className="truncate font-medium text-zinc-200" title={engineLabel || 'Iframe'}>
+                            {effectivePlaybackMode === 'video'
+                              ? engineLabel || 'Dahili'
+                              : 'Iframe'}
+                          </p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-zinc-500">Cozunurluk</p>
+                          <p className="truncate font-medium text-zinc-200">{videoResolution}</p>
+                        </div>
+                        <div>
+                          <p className="text-[10px] text-zinc-500">Kare Hizi</p>
+                          <p className="truncate font-medium text-cyan-300">{videoFps}</p>
+                        </div>
+                      </div>
+                    )}
+
+                    {!isMultiView && activeSource && effectivePlaybackMode === 'video' && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-400">Kalite (Q):</span>
+                        {qualityState.levels.length > 1 ? (
+                          <select
+                            value={String(qualityState.selection)}
+                            onChange={(event) => handleQualitySelectChange(event.target.value)}
+                            className="min-w-[140px] rounded border border-cyan-500/50 bg-black px-2 py-1 text-xs text-cyan-100"
+                          >
+                            <option value="auto">
+                              {qualityState.selection === 'auto' && qualityState.playingShortLabel
+                                ? `Otomatik (${qualityState.playingShortLabel})`
+                                : 'Otomatik'}
+                            </option>
+                            <option value="highest">
+                              {qualityState.levels[0]?.shortLabel
+                                ? `Hep En Yuksek (${qualityState.levels[0].shortLabel})`
+                                : 'Hep En Yuksek'}
+                            </option>
+                            {qualityState.levels.map((lvl) => (
+                              <option key={lvl.index} value={String(lvl.index)}>
+                                {lvl.label}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className="text-[11px] text-zinc-400">
+                            {videoResolution !== '-' && videoResolution !== 'Iframe kaynagi'
+                              ? `Sabit (${videoResolution})`
+                              : 'Tek Kalite'}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    {!isMultiView && effectivePlaybackMode === 'video' && audioTracks.length > 1 && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-400">Ses Dili:</span>
+                        <select
+                          value={activeAudioTrack}
+                          onChange={(event) => {
+                            const idx = Number(event.target.value);
+                            setActiveAudioTrack(idx);
+                            streamControllerRef.current?.setAudioTrack(idx);
+                          }}
+                          className="min-w-[140px] rounded border border-cyan-500/50 bg-black px-2 py-1 text-xs text-cyan-100"
+                        >
+                          {audioTracks.map((track) => (
+                            <option key={track.index} value={track.index}>
+                              {track.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+
+                    {!isMultiView && activeSource && (
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-zinc-400">Oynatici Tipi:</span>
+                        <select
+                          value={modeOverride}
+                          onChange={(event) =>
+                            handleChangePlayerModeOverride(
+                              event.target.value as PlayerModeOverride,
+                            )
+                          }
+                          className="min-w-[140px] rounded border border-zinc-700 bg-black px-2 py-1 text-xs text-zinc-200"
+                        >
+                          <option value="auto">Otomatik</option>
+                          <option value="video">Video (HLS / .ts)</option>
+                          <option value="iframe">Web Iframe</option>
+                        </select>
+                      </div>
+                    )}
+
+                    {!isOledStageMode && (
+                      <div className="space-y-1">
+                        <span className="text-[11px] text-zinc-400">Sol Kanal Paneli:</span>
+                        <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-black p-1">
+                          {(
+                            [
+                              { key: 'open', label: 'Acik' },
+                              { key: 'auto', label: 'Oto-Gizle' },
+                              { key: 'closed', label: 'Kapali' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => onChangeLeftPanelMode(opt.key)}
+                              className={`rounded py-1 text-[11px] font-medium transition ${
+                                leftPanelMode === opt.key
+                                  ? 'bg-cyan-500 text-zinc-950'
+                                  : 'text-zinc-300 hover:bg-zinc-900'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {!isOledStageMode && (
+                      <div className="space-y-1 sm:hidden">
+                        <span className="text-[11px] text-zinc-400">Coklu Ekran:</span>
+                        <div className="grid grid-cols-3 gap-1 rounded-lg border border-zinc-800 bg-black p-1">
+                          {(
+                            [
+                              { key: 'single', label: 'Tekli' },
+                              { key: 'double', label: "2'li" },
+                              { key: 'quad', label: "4'lu" },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              onClick={() => onChangeMultiViewMode(opt.key)}
+                              className={`rounded py-1 text-[11px] font-medium transition ${
+                                multiViewMode === opt.key
+                                  ? 'bg-cyan-500 text-zinc-950'
+                                  : 'text-zinc-300 hover:bg-zinc-900'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5 border-t border-zinc-800 pt-2.5">
+                      <button
+                        type="button"
+                        onClick={handleToggleAutoCatchUp}
+                        className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-left transition hover:border-zinc-600"
+                      >
+                        <span className="text-zinc-300">Gecikme Yakalayici (1.04x)</span>
+                        <span
+                          className={`font-semibold ${
+                            autoCatchUpEnabled ? 'text-emerald-300' : 'text-zinc-500'
+                          }`}
+                        >
+                          {autoCatchUpEnabled ? 'Acik' : 'Kapali'}
+                        </span>
+                      </button>
+
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={onToggleAutoSwitch}
+                          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-left transition hover:border-zinc-600"
+                        >
+                          <span className="text-zinc-300">Hata Olursa Sonraki Kanal</span>
+                          <span
+                            className={`font-semibold ${
+                              autoSwitch ? 'text-emerald-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {autoSwitch ? 'Acik' : 'Kapali'}
+                          </span>
+                        </button>
+                      )}
+
+                      {isAdmin && !isTvMode && (
+                        <button
+                          type="button"
+                          onClick={onToggleAutoOpenInNewTabOnFail}
+                          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-left transition hover:border-zinc-600"
+                        >
+                          <span className="text-zinc-300">Acilmazsa Yeni Sekme</span>
+                          <span
+                            className={`font-semibold ${
+                              autoOpenInNewTabOnFail ? 'text-emerald-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {autoOpenInNewTabOnFail ? 'Acik' : 'Kapali'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+
+                    {!isMultiView && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2.5">
+                        {!isTvMode && browserSupportsPip && (
+                          <button
+                            type="button"
+                            disabled={!canTogglePip}
+                            onClick={() => {
+                              void handleTogglePip();
+                              setIsSettingsOpen(false);
+                            }}
+                            className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-cyan-400 disabled:opacity-45"
+                          >
+                            {isPipActive ? 'PiP Kapat' : 'PiP Pencere'}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={!activeSource}
+                          onClick={() => {
+                            onOpenActiveSourceInNewTab();
+                            setIsSettingsOpen(false);
+                          }}
+                          className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-zinc-500 disabled:opacity-45"
+                        >
+                          Yeni Sekmede Ac
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
           </div>
         </div>
@@ -1584,7 +1703,7 @@ export function PlayerSection({
           }
         >
           {channelNumberOsd && (
-            <div className="pointer-events-none absolute right-6 top-16 z-40 rounded-xl border border-cyan-400/50 bg-black/90 px-5 py-2.5 text-lg font-semibold tracking-wide text-cyan-200 shadow-2xl">
+            <div className="pointer-events-none absolute right-6 top-14 z-40 rounded-xl border border-cyan-400/50 bg-black/90 px-5 py-2.5 text-lg font-semibold tracking-wide text-cyan-200 shadow-2xl">
               {channelNumberOsd}
             </div>
           )}
@@ -1597,18 +1716,27 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={handleUnmuteOverlayClick}
-                className="absolute bottom-16 left-6 z-30 flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-black/90 px-5 py-3 text-base font-semibold text-amber-200 shadow-2xl transition hover:scale-[1.02] hover:border-amber-300 hover:bg-amber-400 hover:text-zinc-950"
+                className="absolute bottom-14 left-5 z-30 flex items-center gap-2.5 rounded-xl border border-amber-400/80 bg-black/90 px-4 py-2.5 text-sm font-semibold text-amber-200 shadow-2xl transition hover:scale-[1.02] hover:border-amber-300 hover:bg-amber-400 hover:text-zinc-950"
               >
                 <span>🔇</span>
                 <span>Sesi Acmak Icin Tiklayin (OK)</span>
               </button>
             )}
 
-          {isOledStageMode && (isReconnecting || recoveryNotice || actionNotice) && (
-            <div className="pointer-events-none absolute bottom-6 right-6 z-30 rounded-lg border border-zinc-800 bg-black/85 px-4 py-2 text-sm text-cyan-200">
-              {recoveryNotice || actionNotice}
+          {floatingOverlayText && playerState !== 'failed' && (
+            <div
+              className={`pointer-events-none absolute bottom-4 right-4 z-30 max-w-md rounded-lg border px-3.5 py-2 text-xs shadow-xl backdrop-blur-sm ${
+                isReconnecting
+                  ? 'animate-pulse border-amber-400/60 bg-black/90 text-amber-200'
+                  : recoveryNotice
+                  ? 'border-emerald-400/50 bg-black/90 text-emerald-200'
+                  : 'border-zinc-700/80 bg-black/85 text-cyan-200'
+              }`}
+            >
+              {floatingOverlayText}
             </div>
           )}
+
           {!canViewContent ? (
             hasCloudConfigured && !isAuthenticated ? (
               <TvCodeReceiverCard receiver={tvPairingReceiver} variant="hero" />
@@ -1667,25 +1795,19 @@ export function PlayerSection({
             )
           ) : (
             <div className="flex h-full items-center justify-center text-sm text-zinc-500">
-              Aktif kaynak yok. Listeden bir kaynak secin.
+              Kanal listesinden bir yayin secin.
             </div>
           )}
         </div>
 
         {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
-          <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2.5">
-            <p className="text-xs text-zinc-300">
-              Yayin acilmadiysa once{' '}
-              <span className="font-medium text-cyan-300">Yayini Yenile</span>
-              {activeVariantCount > 1 ? ' veya diger yedek linki' : ''} deneyebilir, ustteki{' '}
-              <span className="font-medium text-white">Oynatici</span> modunu degistirebilir ya da
-              baska kanala gecebilirsin.
-            </p>
+          <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/90 px-4 py-2.5">
+            <p className="text-xs text-rose-300">{playerMessage}</p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
               <button
                 type="button"
                 onClick={onReloadActiveSource}
-                className="rounded-md bg-cyan-500 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-cyan-400"
+                className="rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-cyan-400"
               >
                 ↻ Yayini Yenile
               </button>
@@ -1693,7 +1815,7 @@ export function PlayerSection({
                 <button
                   type="button"
                   onClick={() => onSelectVariant(nextVariantIndex)}
-                  className="rounded-md bg-amber-400 px-3 py-1.5 text-xs font-medium text-zinc-950 transition hover:bg-amber-300"
+                  className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
                 >
                   {getSourceVariantLabel(nextVariantIndex)} Linkine Gec
                 </button>
@@ -1701,47 +1823,25 @@ export function PlayerSection({
               <button
                 type="button"
                 onClick={onOpenActiveSourceInNewTab}
-                className="rounded-md bg-zinc-100 px-3 py-1.5 text-xs font-medium text-zinc-900 transition hover:bg-white"
+                className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-100 transition hover:border-zinc-500"
               >
-                Kaynagi Yeni Sekmede Ac
+                Yeni Sekmede Ac
               </button>
               <button
                 type="button"
                 onClick={onPreviousSource}
-                className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500"
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500"
               >
-                Onceki Kaynaga Gec
+                Onceki
               </button>
               <button
                 type="button"
                 onClick={onNextSource}
-                className="rounded-md border border-zinc-700 px-3 py-1.5 text-xs text-zinc-200 hover:border-zinc-500"
+                className="rounded-lg border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:border-zinc-500"
               >
-                Sonraki Kaynaga Gec
+                Sonraki
               </button>
             </div>
-          </div>
-        )}
-
-        {!isMultiView && !isOledStageMode && (
-          <div className="shrink-0 border-t border-zinc-800 px-4 py-2.5">
-            <p
-              className={`text-sm ${
-                isReconnecting
-                  ? 'animate-pulse text-amber-300'
-                  : recoveryNotice
-                  ? 'text-emerald-300'
-                  : actionNotice
-                  ? 'text-cyan-300'
-                  : playerState === 'failed'
-                  ? 'text-red-300'
-                  : playerState === 'ready'
-                  ? 'text-emerald-300'
-                  : 'text-zinc-300'
-              }`}
-            >
-              {recoveryNotice || actionNotice || playerMessage}
-            </p>
           </div>
         )}
       </div>
