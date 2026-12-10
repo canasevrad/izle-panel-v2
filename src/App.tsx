@@ -740,6 +740,31 @@ export default function App() {
       return;
     }
 
+    // Once oynatici kapsayicisini (playerContainerRef) tam ekran yap ki Cozunurluk/FPS etiketi,
+    // TV kanal numarasi OSD'si ve ses/kurtarma bildirimleri tam ekranda da videonun ustunde gorunsun.
+    const container = playerContainerRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+
+    if (container) {
+      if (container.requestFullscreen) {
+        try {
+          await container.requestFullscreen();
+          return;
+        } catch {
+          // Kapsayici tam ekrani reddedilirse alt elemanlara gec
+        }
+      } else if (container.webkitRequestFullscreen) {
+        try {
+          await container.webkitRequestFullscreen();
+          return;
+        } catch {
+          // Kapsayici tam ekrani reddedilirse alt elemanlara gec
+        }
+      }
+    }
+
+    // Kapsayici tam ekran desteklemeyen cihazlar (orn: iPhone iOS Safari) icin dogrudan video/iframe yedegi
     if (playbackMode === 'video' && videoRef.current) {
       const video = videoRef.current as HTMLVideoElement & {
         webkitRequestFullscreen?: () => Promise<void> | void;
@@ -773,21 +798,6 @@ export default function App() {
         iframe.webkitRequestFullscreen();
         return;
       }
-    }
-
-    const container = playerContainerRef.current as
-      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
-      | null;
-
-    if (!container) return;
-
-    if (container.requestFullscreen) {
-      await container.requestFullscreen();
-      return;
-    }
-    if (container.webkitRequestFullscreen) {
-      container.webkitRequestFullscreen();
-      return;
     }
 
     setPlayerState('failed');
@@ -2480,6 +2490,7 @@ export default function App() {
           onSeekAllMultiViewLive={handleSeekAllMultiViewLive}
           onPreviousSource={switchToPreviousSource}
           onNextSource={switchToNextSource}
+          isFullscreen={isFullscreen}
           isOledStageMode={isOledStageMode}
           onToggleOledStageMode={toggleOledStageMode}
           onOpenChannelsFromStage={handleOpenChannelsFromStage}

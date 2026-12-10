@@ -85,6 +85,7 @@ type PlayerSectionProps = {
   onSeekAllMultiViewLive: () => void;
   onPreviousSource: () => void;
   onNextSource: () => void;
+  isFullscreen: boolean;
   isOledStageMode: boolean;
   onToggleOledStageMode: () => void;
   onOpenChannelsFromStage: () => void;
@@ -143,6 +144,7 @@ export function PlayerSection({
   onSeekAllMultiViewLive,
   onPreviousSource,
   onNextSource,
+  isFullscreen,
   isOledStageMode,
   onToggleOledStageMode,
   onOpenChannelsFromStage,
@@ -170,6 +172,7 @@ export function PlayerSection({
     getStreamInfoOsdMode(),
   );
   const [isStartupInfoVisible, setIsStartupInfoVisible] = useState(false);
+  const [isVideoHoverActive, setIsVideoHoverActive] = useState(false);
   const [engineLabel, setEngineLabel] = useState('');
   const [modeOverride, setModeOverride] = useState<PlayerModeOverride>('auto');
   const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>([]);
@@ -227,10 +230,21 @@ export function PlayerSection({
   const recoveryClearTimerRef = useRef<number | null>(null);
   const stageIdleTimerRef = useRef<number | null>(null);
   const startupInfoTimerRef = useRef<number | null>(null);
+  const videoHoverTimerRef = useRef<number | null>(null);
+  const prevFullscreenRef = useRef(isFullscreen);
+  const prevStageModeRef = useRef(isOledStageMode);
   const lastAnnouncedResRef = useRef('');
   const streamInfoOsdModeRef = useRef<StreamInfoOsdMode>(streamInfoOsdMode);
   streamInfoOsdModeRef.current = streamInfoOsdMode;
   const shouldSampleFpsRef = useRef(true);
+
+  const supportsContainerFullscreen =
+    typeof document !== 'undefined' &&
+    Boolean(
+      document.documentElement?.requestFullscreen ||
+        (document.documentElement as HTMLElement & { webkitRequestFullscreen?: unknown })
+          ?.webkitRequestFullscreen,
+    );
 
   const wakeStageUi = useCallback(() => {
     setIsStageUiVisible(true);
@@ -307,8 +321,29 @@ export function PlayerSection({
     }
   }, []);
 
+  const clearVideoHoverTimer = useCallback(() => {
+    if (videoHoverTimerRef.current !== null) {
+      window.clearTimeout(videoHoverTimerRef.current);
+      videoHoverTimerRef.current = null;
+    }
+  }, []);
+
+  const wakeVideoHoverUi = useCallback(() => {
+    setIsVideoHoverActive(true);
+    clearVideoHoverTimer();
+    videoHoverTimerRef.current = window.setTimeout(() => {
+      setIsVideoHoverActive(false);
+      videoHoverTimerRef.current = null;
+    }, 2800);
+  }, [clearVideoHoverTimer]);
+
+  const hideVideoHoverUi = useCallback(() => {
+    clearVideoHoverTimer();
+    setIsVideoHoverActive(false);
+  }, [clearVideoHoverTimer]);
+
   const showTemporaryStreamInfo = useCallback(
-    (durationMs = 6500) => {
+    (durationMs = 11000) => {
       clearStartupInfoTimer();
       setIsStartupInfoVisible(true);
       startupInfoTimerRef.current = window.setTimeout(() => {
@@ -327,7 +362,7 @@ export function PlayerSection({
         clearStartupInfoTimer();
         setIsStartupInfoVisible(false);
       } else if (nextMode === 'startup') {
-        showTemporaryStreamInfo(6000);
+        showTemporaryStreamInfo(9500);
       }
     },
     [clearStartupInfoTimer, showTemporaryStreamInfo],
@@ -347,8 +382,9 @@ export function PlayerSection({
       }
       clearRecoveryTimer();
       clearStartupInfoTimer();
+      clearVideoHoverTimer();
     };
-  }, [clearRecoveryTimer, clearStartupInfoTimer]);
+  }, [clearRecoveryTimer, clearStartupInfoTimer, clearVideoHoverTimer]);
 
   useEffect(() => {
     if (!activeSource) {
@@ -369,6 +405,50 @@ export function PlayerSection({
     : modeOverride === 'auto'
     ? detectAutoPlaybackMode(activeSource.url)
     : modeOverride;
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || isMultiView || effectivePlaybackMode !== 'video') return;
+    if (supportsContainerFullscreen) {
+      video.setAttribute('controlsList', 'nofullscreen');
+    } else {
+      video.removeAttribute('controlsList');
+    }
+  }, [
+    supportsContainerFullscreen,
+    isMultiView,
+    effectivePlaybackMode,
+    activeSource?.id,
+    activeSource?.enabled,
+    canViewContent,
+    videoRef,
+  ]);
+
+  useEffect(() => {
+    const enteredFullscreen = isFullscreen && !prevFullscreenRef.current;
+    const enteredStage = isOledStageMode && !prevStageModeRef.current;
+    prevFullscreenRef.current = isFullscreen;
+    prevStageModeRef.current = isOledStageMode;
+
+    if (
+      (enteredFullscreen || enteredStage) &&
+      !isMultiView &&
+      canViewContent &&
+      activeSource?.enabled &&
+      effectivePlaybackMode === 'video' &&
+      streamInfoOsdModeRef.current === 'startup'
+    ) {
+      showTemporaryStreamInfo(9500);
+    }
+  }, [
+    isFullscreen,
+    isOledStageMode,
+    isMultiView,
+    canViewContent,
+    activeSource?.enabled,
+    effectivePlaybackMode,
+    showTemporaryStreamInfo,
+  ]);
 
   const browserSupportsPip = isPipSupported(videoRef.current);
   const canTogglePip =
@@ -727,7 +807,7 @@ export function PlayerSection({
           clearStartupInfoTimer();
           setIsStartupInfoVisible(false);
         } else {
-          showTemporaryStreamInfo(6500);
+          showTemporaryStreamInfo(9500);
         }
         return;
       }
@@ -916,7 +996,7 @@ export function PlayerSection({
         const hadPrevious = Boolean(lastAnnouncedResRef.current);
         lastAnnouncedResRef.current = nextRes;
         if (streamInfoOsdModeRef.current === 'startup' && (!video.paused || hadPrevious)) {
-          showTemporaryStreamInfo(hadPrevious ? 5500 : 6500);
+          showTemporaryStreamInfo(hadPrevious ? 9500 : 11000);
         }
       }
     };
@@ -976,7 +1056,7 @@ export function PlayerSection({
     const onPlaying = () => {
       updateResolution(true);
       if (streamInfoOsdModeRef.current === 'startup') {
-        showTemporaryStreamInfo(6500);
+        showTemporaryStreamInfo(11000);
       }
       scheduleFastFpsWarmup();
     };
@@ -1003,7 +1083,7 @@ export function PlayerSection({
     if (!video.paused && video.readyState >= 2) {
       updateResolution(true);
       if (streamInfoOsdModeRef.current === 'startup') {
-        showTemporaryStreamInfo(6500);
+        showTemporaryStreamInfo(11000);
       }
       scheduleFastFpsWarmup();
     }
@@ -1154,13 +1234,15 @@ export function PlayerSection({
     actionNotice ||
     (!isMultiView && playerState === 'loading' ? playerMessage : '');
 
-  const shouldShowStreamInfoOsd =
+  const canRenderStreamInfoOsd =
     !isMultiView &&
     canViewContent &&
     Boolean(activeSource?.enabled) &&
     effectivePlaybackMode === 'video' &&
-    playerState !== 'failed' &&
-    (streamInfoOsdMode === 'always' || isStartupInfoVisible);
+    playerState !== 'failed';
+
+  const shouldShowStreamInfoOsd =
+    canRenderStreamInfoOsd && (streamInfoOsdMode === 'always' || isStartupInfoVisible);
 
   const availableResolutionListText =
     qualityState.levels.length > 1
@@ -1898,36 +1980,49 @@ export function PlayerSection({
 
         <div
           ref={playerContainerRef}
+          onMouseMove={!isMultiView ? wakeVideoHoverUi : undefined}
+          onMouseLeave={!isMultiView ? hideVideoHoverUi : undefined}
+          onTouchStart={!isMultiView ? wakeVideoHoverUi : undefined}
           onDoubleClick={() => {
-            if (!isMultiView && activeSource?.enabled) {
+            if (isMultiView || !activeSource?.enabled) return;
+            if (isOledStageMode && !isFullscreen) {
+              onToggleOledStageMode();
+              return;
+            }
+            if (supportsContainerFullscreen) {
+              onToggleFullscreen();
+            } else {
               onToggleOledStageMode();
             }
           }}
-          className={
+          className={`${
             isMultiView
               ? 'relative w-full bg-black p-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto'
               : isOledStageMode
               ? 'relative h-full w-full flex-1 min-h-0 bg-black'
               : 'relative aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
-          }
+          } ${isFullscreen && !isVideoHoverActive ? 'oled-hide-cursor' : ''}`}
         >
-          {shouldShowStreamInfoOsd && (
+          {canRenderStreamInfoOsd && (
             <div
-              className={`pointer-events-none absolute z-30 flex max-w-[92%] flex-col gap-1 rounded-xl border border-zinc-700/85 bg-black/80 px-3.5 py-2 shadow-2xl backdrop-blur-md transition-all duration-300 ${
-                isOledStageMode && !shouldHideStageChrome ? 'left-4 top-16' : 'left-3.5 top-3.5'
-              }`}
+              aria-hidden={!shouldShowStreamInfoOsd}
+              className={`pointer-events-none absolute z-30 flex max-w-[88%] flex-col gap-0.5 rounded-lg border border-white/10 bg-black/35 px-2.5 py-1.5 shadow-sm backdrop-blur-[2px] transition-opacity duration-500 ${
+                isOledStageMode && !isFullscreen && !shouldHideStageChrome
+                  ? 'left-3.5 top-14'
+                  : 'left-3.5 top-3.5'
+              } ${shouldShowStreamInfoOsd ? 'opacity-85' : 'opacity-0'}`}
             >
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 {videoQualityTier && (
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[11px] font-bold tracking-wide ${
+                    className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold tracking-wide ${
                       videoQualityTier.includes('4K') ||
                       videoQualityTier.includes('2K') ||
                       videoQualityTier.includes('1080p')
-                        ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-200'
+                        ? 'border-cyan-300/25 bg-cyan-400/10 text-cyan-100/90'
                         : videoQualityTier.includes('720p')
-                        ? 'border-sky-400/50 bg-sky-500/15 text-sky-200'
-                        : 'border-zinc-600 bg-zinc-800/90 text-zinc-200'
+                        ? 'border-sky-300/25 bg-sky-400/10 text-sky-100/90'
+                        : 'border-white/15 bg-white/5 text-zinc-200/85'
                     }`}
                   >
                     {videoQualityTier}
@@ -1935,25 +2030,25 @@ export function PlayerSection({
                 )}
 
                 <span
-                  className={`font-semibold tracking-tight text-white ${
-                    isTvMode ? 'text-base' : 'text-sm'
+                  className={`font-medium tracking-tight text-white/90 ${
+                    isTvMode ? 'text-sm' : 'text-xs'
                   }`}
                 >
-                  {videoResolution !== '-' ? videoResolution : 'Cozunurluk okunuyor...'}
+                  {videoResolution !== '-' ? videoResolution : 'Cozunurluk...'}
                 </span>
 
-                <span className="text-zinc-600">•</span>
+                <span className="text-white/25">•</span>
 
                 {videoFps === '-' ? (
-                  <span className="text-xs text-zinc-400">FPS olculuyor...</span>
+                  <span className="text-[11px] text-zinc-300/70">FPS...</span>
                 ) : numericFps !== null && numericFps >= 45 ? (
-                  <span className="rounded-md border border-emerald-400/55 bg-emerald-500/15 px-2 py-0.5 text-xs font-semibold text-emerald-200">
+                  <span className="rounded border border-emerald-300/25 bg-emerald-400/10 px-1.5 py-0.5 text-[11px] font-medium text-emerald-100/90">
                     {videoFps}
                   </span>
                 ) : (
                   <span
-                    className={`text-xs font-medium ${
-                      numericFps !== null ? 'text-amber-200' : 'text-zinc-400'
+                    className={`text-[11px] font-medium ${
+                      numericFps !== null ? 'text-amber-100/85' : 'text-zinc-300/75'
                     }`}
                   >
                     {videoFps}
@@ -1961,17 +2056,91 @@ export function PlayerSection({
                 )}
 
                 {engineLabel && (
-                  <span className="hidden text-[11px] text-zinc-400 sm:inline">
+                  <span className="hidden text-[10px] text-zinc-200/65 sm:inline">
                     • {engineLabel}
                   </span>
                 )}
               </div>
 
               {availableResolutionListText && (
-                <p className="text-[11px] text-zinc-400">
-                  Mevcut cozunurlukler:{' '}
-                  <span className="font-medium text-zinc-200">{availableResolutionListText}</span>
+                <p className="text-[10px] text-zinc-300/70">
+                  Kaliteler:{' '}
+                  <span className="font-medium text-zinc-100/85">
+                    {availableResolutionListText}
+                  </span>
                 </p>
+              )}
+            </div>
+          )}
+
+          {!isMultiView && canViewContent && activeSource?.enabled && (
+            <div
+              onClick={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => event.stopPropagation()}
+              className={`absolute right-3.5 z-30 flex items-center gap-1 rounded-lg border border-white/15 bg-black/45 p-1 text-xs text-white/90 backdrop-blur-sm transition-opacity duration-300 ${
+                isOledStageMode && !isFullscreen && !shouldHideStageChrome ? 'top-14' : 'top-3.5'
+              } ${
+                isVideoHoverActive
+                  ? 'opacity-90 hover:bg-black/70 hover:opacity-100'
+                  : 'pointer-events-none opacity-0'
+              }`}
+            >
+              {effectivePlaybackMode === 'video' && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isStartupInfoVisible && streamInfoOsdMode !== 'always') {
+                      clearStartupInfoTimer();
+                      setIsStartupInfoVisible(false);
+                    } else {
+                      showTemporaryStreamInfo(9500);
+                    }
+                  }}
+                  className="rounded px-2 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/10 hover:text-white"
+                  title="Cozunurluk ve FPS bilgisini goster/gizle (Kisayol: I)"
+                >
+                  ⓘ Bilgi
+                </button>
+              )}
+
+              {isFullscreen && (
+                <>
+                  <button
+                    type="button"
+                    onClick={onPreviousSource}
+                    className="rounded px-2 py-1 text-[11px] text-zinc-200 transition hover:bg-white/10 hover:text-white"
+                    title="Onceki Kanal"
+                  >
+                    ◀
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onReloadActiveSource}
+                    className="rounded px-2 py-1 text-[11px] text-cyan-200 transition hover:bg-white/10"
+                    title="Yayini Yenile (R)"
+                  >
+                    ↻
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onNextSource}
+                    className="rounded px-2 py-1 text-[11px] text-zinc-200 transition hover:bg-white/10 hover:text-white"
+                    title="Sonraki Kanal"
+                  >
+                    ▶
+                  </button>
+                </>
+              )}
+
+              {supportsContainerFullscreen && (
+                <button
+                  type="button"
+                  onClick={onToggleFullscreen}
+                  className="rounded px-2 py-1 text-[11px] font-medium text-white transition hover:bg-white/15"
+                  title={isFullscreen ? 'Tam ekrandan cik (Esc)' : 'Tam ekran yap (Cift tiklama)'}
+                >
+                  {isFullscreen ? '✕ Tam Ekrandan Cik' : '⛶ Tam Ekran'}
+                </button>
               )}
             </div>
           )}

@@ -58,6 +58,7 @@ export function MultiViewPlayerTile({
   const playbackMode = activeUrl && isDirectMediaUrl(activeUrl) ? 'video' : 'iframe';
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const tileBoxRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<AttachedStreamController | null>(null);
   const allowAudioRef = useRef(allowAudio);
   const autoCatchUpRef = useRef(autoCatchUpEnabled);
@@ -76,8 +77,17 @@ export function MultiViewPlayerTile({
   const [tileFps, setTileFps] = useState('-');
   const [tileNumericFps, setTileNumericFps] = useState<number | null>(null);
   const [showTileInfoOsd, setShowTileInfoOsd] = useState(false);
+  const [isTileFullscreen, setIsTileFullscreen] = useState(false);
   const tileInfoTimerRef = useRef<number | null>(null);
   const lastTileResRef = useRef('');
+
+  const supportsContainerFullscreen =
+    typeof document !== 'undefined' &&
+    Boolean(
+      document.documentElement?.requestFullscreen ||
+        (document.documentElement as HTMLElement & { webkitRequestFullscreen?: unknown })
+          ?.webkitRequestFullscreen,
+    );
 
   const effectiveReloadKey = reloadSignal + localReloadCount;
   const canUsePip = playbackMode === 'video' && isPipSupported(videoRef.current);
@@ -229,7 +239,7 @@ export function MultiViewPlayerTile({
     };
   }, [source?.id, activeUrl, playbackMode, effectiveReloadKey, safeVariantIndex, tryAdvanceBackupOrFail]);
 
-  const triggerTileStartupInfo = useCallback((durationMs = 5500) => {
+  const triggerTileStartupInfo = useCallback((durationMs = 9500) => {
     if (tileInfoTimerRef.current !== null) {
       window.clearTimeout(tileInfoTimerRef.current);
     }
@@ -238,6 +248,61 @@ export function MultiViewPlayerTile({
       setShowTileInfoOsd(false);
       tileInfoTimerRef.current = null;
     }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || playbackMode !== 'video') return;
+    if (supportsContainerFullscreen) {
+      video.setAttribute('controlsList', 'nofullscreen');
+    } else {
+      video.removeAttribute('controlsList');
+    }
+  }, [supportsContainerFullscreen, playbackMode, source?.id, activeUrl]);
+
+  useEffect(() => {
+    const doc = document as Document & { webkitFullscreenElement?: Element | null };
+    const syncTileFs = () => {
+      const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement;
+      const nowFs = Boolean(fsEl && tileBoxRef.current && fsEl === tileBoxRef.current);
+      setIsTileFullscreen((prev) => {
+        if (!prev && nowFs && playbackMode === 'video') {
+          triggerTileStartupInfo(9500);
+        }
+        return nowFs;
+      });
+    };
+    document.addEventListener('fullscreenchange', syncTileFs);
+    document.addEventListener('webkitfullscreenchange', syncTileFs as EventListener);
+    return () => {
+      document.removeEventListener('fullscreenchange', syncTileFs);
+      document.removeEventListener('webkitfullscreenchange', syncTileFs as EventListener);
+    };
+  }, [playbackMode, triggerTileStartupInfo]);
+
+  const handleToggleTileFullscreen = useCallback(async () => {
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement;
+    if (fsEl) {
+      if (document.exitFullscreen) {
+        await document.exitFullscreen();
+      } else if (doc.webkitExitFullscreen) {
+        await doc.webkitExitFullscreen();
+      }
+      return;
+    }
+    const box = tileBoxRef.current as
+      | (HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void })
+      | null;
+    if (!box) return;
+    if (box.requestFullscreen) {
+      await box.requestFullscreen();
+    } else if (box.webkitRequestFullscreen) {
+      await box.webkitRequestFullscreen();
+    }
   }, []);
 
   useEffect(() => {
@@ -287,7 +352,7 @@ export function MultiViewPlayerTile({
       setTileQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
       if (announce && nextRes !== '-' && nextRes !== lastTileResRef.current) {
         lastTileResRef.current = nextRes;
-        triggerTileStartupInfo(5500);
+        triggerTileStartupInfo(9500);
       }
     };
 
@@ -313,7 +378,7 @@ export function MultiViewPlayerTile({
     const onResize = () => syncRes(true);
     const onPlaying = () => {
       syncRes(true);
-      triggerTileStartupInfo(5500);
+      triggerTileStartupInfo(9500);
       clearWarm();
       lastFrames = readDecodedFrameCount(video);
       lastTs = performance.now();
@@ -495,6 +560,19 @@ export function MultiViewPlayerTile({
           </select>
         )}
 
+        {supportsContainerFullscreen && source && (
+          <button
+            type="button"
+            onClick={() => void handleToggleTileFullscreen()}
+            className={`rounded border border-zinc-700 px-2 py-0.5 font-medium text-zinc-300 transition hover:border-cyan-400 hover:text-cyan-200 ${
+              compact ? 'text-[10px]' : 'text-[11px]'
+            }`}
+            title="Bu pencereyi tam ekran yap"
+          >
+            ⛶
+          </button>
+        )}
+
         {canUsePip && (
           <button
             type="button"
@@ -552,31 +630,55 @@ export function MultiViewPlayerTile({
       </div>
 
       <div
+        ref={tileBoxRef}
+        onDoubleClick={() => {
+          if (supportsContainerFullscreen && source) {
+            void handleToggleTileFullscreen();
+          }
+        }}
         className={`relative w-full overflow-hidden rounded bg-black ${
           compact ? 'min-h-0 flex-1' : 'aspect-video'
         }`}
       >
-        {playbackMode === 'video' && showTileInfoOsd && tileState !== 'failed' && (
-          <div className="pointer-events-none absolute left-2 top-2 z-20 flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-700/85 bg-black/80 px-2.5 py-1 text-[11px] shadow-lg backdrop-blur-sm">
+        {playbackMode === 'video' && tileState !== 'failed' && (
+          <div
+            aria-hidden={!showTileInfoOsd}
+            className={`pointer-events-none absolute left-2.5 top-2.5 z-20 flex flex-wrap items-center gap-1.5 rounded-lg border border-white/10 bg-black/35 px-2 py-1 text-[11px] shadow-sm backdrop-blur-[2px] transition-opacity duration-500 ${
+              showTileInfoOsd ? 'opacity-85' : 'opacity-0'
+            }`}
+          >
             {tileQualityTier && (
-              <span className="rounded border border-cyan-400/50 bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+              <span className="rounded border border-cyan-300/25 bg-cyan-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-100/90">
                 {tileQualityTier}
               </span>
             )}
-            <span className="font-semibold text-white">
+            <span className="font-medium text-white/90">
               {tileResolution !== '-' ? tileResolution : 'Okunuyor...'}
             </span>
-            <span className="text-zinc-500">•</span>
+            <span className="text-white/25">•</span>
             <span
               className={
                 tileNumericFps !== null && tileNumericFps >= 45
-                  ? 'font-semibold text-emerald-300'
-                  : 'text-zinc-300'
+                  ? 'font-medium text-emerald-100/90'
+                  : 'text-zinc-300/80'
               }
             >
               {tileFps !== '-' ? tileFps : 'FPS...'}
             </span>
           </div>
+        )}
+        {isTileFullscreen && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void handleToggleTileFullscreen();
+            }}
+            onDoubleClick={(event) => event.stopPropagation()}
+            className="absolute right-3 top-3 z-20 rounded-lg border border-white/15 bg-black/45 px-2.5 py-1 text-xs text-white/90 backdrop-blur-sm transition hover:bg-black/75"
+          >
+            ✕ Tam Ekrandan Cik
+          </button>
         )}
         {!source || !activeUrl ? (
           <div className="flex h-full items-center justify-center text-xs text-zinc-500">
