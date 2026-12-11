@@ -1,5 +1,7 @@
 import { isHuhuPlayUrl, parseHuhuPlayTarget } from './huhuHelpers';
 import type {
+  CinemaMetadata,
+  CinemaSubtitleTrack,
   SourceCategory,
   StoredSourceCategory,
   StreamSource,
@@ -11,6 +13,7 @@ export const STREAM_INFO_OSD_MODE_KEY = 'stream-hub-info-osd-mode-v1';
 export const LEGACY_FILM_PREFIX = '[FILM] ';
 export const MUSIC_CATEGORY_PREFIX = '[MUZIK] ';
 export const HIDDEN_CATEGORY_PREFIX = '[GIZLI] ';
+export const IZLE_META_LINE_PREFIX = '#IZLE_META:';
 
 export const AUTO_SWITCH_MIN_SOURCE_WAIT_MS = 3500;
 export const AUTO_HEALTH_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -79,11 +82,106 @@ export function normalizeUrl(input: string): string {
   return `https://${trimmed}`;
 }
 
+export function sanitizeCinemaMetadata(input: unknown): CinemaMetadata | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const raw = input as Partial<CinemaMetadata>;
+  const cleaned: CinemaMetadata = {};
+
+  if (raw.mediaType === 'movie' || raw.mediaType === 'series') {
+    cleaned.mediaType = raw.mediaType;
+  }
+  const strFields = [
+    'imdbId',
+    'poster',
+    'backdrop',
+    'year',
+    'rating',
+    'runtime',
+    'overview',
+    'director',
+    'cast',
+  ] as const;
+
+  for (const key of strFields) {
+    const val = raw[key];
+    if (typeof val === 'string' && val.trim()) {
+      cleaned[key] = val.trim();
+    }
+  }
+
+  if (Array.isArray(raw.genres)) {
+    const genres = raw.genres
+      .map((g) => (typeof g === 'string' ? g.trim() : ''))
+      .filter(Boolean)
+      .slice(0, 8);
+    if (genres.length > 0) cleaned.genres = genres;
+  }
+
+  if (typeof raw.shared === 'boolean') {
+    cleaned.shared = raw.shared;
+  }
+
+  if (Array.isArray(raw.variantLabels)) {
+    const labels = raw.variantLabels.map((lbl) => (typeof lbl === 'string' ? lbl.trim() : ''));
+    if (labels.some(Boolean)) {
+      cleaned.variantLabels = labels;
+    }
+  }
+
+  if (Array.isArray(raw.subtitles)) {
+    const subs: CinemaSubtitleTrack[] = [];
+    for (const sub of raw.subtitles) {
+      if (!sub || typeof sub !== 'object') continue;
+      const s = sub as Partial<CinemaSubtitleTrack>;
+      const url = typeof s.url === 'string' ? s.url.trim() : '';
+      if (!url || !isValidUrl(normalizeUrl(url))) continue;
+      subs.push({
+        label: typeof s.label === 'string' && s.label.trim() ? s.label.trim() : 'Altyazi',
+        lang: typeof s.lang === 'string' && s.lang.trim() ? s.lang.trim() : 'tr',
+        url: normalizeUrl(url),
+      });
+    }
+    if (subs.length > 0) cleaned.subtitles = subs;
+  }
+
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
+export function extractCinemaMetaFromRawUrl(rawUrl: unknown): CinemaMetadata | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.includes(IZLE_META_LINE_PREFIX)) {
+    return undefined;
+  }
+  const lines = rawUrl.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith(IZLE_META_LINE_PREFIX)) {
+      const jsonStr = trimmed.slice(IZLE_META_LINE_PREFIX.length).trim();
+      if (!jsonStr) continue;
+      try {
+        return sanitizeCinemaMetadata(JSON.parse(jsonStr));
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function areCinemaMetaListsEqual(a: StreamSource[], b: StreamSource[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const metaA = a[i].cinemaMeta ? JSON.stringify(a[i].cinemaMeta) : '';
+    const metaB = b[i].cinemaMeta ? JSON.stringify(b[i].cinemaMeta) : '';
+    if (metaA !== metaB) return false;
+  }
+  return true;
+}
+
 export function splitRawUrlCandidates(raw: string): string[] {
   return raw
     .split(/\r?\n|\s*\|\|\s*/)
     .map((part) => part.trim())
-    .filter(Boolean);
+    .filter((part) => Boolean(part) && !part.startsWith('#'));
 }
 
 export function parseSourceUrlList(rawUrl: unknown, rawUrls?: unknown): string[] {
@@ -103,6 +201,7 @@ export function parseSourceUrlList(rawUrl: unknown, rawUrls?: unknown): string[]
   const validUrls: string[] = [];
 
   for (const candidate of rawParts) {
+    if (candidate.startsWith('#')) continue;
     const normalized = normalizeUrl(candidate);
     if (!isValidUrl(normalized)) continue;
     const key = normalized.toLowerCase();
@@ -114,11 +213,22 @@ export function parseSourceUrlList(rawUrl: unknown, rawUrls?: unknown): string[]
   return validUrls;
 }
 
-export function serializeSourceUrls(urls: string[]): string {
-  return parseSourceUrlList('', urls).join('\n');
+export function serializeSourceUrls(urls: string[], cinemaMeta?: CinemaMetadata): string {
+  const cleanUrls = parseSourceUrlList('', urls);
+  if (cleanUrls.length === 0) return '';
+  const sanitizedMeta = sanitizeCinemaMetadata(cinemaMeta);
+  if (!sanitizedMeta) {
+    return cleanUrls.join('\n');
+  }
+  return `${cleanUrls.join('\n')}\n${IZLE_META_LINE_PREFIX}${JSON.stringify(sanitizedMeta)}`;
 }
 
-export function getSourceVariantLabel(index: number): string {
+export function getSourceVariantLabel(
+  index: number,
+  customLabels?: ReadonlyArray<string>,
+): string {
+  const custom = customLabels?.[index]?.trim();
+  if (custom) return custom;
   return index === 0 ? 'Ana Yayin' : `Yedek ${index}`;
 }
 
@@ -453,6 +563,9 @@ export function sanitizeSources(input: unknown): StreamSource[] {
         return null;
       }
 
+      const parsedMeta =
+        sanitizeCinemaMetadata(source.cinemaMeta) ?? extractCinemaMetaFromRawUrl(source.url);
+
       return {
         id: source.id && source.id.trim() ? source.id : crypto.randomUUID(),
         name: stripCategoryPrefixes(rawName),
@@ -460,6 +573,7 @@ export function sanitizeSources(input: unknown): StreamSource[] {
         urls: parsedUrls,
         category: displayCategory,
         enabled: source.enabled ?? true,
+        ...(parsedMeta ? { cinemaMeta: parsedMeta } : {}),
       } satisfies StreamSource;
     })
     .filter((item): item is StreamSource => Boolean(item));

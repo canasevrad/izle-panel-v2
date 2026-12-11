@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminAccessPanels } from './components/AdminAccessPanels';
 import { AuthPanel } from './components/AuthPanel';
+import type { CinemaEditorSubmitPayload } from './components/CinemaEditorModal';
+import { CinemaHubSection } from './components/CinemaHubSection';
+import type { BulkCinemaImportItem } from './components/CinemaVodImportModal';
 import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
@@ -27,6 +30,7 @@ import {
   fetchViewerEmails,
   hasCloudConfigured,
   insertAccessLog,
+  insertCloudSource,
   isAdminEmail,
   persistCloudSourceOrder,
   signOutCloudSession,
@@ -48,7 +52,14 @@ import type {
   StorageMode,
   StreamSource,
   TvPlayerControl,
+  WorkspaceMode,
 } from './types/stream';
+import {
+  loadCinemaProgressMap,
+  removeCinemaProgressEntry,
+  saveCinemaProgressEntry,
+  type CinemaWatchProgress,
+} from './utils/cinemaHelpers';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
 import { isHighFpsValue } from './utils/fpsProbeHelpers';
 import {
@@ -63,6 +74,7 @@ import {
 } from './utils/instantLinkHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
+  areCinemaMetaListsEqual,
   AUTO_SWITCH_MIN_SOURCE_WAIT_MS,
   buildReorderedList,
   categoryLabel,
@@ -88,6 +100,12 @@ export default function App() {
   const [activeSourceId, setActiveSourceId] = useState('');
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('live');
+  const [isCinemaPlaying, setIsCinemaPlaying] = useState(false);
+  const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
+  const [cinemaProgressMap, setCinemaProgressMap] = useState<Record<string, CinemaWatchProgress>>(
+    {},
+  );
   const [sidebarTab, setSidebarTab] = useState<'channels' | 'remote' | 'manage'>('channels');
   const [isChannelManageMode, setIsChannelManageMode] = useState(false);
   const [leftPanelMode, setLeftPanelMode] = useState<LeftPanelMode>('open');
@@ -193,6 +211,7 @@ export default function App() {
 
   useEffect(() => {
     setFavoriteIdList(loadFavoriteIds(favoriteScope));
+    setCinemaProgressMap(loadCinemaProgressMap(favoriteScope));
   }, [favoriteScope]);
 
   const favoriteIds = useMemo(() => new Set(favoriteIdList), [favoriteIdList]);
@@ -216,11 +235,16 @@ export default function App() {
         : sources.filter(
             (source) =>
               source.enabled &&
-              source.category !== 'film' &&
               source.category !== 'music' &&
-              source.category !== 'hidden',
+              source.category !== 'hidden' &&
+              (source.category !== 'film' || source.cinemaMeta?.shared !== false),
           ),
     [isAdmin, sources],
+  );
+
+  const cinemaSources = useMemo(
+    () => accessibleSources.filter((source) => source.enabled && source.category === 'film'),
+    [accessibleSources],
   );
 
   const disabledSourcesCount = useMemo(
@@ -391,6 +415,10 @@ export default function App() {
   const baseFilteredSources = useMemo(() => {
     let filtered = accessibleSources;
 
+    if (!isAdmin) {
+      filtered = filtered.filter((source) => source.category !== 'film');
+    }
+
     if (selectedCategoryFilter === 'favorites') {
       filtered = filtered.filter((source) => favoriteIds.has(source.id));
     } else if (selectedCategoryFilter !== 'all') {
@@ -437,7 +465,10 @@ export default function App() {
 
   // Tam ekran, OLED Sahne veya sol kanal listesi gizliyken arka plan otomatik taramayi durdur (TV'de sifir yuk)
   const pauseBackgroundFpsScan =
-    isOledStageMode || isFullscreen || (!isLeftPanelOpen && sidebarTab === 'channels');
+    workspaceMode === 'cinema' ||
+    isOledStageMode ||
+    isFullscreen ||
+    (!isLeftPanelOpen && sidebarTab === 'channels');
 
   const {
     sourceHealthById,
@@ -1346,7 +1377,10 @@ export default function App() {
       }
 
       const currentSources = sourcesRef.current;
-      if (areSourceListsEqual(currentSources, result.sources)) {
+      if (
+        areSourceListsEqual(currentSources, result.sources) &&
+        areCinemaMetaListsEqual(currentSources, result.sources)
+      ) {
         return null;
       }
 
@@ -1888,6 +1922,7 @@ export default function App() {
         urls: mergedUrls,
         category: target.category,
         enabled: target.enabled,
+        cinemaMeta: target.cinemaMeta,
       });
 
       if (result.errorMessage) {
@@ -1934,6 +1969,7 @@ export default function App() {
         urls: mergedUrls,
         category: toTarget.category,
         enabled: toTarget.enabled,
+        cinemaMeta: toTarget.cinemaMeta,
       });
       if (updateRes.errorMessage) {
         setPlayerState('failed');
@@ -1987,6 +2023,7 @@ export default function App() {
         urls: targetUrls,
         category: target.category,
         enabled: nextEnabled,
+        cinemaMeta: target.cinemaMeta,
       });
 
       if (result.errorMessage) {
@@ -2069,11 +2106,14 @@ export default function App() {
       }
     }
 
+    const existingTarget = sources.find((s) => s.id === id);
+
     if (storageMode === 'cloud' && supabase) {
       const result = await updateCloudSource(id, {
         name: updates.name,
         urls: normalizedUrls,
         category: updates.category,
+        cinemaMeta: existingTarget?.cinemaMeta,
       });
 
       if (result.errorMessage) {
@@ -2194,6 +2234,196 @@ export default function App() {
     setPlayerMessage('A-Z siralama uygulandi.');
   }
 
+  const handleCinemaProgressUpdate = useCallback(
+    (report: {
+      sourceId: string;
+      variantIndex: number;
+      positionSec: number;
+      durationSec: number;
+    }) => {
+      const updated = saveCinemaProgressEntry(favoriteScope, {
+        sourceId: report.sourceId,
+        variantIndex: report.variantIndex,
+        positionSec: report.positionSec,
+        durationSec: report.durationSec,
+        updatedAt: Date.now(),
+      });
+      setCinemaProgressMap(updated);
+    },
+    [favoriteScope],
+  );
+
+  const handleClearCinemaProgress = useCallback(
+    (sourceId: string) => {
+      setCinemaProgressMap(removeCinemaProgressEntry(favoriteScope, sourceId));
+    },
+    [favoriteScope],
+  );
+
+  const handlePlayCinemaSource = useCallback(
+    (sourceId: string, variantIdx: number, resumeSec = 0) => {
+      if (isMultiView) {
+        setMultiViewMode('single');
+      }
+      setCinemaResumeSec(resumeSec > 5 ? Math.floor(resumeSec) : 0);
+      selectSourceWithVariant(sourceId, variantIdx);
+      setWorkspaceMode('cinema');
+      setIsCinemaPlaying(true);
+    },
+    [isMultiView, selectSourceWithVariant],
+  );
+
+  const handleSwitchToLiveTv = useCallback(() => {
+    setIsOledStageMode(false);
+    setIsCinemaPlaying(false);
+    setCinemaResumeSec(0);
+    setWorkspaceMode('live');
+    if (activeSource?.category === 'film') {
+      const firstLive =
+        accessibleSources.find((s) => s.enabled && s.category !== 'film') ?? null;
+      if (firstLive) {
+        selectSourceWithVariant(firstLive.id, 0);
+      }
+    }
+  }, [accessibleSources, activeSource?.category, selectSourceWithVariant]);
+
+  const handleOpenCinemaShowcase = useCallback(() => {
+    setIsOledStageMode(false);
+    setWorkspaceMode('cinema');
+    setIsCinemaPlaying(false);
+  }, []);
+
+  async function handleSaveCinemaItem(payload: CinemaEditorSubmitPayload): Promise<boolean> {
+    if (!requireAdmin()) return false;
+
+    const cleanUrls = parseSourceUrlList('', payload.urls);
+    if (cleanUrls.length === 0) return false;
+
+    if (payload.existingId) {
+      const existing = sources.find((s) => s.id === payload.existingId);
+      if (!existing) return false;
+
+      if (storageMode === 'cloud' && supabase) {
+        const res = await updateCloudSource(existing.id, {
+          name: payload.name,
+          urls: cleanUrls,
+          category: 'film',
+          enabled: existing.enabled,
+          cinemaMeta: payload.cinemaMeta,
+        });
+        if (res.errorMessage) {
+          setPlayerState('failed');
+          setPlayerMessage(`Film guncellenemedi: ${res.errorMessage}`);
+          return false;
+        }
+      }
+
+      setSources((prev) =>
+        prev.map((item) =>
+          item.id === existing.id
+            ? {
+                ...item,
+                name: payload.name,
+                url: cleanUrls[0],
+                urls: cleanUrls,
+                category: 'film',
+                cinemaMeta: payload.cinemaMeta,
+              }
+            : item,
+        ),
+      );
+      return true;
+    }
+
+    if (storageMode === 'cloud' && supabase) {
+      const sortOrder = supportsCloudOrdering ? sources.length + 1 : undefined;
+      const res = await insertCloudSource(
+        {
+          name: payload.name,
+          urls: cleanUrls,
+          category: 'film',
+          enabled: true,
+          cinemaMeta: payload.cinemaMeta,
+        },
+        sortOrder,
+      );
+      if (res.errorMessage || !res.source) {
+        setPlayerState('failed');
+        setPlayerMessage(`Film kaydedilemedi: ${res.errorMessage ?? 'Bilinmeyen hata'}`);
+        return false;
+      }
+      setSources((prev) => [...prev, res.source!]);
+      return true;
+    }
+
+    const localCreated: StreamSource = {
+      id: crypto.randomUUID(),
+      name: payload.name,
+      url: cleanUrls[0],
+      urls: cleanUrls,
+      category: 'film',
+      enabled: true,
+      cinemaMeta: payload.cinemaMeta,
+    };
+    setSources((prev) => [...prev, localCreated]);
+    return true;
+  }
+
+  async function handleBulkImportCinemaItems(items: BulkCinemaImportItem[]): Promise<number> {
+    if (!requireAdmin() || items.length === 0) return 0;
+
+    const existingNames = new Set(
+      sources
+        .filter((s) => s.category === 'film')
+        .map((s) => s.name.trim().toLowerCase()),
+    );
+
+    const addedSources: StreamSource[] = [];
+    let orderCursor = sources.length + 1;
+
+    for (const item of items) {
+      const key = item.name.trim().toLowerCase();
+      if (!key || existingNames.has(key)) continue;
+      const cleanUrls = parseSourceUrlList('', item.urls);
+      if (cleanUrls.length === 0) continue;
+
+      if (storageMode === 'cloud' && supabase) {
+        const sortOrder = supportsCloudOrdering ? orderCursor : undefined;
+        orderCursor += 1;
+        const res = await insertCloudSource(
+          {
+            name: item.name.trim(),
+            urls: cleanUrls,
+            category: 'film',
+            enabled: true,
+            cinemaMeta: item.cinemaMeta,
+          },
+          sortOrder,
+        );
+        if (res.source && !res.errorMessage) {
+          addedSources.push(res.source);
+          existingNames.add(key);
+        }
+      } else {
+        addedSources.push({
+          id: crypto.randomUUID(),
+          name: item.name.trim(),
+          url: cleanUrls[0],
+          urls: cleanUrls,
+          category: 'film',
+          enabled: true,
+          cinemaMeta: item.cinemaMeta,
+        });
+        existingNames.add(key);
+      }
+    }
+
+    if (addedSources.length > 0) {
+      setSources((prev) => [...prev, ...addedSources]);
+    }
+    return addedSources.length;
+  }
+
   function openActiveSourceInNewTab() {
     if (!activeSource) return;
     const popup = window.open(activeSource.url, '_blank', 'noopener,noreferrer');
@@ -2203,9 +2433,38 @@ export default function App() {
     }
   }
 
+  if (canViewContent && workspaceMode === 'cinema' && !isCinemaPlaying) {
+    return (
+      <CinemaHubSection
+        cinemaSources={cinemaSources}
+        isAdmin={isAdmin}
+        isTvMode={isTvMode}
+        favoriteIds={favoriteIds}
+        onToggleFavorite={handleToggleFavorite}
+        progressMap={cinemaProgressMap}
+        onClearProgress={handleClearCinemaProgress}
+        activeCinemaSourceId={activeSource?.category === 'film' ? activeSource.id : ''}
+        canCastToTv={canCastToTv}
+        onCastCinemaToTv={(sourceId, sourceName, variantIdx) => {
+          castSourceToTv(sourceId, sourceName, variantIdx);
+        }}
+        onPlayCinemaSource={handlePlayCinemaSource}
+        onResumeActivePlayer={
+          activeSource?.category === 'film' ? () => setIsCinemaPlaying(true) : undefined
+        }
+        onSwitchToLiveTv={handleSwitchToLiveTv}
+        onSaveCinemaItem={handleSaveCinemaItem}
+        onBulkImportCinemaItems={handleBulkImportCinemaItems}
+        onDeleteCinemaItem={handleRemoveSource}
+      />
+    );
+  }
+
+  const isCinemaTheaterActive = canViewContent && workspaceMode === 'cinema' && isCinemaPlaying;
+
   return (
     <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
-      {!isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
+      {!isCinemaTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
           onMouseEnter={scheduleLeftPanelOpenFromEdge}
@@ -2216,14 +2475,19 @@ export default function App() {
       <main
         className="mx-auto w-full max-w-[1600px] space-y-4 px-3 py-3 lg:grid lg:h-full lg:min-h-0 lg:grid-rows-[minmax(0,1fr)] lg:gap-4 lg:space-y-0 lg:px-4 lg:py-3 lg:transition-[grid-template-columns] lg:duration-300"
         style={{
-          gridTemplateColumns: isLeftPanelOpen
-            ? 'minmax(320px,390px) minmax(0,1fr)'
-            : '0px minmax(0,1fr)',
+          gridTemplateColumns:
+            !isCinemaTheaterActive && isLeftPanelOpen
+              ? 'minmax(320px,390px) minmax(0,1fr)'
+              : '0px minmax(0,1fr)',
         }}
       >
         <aside
           className={`relative lg:h-full lg:min-h-0 lg:overflow-hidden ${
-            isLeftPanelOpen ? '' : 'pointer-events-none'
+            isCinemaTheaterActive
+              ? 'hidden lg:block lg:pointer-events-none'
+              : isLeftPanelOpen
+              ? ''
+              : 'pointer-events-none'
           }`}
           onMouseEnter={clearLeftPanelCloseTimer}
           onMouseLeave={scheduleLeftPanelClose}
@@ -2272,6 +2536,16 @@ export default function App() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
+                  {canViewContent && (
+                    <button
+                      type="button"
+                      onClick={handleOpenCinemaShowcase}
+                      className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2.5 py-0.5 text-[11px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
+                      title="Stremio tarzi Film & Dizi Sinema Vitrinini ac"
+                    >
+                      🎬 Sinema
+                    </button>
+                  )}
                   {authUserEmail && (
                     <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
                       {isAdmin ? 'Admin' : 'Izleyici'}
@@ -2551,6 +2825,10 @@ export default function App() {
         )}
 
         <PlayerSection
+          workspaceMode={isCinemaTheaterActive ? 'cinema' : 'live'}
+          onReturnToCinemaCatalog={handleOpenCinemaShowcase}
+          initialResumePositionSec={isCinemaTheaterActive ? cinemaResumeSec : 0}
+          onCinemaProgressUpdate={handleCinemaProgressUpdate}
           activeSource={activeSource}
           activeVariantIndex={safeActiveVariantIndex}
           activeVariantCount={activeVariantUrls.length}

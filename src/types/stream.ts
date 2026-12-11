@@ -6,6 +6,33 @@ export type CategoryFilter = 'all' | 'favorites' | SourceCategory;
 
 export type SourceStatusFilter = 'all' | 'enabled' | 'disabled';
 
+export type WorkspaceMode = 'live' | 'cinema';
+
+export type CinemaMediaType = 'movie' | 'series';
+
+export type CinemaSubtitleTrack = {
+  label: string;
+  lang: string;
+  url: string;
+};
+
+export type CinemaMetadata = {
+  mediaType?: CinemaMediaType;
+  imdbId?: string;
+  poster?: string;
+  backdrop?: string;
+  year?: string;
+  rating?: string;
+  runtime?: string;
+  genres?: string[];
+  overview?: string;
+  director?: string;
+  cast?: string;
+  shared?: boolean;
+  variantLabels?: string[];
+  subtitles?: CinemaSubtitleTrack[];
+};
+
 export type StreamSource = {
   id: string;
   name: string;
@@ -13,6 +40,7 @@ export type StreamSource = {
   urls: string[];
   category: SourceCategory;
   enabled: boolean;
+  cinemaMeta?: CinemaMetadata;
 };
 
 export type AccessLogEventType = 'login' | 'logout';

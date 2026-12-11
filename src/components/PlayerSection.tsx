@@ -1,4 +1,12 @@
-import { MutableRefObject, RefObject, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  ChangeEvent,
+  MutableRefObject,
+  RefObject,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
 import type {
   LeftPanelMode,
   MultiViewMode,
@@ -8,7 +16,14 @@ import type {
   StreamSource,
   TvFocusArea,
   TvPlayerControl,
+  WorkspaceMode,
 } from '../types/stream';
+import {
+  convertSrtOrVttTextToVttBlobUrl,
+  decodeSubtitleBytesWithTurkishFallback,
+  formatDurationClock,
+  loadRemoteSubtitleAsVttBlobUrl,
+} from '../utils/cinemaHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import {
   exitVideoPipIfActive,
@@ -48,6 +63,15 @@ import { MultiViewPlayerTile } from './MultiViewPlayerTile';
 import { TvCodeReceiverCard } from './TvCodeReceiverCard';
 
 type PlayerSectionProps = {
+  workspaceMode?: WorkspaceMode;
+  onReturnToCinemaCatalog?: () => void;
+  initialResumePositionSec?: number;
+  onCinemaProgressUpdate?: (report: {
+    sourceId: string;
+    variantIndex: number;
+    positionSec: number;
+    durationSec: number;
+  }) => void;
   activeSource: StreamSource | null;
   activeVariantIndex: number;
   activeVariantCount: number;
@@ -113,6 +137,10 @@ type PlayerSectionProps = {
 };
 
 export function PlayerSection({
+  workspaceMode = 'live',
+  onReturnToCinemaCatalog,
+  initialResumePositionSec = 0,
+  onCinemaProgressUpdate,
   activeSource,
   activeVariantIndex,
   activeVariantCount,
@@ -203,6 +231,24 @@ export function PlayerSection({
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const [isSubtitleMenuOpen, setIsSubtitleMenuOpen] = useState(false);
+  const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off');
+  const [activeSubtitleLabel, setActiveSubtitleLabel] = useState<string>('Turkce');
+  const [subtitleBlobUrl, setSubtitleBlobUrl] = useState<string>('');
+  const [customSubUrlInput, setCustomSubUrlInput] = useState<string>('');
+  const [isLoadingSubtitle, setIsLoadingSubtitle] = useState(false);
+  const [subtitleFeedback, setSubtitleFeedback] = useState<string>('');
+  const subtitleMenuRef = useRef<HTMLDivElement | null>(null);
+  const subtitleBlobUrlRef = useRef<string>('');
+  const appliedResumeKeyRef = useRef<string>('');
+  const lastProgressSavedAtRef = useRef<number>(0);
+  const cinemaProgressCallbackRef = useRef(onCinemaProgressUpdate);
+  cinemaProgressCallbackRef.current = onCinemaProgressUpdate;
+
+  const isCinemaWorkspace = workspaceMode === 'cinema';
+  const customVariantLabels = activeSource?.cinemaMeta?.variantLabels;
+  const savedCinemaSubtitles = activeSource?.cinemaMeta?.subtitles ?? [];
+
   useEffect(() => {
     if (!isSettingsOpen) return;
 
@@ -226,6 +272,47 @@ export function PlayerSection({
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isSettingsOpen]);
+
+  useEffect(() => {
+    if (!isSubtitleMenuOpen) return;
+
+    function handleSubOutside(event: MouseEvent) {
+      const target = event.target as Node | null;
+      if (subtitleMenuRef.current && target && !subtitleMenuRef.current.contains(target)) {
+        setIsSubtitleMenuOpen(false);
+      }
+    }
+
+    function handleSubEsc(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setIsSubtitleMenuOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleSubOutside);
+    window.addEventListener('keydown', handleSubEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleSubOutside);
+      window.removeEventListener('keydown', handleSubEsc);
+    };
+  }, [isSubtitleMenuOpen]);
+
+  const replaceSubtitleBlob = useCallback((nextBlobUrl: string) => {
+    if (subtitleBlobUrlRef.current) {
+      URL.revokeObjectURL(subtitleBlobUrlRef.current);
+    }
+    subtitleBlobUrlRef.current = nextBlobUrl;
+    setSubtitleBlobUrl(nextBlobUrl);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (subtitleBlobUrlRef.current) {
+        URL.revokeObjectURL(subtitleBlobUrlRef.current);
+        subtitleBlobUrlRef.current = '';
+      }
+    };
+  }, []);
 
   const streamControllerRef = useRef<AttachedStreamController | null>(null);
   const autoCatchUpRef = useRef(autoCatchUpEnabled);
@@ -625,6 +712,174 @@ export function PlayerSection({
     showTemporaryStreamInfo,
   ]);
 
+  const activateRemoteSubtitleTrack = useCallback(
+    async (subUrl: string, label: string, key: string) => {
+      setSubtitleFeedback('');
+      setIsLoadingSubtitle(true);
+      try {
+        const blobUrl = await loadRemoteSubtitleAsVttBlobUrl(subUrl);
+        replaceSubtitleBlob(blobUrl);
+        setActiveSubtitleLabel(label || 'Turkce');
+        setActiveSubtitleKey(key);
+        setSubtitleFeedback(`✓ "${label}" altyazisi aktif.`);
+      } catch (err) {
+        setSubtitleFeedback(
+          err instanceof Error ? `Altyazi yuklenemedi: ${err.message}` : 'Altyazi yuklenemedi.',
+        );
+      } finally {
+        setIsLoadingSubtitle(false);
+      }
+    },
+    [replaceSubtitleBlob],
+  );
+
+  const disableSubtitles = useCallback(() => {
+    replaceSubtitleBlob('');
+    setActiveSubtitleKey('off');
+    setSubtitleFeedback('Altyazi kapatildi.');
+  }, [replaceSubtitleBlob]);
+
+  const handleLocalSubtitleFileChange = useCallback(
+    async (event: ChangeEvent<HTMLInputElement>) => {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      setSubtitleFeedback('');
+      try {
+        const buf = await file.arrayBuffer();
+        const decoded = decodeSubtitleBytesWithTurkishFallback(buf);
+        const blobUrl = convertSrtOrVttTextToVttBlobUrl(decoded);
+        if (!blobUrl) {
+          setSubtitleFeedback('Secilen altyazi dosyasi bos veya gecersiz.');
+          return;
+        }
+        const cleanName = file.name.replace(/\.(srt|vtt|txt)$/i, '').slice(0, 28) || 'Yerel Altyazi';
+        replaceSubtitleBlob(blobUrl);
+        setActiveSubtitleLabel(cleanName);
+        setActiveSubtitleKey('local-file');
+        setSubtitleFeedback(`✓ "${file.name}" altyazisi yuklendi.`);
+      } catch {
+        setSubtitleFeedback('Altyazi dosyasi okunamadi.');
+      }
+    },
+    [replaceSubtitleBlob],
+  );
+
+  useEffect(() => {
+    replaceSubtitleBlob('');
+    setActiveSubtitleKey('off');
+    setSubtitleFeedback('');
+    const firstSavedSub = activeSource?.cinemaMeta?.subtitles?.[0];
+    if (firstSavedSub && activeSource?.enabled && effectivePlaybackMode === 'video') {
+      void activateRemoteSubtitleTrack(firstSavedSub.url, firstSavedSub.label, 'saved-0');
+    }
+  }, [
+    activeSource?.id,
+    activeSource?.url,
+    activeSource?.enabled,
+    activeSource?.cinemaMeta?.subtitles,
+    effectivePlaybackMode,
+    activateRemoteSubtitleTrack,
+    replaceSubtitleBlob,
+  ]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video || !subtitleBlobUrl) return;
+    const enableTrack = () => {
+      for (let i = 0; i < video.textTracks.length; i += 1) {
+        const track = video.textTracks[i];
+        if (track.kind === 'subtitles' || track.kind === 'captions') {
+          track.mode = 'showing';
+        }
+      }
+    };
+    enableTrack();
+    const timer = window.setTimeout(enableTrack, 350);
+    return () => window.clearTimeout(timer);
+  }, [subtitleBlobUrl, videoRef]);
+
+  useEffect(() => {
+    if (
+      isMultiView ||
+      !activeSource ||
+      !activeSource.enabled ||
+      effectivePlaybackMode !== 'video' ||
+      (activeSource.category !== 'film' && !isCinemaWorkspace)
+    ) {
+      return;
+    }
+
+    const video = videoRef.current;
+    if (!video) return;
+
+    const resumeKey = `${activeSource.id}:${activeVariantIndex}:${reloadNonce}:${initialResumePositionSec}`;
+
+    const tryApplyResumeSeek = () => {
+      if (initialResumePositionSec <= 5) return;
+      if (appliedResumeKeyRef.current === resumeKey) return;
+      const dur = video.duration;
+      if (!Number.isFinite(dur) || dur < 45 || dur > 86400) return;
+
+      const safeTarget = Math.min(initialResumePositionSec, Math.max(0, dur - 12));
+      if (safeTarget > 5) {
+        try {
+          video.currentTime = safeTarget;
+          appliedResumeKeyRef.current = resumeKey;
+          showActionNotice(`▶ Kaldigin yerden devam ediliyor (${formatDurationClock(safeTarget)})`);
+        } catch {
+          // Retry on canplay
+        }
+      }
+    };
+
+    const emitProgress = (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastProgressSavedAtRef.current < 5000) return;
+      const dur = video.duration;
+      const pos = video.currentTime;
+      if (!Number.isFinite(dur) || !Number.isFinite(pos) || dur < 45 || dur > 86400) {
+        return;
+      }
+      lastProgressSavedAtRef.current = now;
+      cinemaProgressCallbackRef.current?.({
+        sourceId: activeSource.id,
+        variantIndex: activeVariantIndex,
+        positionSec: pos,
+        durationSec: dur,
+      });
+    };
+
+    const onTimeUpdate = () => emitProgress(false);
+    const onPause = () => emitProgress(true);
+
+    video.addEventListener('loadedmetadata', tryApplyResumeSeek);
+    video.addEventListener('canplay', tryApplyResumeSeek);
+    video.addEventListener('timeupdate', onTimeUpdate);
+    video.addEventListener('pause', onPause);
+
+    if (video.readyState >= 1) {
+      tryApplyResumeSeek();
+    }
+
+    return () => {
+      emitProgress(true);
+      video.removeEventListener('loadedmetadata', tryApplyResumeSeek);
+      video.removeEventListener('canplay', tryApplyResumeSeek);
+      video.removeEventListener('timeupdate', onTimeUpdate);
+      video.removeEventListener('pause', onPause);
+    };
+  }, [
+    activeSource,
+    activeVariantIndex,
+    effectivePlaybackMode,
+    initialResumePositionSec,
+    isCinemaWorkspace,
+    isMultiView,
+    reloadNonce,
+    showActionNotice,
+    videoRef,
+  ]);
+
   useEffect(() => {
     return () => {
       streamControllerRef.current?.destroy();
@@ -683,7 +938,7 @@ export function PlayerSection({
       session.metadata = new MediaMetadata({
         title:
           activeVariantCount > 1
-            ? `${activeSource.name} (${getSourceVariantLabel(activeVariantIndex)})`
+            ? `${activeSource.name} (${getSourceVariantLabel(activeVariantIndex, customVariantLabels)})`
             : activeSource.name,
         artist: 'İzle Panel',
         album: categoryLabel(activeSource.category),
@@ -718,6 +973,7 @@ export function PlayerSection({
     activeSource?.enabled,
     activeVariantCount,
     activeVariantIndex,
+    customVariantLabels,
     effectivePlaybackMode,
     onPreviousSource,
     onNextSource,
@@ -1446,24 +1702,35 @@ export function PlayerSection({
         >
           {/* Sol Grup: Kanal Paneli Tetikleyici + Aktif Kanal Adi + Canliya Sar + Yedek Secici */}
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            <button
-              type="button"
-              onClick={isOledStageMode ? onOpenChannelsFromStage : onToggleLeftPanel}
-              className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-                !isOledStageMode && isLeftPanelOpen
-                  ? 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
-                  : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300 hover:bg-cyan-500/25'
-              }`}
-              title={
-                isOledStageMode
-                  ? 'Kanal listesini ac (Kumanda Sari Tus)'
-                  : isLeftPanelOpen
-                  ? 'Sol kanal panelini gizle'
-                  : 'Sol kanal panelini ac'
-              }
-            >
-              {!isOledStageMode && isLeftPanelOpen ? '☰' : '☰ Kanallar'}
-            </button>
+            {isCinemaWorkspace && onReturnToCinemaCatalog ? (
+              <button
+                type="button"
+                onClick={onReturnToCinemaCatalog}
+                className="shrink-0 rounded-lg border border-purple-400/70 bg-purple-500/20 px-3 py-1.5 text-xs font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/30"
+                title="Sinema poster vitrinine geri don"
+              >
+                ← 🎬 Sinema Vitrini
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={isOledStageMode ? onOpenChannelsFromStage : onToggleLeftPanel}
+                className={`shrink-0 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  !isOledStageMode && isLeftPanelOpen
+                    ? 'border-zinc-700 bg-zinc-900 text-zinc-200 hover:border-cyan-400 hover:text-cyan-200'
+                    : 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300 hover:bg-cyan-500/25'
+                }`}
+                title={
+                  isOledStageMode
+                    ? 'Kanal listesini ac (Kumanda Sari Tus)'
+                    : isLeftPanelOpen
+                    ? 'Sol kanal panelini gizle'
+                    : 'Sol kanal panelini ac'
+                }
+              >
+                {!isOledStageMode && isLeftPanelOpen ? '☰' : '☰ Kanallar'}
+              </button>
+            )}
 
             <div className="flex min-w-0 items-center gap-1.5">
               <span
@@ -1539,7 +1806,7 @@ export function PlayerSection({
                 className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
                 title="Alternatif (Yedek) yayin linkleri arasinda gecis yap (Kisayol: Y)"
               >
-                {activeVariantCount <= 3 ? (
+                {activeVariantCount <= 3 && !customVariantLabels?.some(Boolean) ? (
                   Array.from({ length: activeVariantCount }).map((_, vIdx) => {
                     const selected = activeVariantIndex === vIdx;
                     return (
@@ -1561,11 +1828,11 @@ export function PlayerSection({
                   <select
                     value={activeVariantIndex}
                     onChange={(event) => onSelectVariant(Number(event.target.value))}
-                    className="rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11px] text-amber-100"
+                    className="max-w-[175px] rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11px] text-amber-100"
                   >
                     {Array.from({ length: activeVariantCount }).map((_, vIdx) => (
                       <option key={`top-var-opt-${vIdx}`} value={vIdx}>
-                        {getSourceVariantLabel(vIdx)}
+                        {getSourceVariantLabel(vIdx, customVariantLabels)}
                       </option>
                     ))}
                   </select>
@@ -1828,6 +2095,123 @@ export function PlayerSection({
                 })}
               </div>
             )}
+
+            {!isMultiView &&
+              canViewContent &&
+              activeSource?.enabled &&
+              effectivePlaybackMode === 'video' &&
+              (isCinemaWorkspace ||
+                activeSource.category === 'film' ||
+                savedCinemaSubtitles.length > 0 ||
+                Boolean(subtitleBlobUrl)) && (
+                <div ref={subtitleMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setIsSubtitleMenuOpen((prev) => !prev)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+                      subtitleBlobUrl
+                        ? 'border-purple-400 bg-purple-500/20 text-purple-100'
+                        : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-purple-400 hover:text-purple-200'
+                    }`}
+                    title="Turkce .SRT / .VTT altyazi sec veya yukle"
+                  >
+                    💬 {subtitleBlobUrl ? 'Altyazi: Acik' : 'Altyazi'}
+                  </button>
+
+                  {isSubtitleMenuOpen && (
+                    <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-2.5 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-xl">
+                      <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                        <span className="font-semibold text-white">💬 Altyazi (.SRT / .VTT)</span>
+                        <button
+                          type="button"
+                          onClick={() => setIsSubtitleMenuOpen(false)}
+                          className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                        >
+                          ✕
+                        </button>
+                      </div>
+
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={disableSubtitles}
+                          className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                            activeSubtitleKey === 'off'
+                              ? 'border-cyan-400 bg-cyan-500/15 text-cyan-100'
+                              : 'border-zinc-800 bg-black/60 text-zinc-300 hover:border-zinc-600'
+                          }`}
+                        >
+                          <span>Kapali</span>
+                          {activeSubtitleKey === 'off' && <span>✓</span>}
+                        </button>
+
+                        {savedCinemaSubtitles.map((sub, idx) => {
+                          const key = `saved-${idx}`;
+                          const isSelected = activeSubtitleKey === key;
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              disabled={isLoadingSubtitle}
+                              onClick={() =>
+                                void activateRemoteSubtitleTrack(sub.url, sub.label, key)
+                              }
+                              className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
+                                isSelected
+                                  ? 'border-purple-400 bg-purple-500/20 text-purple-100'
+                                  : 'border-zinc-800 bg-black/60 text-zinc-200 hover:border-purple-400/60'
+                              }`}
+                            >
+                              <span className="truncate">{sub.label}</span>
+                              {isSelected && <span>✓</span>}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="space-y-2 border-t border-zinc-800 pt-2.5">
+                        <label className="flex w-full cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-purple-400/55 bg-purple-500/15 px-3 py-1.5 font-semibold text-purple-100 transition hover:border-purple-300">
+                          <span>📂 Cihazdan .SRT / .VTT Sec</span>
+                          <input
+                            type="file"
+                            accept=".srt,.vtt,.txt"
+                            onChange={(e) => void handleLocalSubtitleFileChange(e)}
+                            className="hidden"
+                          />
+                        </label>
+
+                        <div className="flex gap-1">
+                          <input
+                            type="text"
+                            value={customSubUrlInput}
+                            onChange={(e) => setCustomSubUrlInput(e.target.value)}
+                            placeholder="Altyazi URL (https://...srt)"
+                            className="min-w-0 flex-1 rounded border border-zinc-700 bg-black px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-purple-400"
+                          />
+                          <button
+                            type="button"
+                            disabled={isLoadingSubtitle || !customSubUrlInput.trim()}
+                            onClick={() =>
+                              void activateRemoteSubtitleTrack(
+                                customSubUrlInput,
+                                'Harici Altyazi',
+                                'custom-url',
+                              )
+                            }
+                            className="shrink-0 rounded bg-purple-400 px-2.5 py-1 text-[11px] font-bold text-zinc-950 hover:bg-purple-300 disabled:opacity-50"
+                          >
+                            Yukle
+                          </button>
+                        </div>
+                      </div>
+
+                      {subtitleFeedback && (
+                        <p className="text-[11px] text-purple-200">{subtitleFeedback}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
             {!isMultiView && canViewContent && activeSource?.enabled && (
               <button
@@ -2310,7 +2694,7 @@ export function PlayerSection({
 
                     {activeVariantCount > 1 && (
                       <span className="rounded border border-amber-400/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
-                        {getSourceVariantLabel(activeVariantIndex)}
+                        {getSourceVariantLabel(activeVariantIndex, customVariantLabels)}
                       </span>
                     )}
 
@@ -2459,7 +2843,18 @@ export function PlayerSection({
                 playsInline
                 onCanPlay={onVideoCanPlay}
                 onError={onVideoError}
-              />
+              >
+                {subtitleBlobUrl && (
+                  <track
+                    key={subtitleBlobUrl}
+                    kind="subtitles"
+                    src={subtitleBlobUrl}
+                    srcLang="tr"
+                    label={activeSubtitleLabel}
+                    default
+                  />
+                )}
+              </video>
             ) : (
               <iframe
                 key={`${iframeKey}-${localIframeRevision}-${reloadNonce}-${activeVariantIndex}`}
@@ -2497,7 +2892,7 @@ export function PlayerSection({
                   onClick={() => onSelectVariant(nextVariantIndex)}
                   className="rounded-lg bg-amber-400 px-3 py-1.5 text-xs font-semibold text-zinc-950 transition hover:bg-amber-300"
                 >
-                  {getSourceVariantLabel(nextVariantIndex)} Linkine Gec
+                  {getSourceVariantLabel(nextVariantIndex, customVariantLabels)} Kaynagina Gec
                 </button>
               )}
               <button

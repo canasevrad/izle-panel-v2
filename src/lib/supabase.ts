@@ -2,6 +2,7 @@ import { createClient, type RealtimeChannel } from '@supabase/supabase-js';
 import type {
   AccessLogEventType,
   AccessLogRecord,
+  CinemaMetadata,
   SourceCategory,
   StreamSource,
   UserRole,
@@ -425,14 +426,20 @@ export async function fetchCloudSources(): Promise<FetchCloudSourcesResult> {
 }
 
 export async function insertCloudSource(
-  draft: { name: string; urls: string[]; category: SourceCategory; enabled: boolean },
+  draft: {
+    name: string;
+    urls: string[];
+    category: SourceCategory;
+    enabled: boolean;
+    cinemaMeta?: CinemaMetadata;
+  },
   sortOrder?: number,
 ): Promise<{ source: StreamSource | null; errorMessage: string | null }> {
   if (!supabase) {
     return { source: null, errorMessage: 'Supabase baglantisi yok.' };
   }
 
-  const serializedUrl = serializeSourceUrls(draft.urls);
+  const serializedUrl = serializeSourceUrls(draft.urls, draft.cinemaMeta);
   if (!serializedUrl) {
     return { source: null, errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
@@ -465,13 +472,19 @@ export async function insertCloudSource(
 
 export async function updateCloudSource(
   id: string,
-  updates: { name: string; urls: string[]; category: SourceCategory; enabled?: boolean },
+  updates: {
+    name: string;
+    urls: string[];
+    category: SourceCategory;
+    enabled?: boolean;
+    cinemaMeta?: CinemaMetadata;
+  },
 ): Promise<{ errorMessage: string | null }> {
   if (!supabase) {
     return { errorMessage: 'Supabase baglantisi yok.' };
   }
 
-  const serializedUrl = serializeSourceUrls(updates.urls);
+  const serializedUrl = serializeSourceUrls(updates.urls, updates.cinemaMeta);
   if (!serializedUrl) {
     return { errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
@@ -519,7 +532,7 @@ export async function persistCloudSourceOrder(
     return {
       id: source.id,
       name: stored.name,
-      url: serializeSourceUrls(urls),
+      url: serializeSourceUrls(urls, source.cinemaMeta),
       category: stored.category,
       enabled: source.enabled,
       sort_order: index + 1,
