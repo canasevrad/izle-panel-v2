@@ -646,6 +646,116 @@ export default async function handler(req, res) {
     }
   }
 
+  // 1b. Stremio Eklenti Manifest & Stream Sunucu Koprusu (Turkiye ISS / Ofis Guvenlik Duvari & CORS asimi)
+  if (action === 'addon_manifest') {
+    const rawManifestUrl = String(
+      (Array.isArray(req.query?.url) ? req.query.url[0] : req.query?.url) || '',
+    ).trim();
+    if (!/^https?:\/\//i.test(rawManifestUrl)) {
+      return res.status(400).json({ ok: false, error: 'Gecersiz manifest.json URL adresi.' });
+    }
+    const data = await fetchJsonWithTimeout(rawManifestUrl, 6500);
+    if (!data || typeof data !== 'object' || !data.name) {
+      return res
+        .status(502)
+        .json({ ok: false, error: 'Stremio eklenti sunucusu gecerli manifest dondurmedi.' });
+    }
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).json({ ok: true, manifest: data });
+  }
+
+  if (action === 'addon_streams') {
+    const rawBase = String(
+      (Array.isArray(req.query?.base) ? req.query.base[0] : req.query?.base) || '',
+    )
+      .trim()
+      .replace(/\/+$/, '');
+    const mType =
+      String((Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type) || 'movie') ===
+      'series'
+        ? 'series'
+        : 'movie';
+    const streamId = String(
+      (Array.isArray(req.query?.id) ? req.query.id[0] : req.query?.id) || '',
+    ).trim();
+
+    if (!/^https?:\/\//i.test(rawBase) || !streamId) {
+      return res.status(400).json({ ok: false, error: 'Eksik Stremio stream parametresi.' });
+    }
+
+    const endpoint = `${rawBase}/stream/${mType}/${encodeURIComponent(streamId)}.json`;
+    const data = await fetchJsonWithTimeout(endpoint, 7000);
+    const streams = Array.isArray(data?.streams) ? data.streams : [];
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    return res.status(200).json({ ok: true, streams });
+  }
+
+  // 1c. Resmi Stremio OpenSubtitles v3 Otomatik Turkce / Ingilizce Altyazi Bulucu
+  if (action === 'opensubtitles') {
+    const mType =
+      String((Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type) || 'movie') ===
+      'series'
+        ? 'series'
+        : 'movie';
+    const imdbId = String(
+      (Array.isArray(req.query?.imdbId) ? req.query.imdbId[0] : req.query?.imdbId) || '',
+    )
+      .trim()
+      .toLowerCase();
+    const season = Number.parseInt(
+      String((Array.isArray(req.query?.season) ? req.query.season[0] : req.query?.season) || '0'),
+      10,
+    );
+    const episode = Number.parseInt(
+      String((Array.isArray(req.query?.episode) ? req.query.episode[0] : req.query?.episode) || '0'),
+      10,
+    );
+
+    if (!/^tt\d+$/i.test(imdbId)) {
+      return res.status(200).json({ ok: true, subtitles: [] });
+    }
+
+    const subTargetId =
+      mType === 'series' && season > 0 && episode > 0
+        ? `${imdbId}:${season}:${episode}`
+        : imdbId;
+
+    const endpoint = `https://opensubtitles-v3.strem.io/subtitles/${mType}/${encodeURIComponent(
+      subTargetId,
+    )}.json`;
+    const data = await fetchJsonWithTimeout(endpoint, 6000);
+    const rawSubs = Array.isArray(data?.subtitles) ? data.subtitles : [];
+
+    const trSubs = [];
+    const enSubs = [];
+
+    for (const s of rawSubs) {
+      const url = typeof s?.url === 'string' ? s.url.trim() : '';
+      if (!/^https?:\/\//i.test(url)) continue;
+      const lang = String(s?.lang || '').toLowerCase();
+      if (lang === 'tur' || lang === 'tr' || lang.includes('turk')) {
+        if (trSubs.length < 6) {
+          trSubs.push({
+            label: `🇹🇷 Turkce #${trSubs.length + 1} (OpenSubtitles)`,
+            lang: 'tr',
+            url,
+          });
+        }
+      } else if (lang === 'eng' || lang === 'en') {
+        if (enSubs.length < 2) {
+          enSubs.push({
+            label: `🇬🇧 English #${enSubs.length + 1} (OpenSubtitles)`,
+            lang: 'en',
+            url,
+          });
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    return res.status(200).json({ ok: true, subtitles: [...trSubs, ...enSubs] });
+  }
+
   if (action === 'catalog') {
     const mediaType = String(
       (Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type) || 'movie',

@@ -8,6 +8,7 @@ import {
   useState,
 } from 'react';
 import type {
+  CinemaSubtitleTrack,
   LeftPanelMode,
   MultiViewMode,
   PlayerLiveActionsHandle,
@@ -21,9 +22,11 @@ import type {
 import {
   convertSrtOrVttTextToVttBlobUrl,
   decodeSubtitleBytesWithTurkishFallback,
+  fetchOpenSubtitlesForImdb,
   formatDurationClock,
   isCinemaVirtualSourceId,
   loadRemoteSubtitleAsVttBlobUrl,
+  parseSeasonEpisodeTag,
 } from '../utils/cinemaHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import {
@@ -248,7 +251,9 @@ export function PlayerSection({
 
   const isCinemaWorkspace = workspaceMode === 'cinema';
   const customVariantLabels = activeSource?.cinemaMeta?.variantLabels;
+  const [autoOpenSubtitles, setAutoOpenSubtitles] = useState<CinemaSubtitleTrack[]>([]);
   const savedCinemaSubtitles = activeSource?.cinemaMeta?.subtitles ?? [];
+  const allAvailableSubtitles = [...savedCinemaSubtitles, ...autoOpenSubtitles];
 
   useEffect(() => {
     if (!isSettingsOpen) return;
@@ -769,14 +774,44 @@ export function PlayerSection({
     replaceSubtitleBlob('');
     setActiveSubtitleKey('off');
     setSubtitleFeedback('');
+    setAutoOpenSubtitles([]);
+
     const firstSavedSub = activeSource?.cinemaMeta?.subtitles?.[0];
     if (firstSavedSub && activeSource?.enabled && effectivePlaybackMode === 'video') {
       void activateRemoteSubtitleTrack(firstSavedSub.url, firstSavedSub.label, 'saved-0');
     }
+
+    const imdbId = activeSource?.cinemaMeta?.imdbId?.trim() || '';
+    if (!imdbId || !activeSource?.enabled || effectivePlaybackMode !== 'video') {
+      return;
+    }
+
+    let cancelled = false;
+    const seFromTitle = parseSeasonEpisodeTag(activeSource.name);
+    const mediaType =
+      activeSource.cinemaMeta?.mediaType === 'series' || seFromTitle ? 'series' : 'movie';
+
+    void (async () => {
+      const fetched = await fetchOpenSubtitlesForImdb({
+        imdbId,
+        mediaType,
+        season: seFromTitle?.season,
+        episode: seFromTitle?.episode,
+      });
+      if (cancelled) return;
+      setAutoOpenSubtitles(fetched);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
     activeSource?.id,
     activeSource?.url,
+    activeSource?.name,
     activeSource?.enabled,
+    activeSource?.cinemaMeta?.imdbId,
+    activeSource?.cinemaMeta?.mediaType,
     activeSource?.cinemaMeta?.subtitles,
     effectivePlaybackMode,
     activateRemoteSubtitleTrack,
@@ -2146,7 +2181,7 @@ export function PlayerSection({
               (isCinemaWorkspace ||
                 activeSource.category === 'cinema_vod' ||
                 activeSource.category === 'film' ||
-                savedCinemaSubtitles.length > 0 ||
+                allAvailableSubtitles.length > 0 ||
                 Boolean(subtitleBlobUrl)) && (
                 <div ref={subtitleMenuRef} className="relative">
                   <button
@@ -2189,7 +2224,7 @@ export function PlayerSection({
                           {activeSubtitleKey === 'off' && <span>✓</span>}
                         </button>
 
-                        {savedCinemaSubtitles.map((sub, idx) => {
+                        {allAvailableSubtitles.map((sub, idx) => {
                           const key = `saved-${idx}`;
                           const isSelected = activeSubtitleKey === key;
                           return (

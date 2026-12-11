@@ -6,13 +6,17 @@ import type {
   StreamSource,
 } from '../types/stream';
 import {
+  fetchCapturedMediaFromChromeBridge,
   fetchCinemaMetadataDetails,
   getPosterFallbackGradient,
   getSavedTmdbApiKey,
+  normalizeCinemaStreamInputWithWorker,
   saveTmdbApiKey,
   searchCinemaCatalog,
+  type CapturedBrowserMediaItem,
   type CinemaCatalogSearchItem,
 } from '../utils/cinemaHelpers';
+import { getHuhuWorkerBaseUrl, isChromeHuhuBridgeAvailable } from '../utils/huhuHelpers';
 import { isValidUrl, normalizeUrl } from '../utils/streamHelpers';
 
 export type CinemaEditorSubmitPayload = {
@@ -115,7 +119,46 @@ export function CinemaEditorModal({
       : [],
   );
 
+  const [capturedMedia, setCapturedMedia] = useState<CapturedBrowserMediaItem[]>([]);
+  const [isBridgeReady, setIsBridgeReady] = useState<boolean>(() =>
+    isChromeHuhuBridgeAvailable(),
+  );
   const [formError, setFormError] = useState('');
+
+  async function refreshCapturedMedia() {
+    const ready = isChromeHuhuBridgeAvailable();
+    setIsBridgeReady(ready);
+    if (!ready) return;
+    const list = await fetchCapturedMediaFromChromeBridge();
+    setCapturedMedia(list);
+  }
+
+  useEffect(() => {
+    void refreshCapturedMedia();
+  }, []);
+
+  function handleAttachCapturedItem(item: CapturedBrowserMediaItem, asLabel: string) {
+    if (item.kind === 'subtitle') {
+      setSubtitleRows((prev) => [
+        ...prev,
+        { label: 'Turkce (Yakalanan)', lang: 'tr', url: item.url },
+      ]);
+      return;
+    }
+
+    const rawWithRef =
+      item.referer && (item.kind === 'hls' || item.kind === 'mp4')
+        ? `${item.url}|Referer=${item.referer}`
+        : item.url;
+    const converted = normalizeCinemaStreamInputWithWorker(rawWithRef);
+
+    setStreamRows((prev) => {
+      if (prev.length === 1 && !prev[0].url.trim()) {
+        return [{ label: asLabel, url: converted.url }];
+      }
+      return [...prev, { label: asLabel, url: converted.url }];
+    });
+  }
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
@@ -253,7 +296,7 @@ export function CinemaEditorModal({
     for (let i = 0; i < streamRows.length; i += 1) {
       const rawUrl = streamRows[i].url.trim();
       if (!rawUrl) continue;
-      const normalized = normalizeUrl(rawUrl);
+      const normalized = normalizeCinemaStreamInputWithWorker(rawUrl).url;
       if (!isValidUrl(normalized)) {
         setFormError(`Gecersiz yayin linki (${i + 1}. satir): ${rawUrl}`);
         return;
@@ -593,7 +636,89 @@ export function CinemaEditorModal({
               className="w-full resize-y rounded-lg border border-zinc-700 bg-black px-3 py-2 text-xs leading-relaxed text-zinc-100 outline-none focus:border-cyan-400"
             />
 
-            <div className="space-y-2 rounded-xl border border-cyan-500/30 bg-zinc-900/50 p-3">
+            <div className="space-y-2.5 rounded-xl border border-cyan-500/30 bg-zinc-900/50 p-3">
+              {/* Bilindik Turkce Film Sitelerinden Tek Tikla Dublaj / Altyazi Yakalayici */}
+              <div className="space-y-2 rounded-lg border border-emerald-500/35 bg-black/80 p-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="text-xs font-bold text-emerald-200">
+                      ⚡ Film Sitelerinden Dublaj &amp; Altyazi Aktarici
+                    </p>
+                    <p className="text-[11px] text-zinc-400">
+                      {isBridgeReady
+                        ? getHuhuWorkerBaseUrl()
+                          ? 'Chrome Medya Koprusu + Cloudflare Worker aktif: Yakalanan .m3u8/.mp4 yayinlar reklamsiz TV linkine otomatik cevrilir.'
+                          : 'Chrome Medya Koprusu aktif (TV uyumu icin Yonetim sekmesinden Worker adresinizi tanimlamaniz onerilir).'
+                        : 'Ipucu: izle-chrome-medya-koprusu-v3 eklentisiyle acik film sekmesindeki TR Dublaj .m3u8 akisini tek tikla buraya cekebilir veya asagiya <iframe src="..."> kodu yapistirabilirsiniz.'}
+                    </p>
+                  </div>
+                  {isBridgeReady && (
+                    <button
+                      type="button"
+                      onClick={() => void refreshCapturedMedia()}
+                      className="rounded-lg border border-emerald-400/50 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:border-emerald-300"
+                    >
+                      ↻ Sekmeleri Tara ({capturedMedia.length})
+                    </button>
+                  )}
+                </div>
+
+                {capturedMedia.length > 0 && (
+                  <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
+                    {capturedMedia.slice(0, 10).map((cap, cIdx) => (
+                      <div
+                        key={`${cap.url}-${cIdx}`}
+                        className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px]"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <p className="truncate font-semibold text-zinc-100">
+                            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-200">
+                              {cap.kind}
+                            </span>
+                            {cap.tabTitle || 'Yakalanan Akis'}
+                          </p>
+                          <p className="truncate font-mono text-[10px] text-zinc-500">
+                            {cap.url}
+                          </p>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1">
+                          {cap.kind === 'subtitle' ? (
+                            <button
+                              type="button"
+                              onClick={() => handleAttachCapturedItem(cap, 'Turkce')}
+                              className="rounded bg-purple-400 px-2 py-1 text-[10px] font-bold text-zinc-950 hover:bg-purple-300"
+                            >
+                              + Altyazi Ekle
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleAttachCapturedItem(cap, 'TR Dublaj 1080p')
+                                }
+                                className="rounded bg-emerald-400 px-2 py-1 text-[10px] font-bold text-zinc-950 hover:bg-emerald-300"
+                              >
+                                + TR Dublaj Ekle
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleAttachCapturedItem(cap, 'TR Altyazili 1080p')
+                                }
+                                className="rounded border border-cyan-400/50 bg-cyan-500/15 px-2 py-1 text-[10px] font-semibold text-cyan-100 hover:border-cyan-300"
+                              >
+                                + Altyazili Ekle
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <p className="text-xs font-semibold text-cyan-200">
@@ -636,7 +761,7 @@ export function CinemaEditorModal({
                       type="text"
                       value={row.url}
                       onChange={(e) => handleStreamRowChange(idx, 'url', e.target.value)}
-                      placeholder="https://... (.m3u8, .mp4, .ts veya Web Embed URL)"
+                      placeholder="https://... (.m3u8, .mp4, URL|Referer=... veya <iframe src=...> kodu)"
                       className="min-w-[180px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
                     />
                     {idx > 0 && (

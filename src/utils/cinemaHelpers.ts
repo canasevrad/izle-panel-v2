@@ -1,9 +1,10 @@
 import type { CinemaMediaType, CinemaMetadata, CinemaSubtitleTrack } from '../types/stream';
-import { isValidUrl, normalizeUrl } from './streamHelpers';
+import { getHuhuWorkerBaseUrl, isChromeHuhuBridgeAvailable } from './huhuHelpers';
+import { isHlsUrl, isStaticDirectMediaUrl, isValidUrl, normalizeUrl } from './streamHelpers';
 
 const CINEMA_PROGRESS_PREFIX_V2 = 'stream-hub-cinema-progress-v2:';
 const CINEMA_WATCHLIST_PREFIX_V1 = 'stream-hub-cinema-watchlist-v1:';
-const CINEMA_ADDONS_STORAGE_KEY = 'stream-hub-stremio-addons-v1';
+const CINEMA_ADDONS_STORAGE_KEY = 'stream-hub-stremio-addons-v2';
 const CINEMA_AUTO_EMBEDS_ENABLED_KEY = 'stream-hub-cinema-auto-embeds-v1';
 const CINEMA_CUSTOM_EMBED_TEMPLATES_KEY = 'stream-hub-cinema-embed-templates-v1';
 const TMDB_API_KEY_STORAGE_KEY = 'stream-hub-tmdb-api-key-v1';
@@ -384,13 +385,112 @@ export function normalizeStremioManifestUrl(rawInput: string): string {
   }
 }
 
+export type StremioAddonPresetItem = {
+  id: string;
+  name: string;
+  badge: string;
+  requiresDebrid: boolean;
+  description: string;
+  manifestUrl: string;
+  configureUrl?: string;
+};
+
+export const READY_STREMIO_ADDON_DIRECTORY: ReadonlyArray<StremioAddonPresetItem> = [
+  {
+    id: 'org.webstreamrmbg',
+    name: 'WebStreamrMBG (HTTP Web Akislari)',
+    badge: 'Ucretsiz • Dogrudan HTTP',
+    requiresDebrid: false,
+    description:
+      'Torrent veya ucretli Debrid hesabi gerektirmeden cok dilli web kaynaklarindan dogrudan HTTPS video linkleri tarar.',
+    manifestUrl: 'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json',
+    configureUrl: 'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/configure',
+  },
+  {
+    id: 'org.stremio.opensubtitlesv3',
+    name: 'OpenSubtitles v3 (Resmi Turkce Altyazi)',
+    badge: 'Ucretsiz • Otomatik TR Altyazi',
+    requiresDebrid: false,
+    description:
+      'Acilan her IMDb film ve dizi bolumu icin otomatik Turkce (.srt) altyazi bulup oynaticidaki 💬 Altyazi menusune ekler.',
+    manifestUrl: 'https://opensubtitles-v3.strem.io/manifest.json',
+  },
+  {
+    id: 'org.stremio.torrentio.tr',
+    name: 'Torrentio (Turkce Oncelikli Profil)',
+    badge: 'Debrid ile Tarayici Uyumlu',
+    requiresDebrid: true,
+    description:
+      'Stremio dunyasinin en genis kaynak tarayicisidir. Not: Ucretsiz P2P modunda saf torrent (infoHash) dondurdugu icin web/TV tarayicisinda yalnizca Debrid yapilandirmasiyla HTTPS video acar.',
+    manifestUrl: 'https://torrentio.strem.fun/language=turkish/manifest.json',
+    configureUrl: 'https://torrentio.strem.fun/configure',
+  },
+  {
+    id: 'org.elfhosted.mediafusion',
+    name: 'MediaFusion | ElfHosted',
+    badge: 'Bolgesel & Canli TV / Debrid',
+    requiresDebrid: true,
+    description:
+      'Bolgesel film, dizi ve canli spor/TV akislari sunan acik kaynakli Stremio eklentisi (kendi ayar sayfasindan yapilandirilabilir).',
+    manifestUrl: 'https://mediafusion.elfhosted.com/manifest.json',
+    configureUrl: 'https://mediafusion.elfhosted.com/configure',
+  },
+  {
+    id: 'org.elfhosted.comet',
+    name: 'Comet | ElfHosted',
+    badge: 'Hizli Yedek / Debrid',
+    requiresDebrid: true,
+    description:
+      'Hizli indeksleme yapan alternatif Stremio kaynak eklentisi (tarayicida HTTPS akis icin Debrid anahtariyla yapilandirilir).',
+    manifestUrl: 'https://comet.elfhosted.com/manifest.json',
+    configureUrl: 'https://comet.elfhosted.com/configure',
+  },
+  {
+    id: 'org.elfhosted.aiostreams',
+    name: 'AIOStreams (Coklu EklentiBirlestirici)',
+    badge: 'Toplayici Paket',
+    requiresDebrid: false,
+    description:
+      'Birden fazla HTTP ve akis eklentisini tek bir manifest.json linkinde birlestirip filtrelemenizi saglayan ust eklenti.',
+    manifestUrl: '',
+    configureUrl: 'https://aiostreams.elfhosted.com/stremio/configure',
+  },
+];
+
+const DEFAULT_PREINSTALLED_STREMIO_ADDONS: StremioInstalledAddon[] = [
+  {
+    id: 'org.webstreamrmbg',
+    name: 'WebStreamrMBG (HTTP Web Akislari)',
+    version: '0.73.2',
+    description: 'Torrent/Debrid gerektirmeyen dogrudan HTTP film ve dizi akis tarayicisi.',
+    manifestUrl: 'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club/manifest.json',
+    baseUrl: 'https://87d6a6ef6b58-webstreamrmbg.baby-beamup.club',
+    enabled: true,
+  },
+  {
+    id: 'org.stremio.opensubtitlesv3',
+    name: 'OpenSubtitles v3 (Resmi Turkce Altyazi)',
+    version: '1.0.0',
+    description: 'IMDb kimligine gore otomatik Turkce altyazi saglayicisi.',
+    manifestUrl: 'https://opensubtitles-v3.strem.io/manifest.json',
+    baseUrl: 'https://opensubtitles-v3.strem.io',
+    enabled: true,
+  },
+];
+
 export function loadStremioAddons(): StremioInstalledAddon[] {
-  if (typeof window === 'undefined') return [];
+  if (typeof window === 'undefined') return [...DEFAULT_PREINSTALLED_STREMIO_ADDONS];
   try {
     const raw = localStorage.getItem(CINEMA_ADDONS_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      localStorage.setItem(
+        CINEMA_ADDONS_STORAGE_KEY,
+        JSON.stringify(DEFAULT_PREINSTALLED_STREMIO_ADDONS),
+      );
+      return [...DEFAULT_PREINSTALLED_STREMIO_ADDONS];
+    }
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) return [...DEFAULT_PREINSTALLED_STREMIO_ADDONS];
     return parsed.filter(
       (item): item is StremioInstalledAddon =>
         Boolean(
@@ -401,7 +501,7 @@ export function loadStremioAddons(): StremioInstalledAddon[] {
         ),
     );
   } catch {
-    return [];
+    return [...DEFAULT_PREINSTALLED_STREMIO_ADDONS];
   }
 }
 
@@ -432,25 +532,58 @@ export async function installStremioAddonFromUrl(rawUrl: string): Promise<{
   const timer = window.setTimeout(() => controller.abort(), 7000);
 
   try {
-    const res = await fetch(manifestUrl, {
-      method: 'GET',
-      cache: 'no-store',
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      return {
-        ok: false,
-        addons: loadStremioAddons(),
-        message: `Eklenti manifesti okunamadi (HTTP ${res.status}).`,
-      };
-    }
-
-    const data = (await res.json()) as {
+    let data: {
       id?: string;
       name?: string;
       version?: string;
       description?: string;
-    };
+    } | null = null;
+
+    try {
+      const directRes = await fetch(manifestUrl, {
+        method: 'GET',
+        cache: 'no-store',
+        signal: controller.signal,
+      });
+      if (directRes.ok) {
+        data = (await directRes.json()) as {
+          id?: string;
+          name?: string;
+          version?: string;
+          description?: string;
+        };
+      }
+    } catch {
+      // Dogrudan erisim ISS veya CORS nedeniyle engellendiyse Vercel ABD koprusunu kullan
+    }
+
+    if (!data?.name) {
+      const proxyRes = await fetch(
+        `/api/cinema?action=addon_manifest&url=${encodeURIComponent(manifestUrl)}`,
+        {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller.signal,
+        },
+      );
+      if (!proxyRes.ok) {
+        return {
+          ok: false,
+          addons: loadStremioAddons(),
+          message: `Eklenti manifesti okunamadi (HTTP ${proxyRes.status}).`,
+        };
+      }
+      const proxyJson = (await proxyRes.json()) as {
+        ok?: boolean;
+        manifest?: {
+          id?: string;
+          name?: string;
+          version?: string;
+          description?: string;
+        };
+      };
+      data = proxyJson?.manifest ?? null;
+    }
 
     const name = typeof data?.name === 'string' && data.name.trim() ? data.name.trim() : '';
     if (!name) {
@@ -533,21 +666,16 @@ export async function queryInstalledStremioAddonStreams(params: {
   const collected: ResolvedCinemaStreamOption[] = [];
   const seenUrls = new Set<string>();
 
+  const streamCapableAddons = activeAddons.filter(
+    (a) => !a.baseUrl.includes('opensubtitles-v3.strem.io'),
+  );
+
   await Promise.allSettled(
-    activeAddons.map(async (addon) => {
+    streamCapableAddons.map(async (addon) => {
       const controller = new AbortController();
-      const timer = window.setTimeout(() => controller.abort(), 6500);
+      const timer = window.setTimeout(() => controller.abort(), 7500);
       try {
-        const endpoint = `${addon.baseUrl}/stream/${params.mediaType}/${encodeURIComponent(
-          stremioStreamId,
-        )}.json`;
-        const res = await fetch(endpoint, {
-          method: 'GET',
-          cache: 'no-store',
-          signal: controller.signal,
-        });
-        if (!res.ok) return;
-        const payload = (await res.json()) as {
+        type RawAddonStreamPayload = {
           streams?: Array<{
             name?: string;
             title?: string;
@@ -558,6 +686,40 @@ export async function queryInstalledStremioAddonStreams(params: {
             subtitles?: Array<{ id?: string; url?: string; lang?: string }>;
           }>;
         };
+
+        let payload: RawAddonStreamPayload | null = null;
+
+        try {
+          const proxyUrl = `/api/cinema?action=addon_streams&base=${encodeURIComponent(
+            addon.baseUrl,
+          )}&type=${encodeURIComponent(params.mediaType)}&id=${encodeURIComponent(
+            stremioStreamId,
+          )}`;
+          const proxyRes = await fetch(proxyUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          const cType = proxyRes.headers.get('content-type') || '';
+          if (proxyRes.ok && cType.includes('application/json')) {
+            payload = (await proxyRes.json()) as RawAddonStreamPayload;
+          }
+        } catch {
+          // Fallback to direct fetch below
+        }
+
+        if (!payload?.streams) {
+          const endpoint = `${addon.baseUrl}/stream/${params.mediaType}/${encodeURIComponent(
+            stremioStreamId,
+          )}.json`;
+          const res = await fetch(endpoint, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller.signal,
+          });
+          if (!res.ok) return;
+          payload = (await res.json()) as RawAddonStreamPayload;
+        }
 
         for (const s of payload?.streams ?? []) {
           const candidateUrl = String(s?.url || s?.externalUrl || '').trim();
@@ -757,59 +919,67 @@ export function buildAutoEmbedServersForImdb(params: {
   }
 
   if (params.mediaType === 'series') {
-    // 1. VidLink Pro — Sadece sayisal TMDB ID ile calisir (tt... verildiginde sonsuz doner!)
+    out.push({
+      label: `🌐 Sunucu ${out.length + 1} (VidFast Pro)`,
+      detail: `${epCode} • Hizli HLS & Coklu Altyazi`,
+      url: `https://vidfast.pro/tv/${preferredId}/${s}/${e}?autoPlay=true`,
+      kind: 'auto-embed',
+    });
+
     if (cleanTmdb) {
       out.push({
-        label: '🌐 Sunucu 1 (VidLink Pro)',
-        detail: `${epCode} • TMDB #${cleanTmdb} • Hizli HLS & Altyazi`,
+        label: `🌐 Sunucu ${out.length + 1} (VidLink Pro)`,
+        detail: `${epCode} • TMDB #${cleanTmdb} • 1080p HLS`,
         url: `https://vidlink.pro/tv/${cleanTmdb}/${s}/${e}?autoplay=true`,
         kind: 'auto-embed',
       });
     }
 
-    out.push(
-      {
-        label: cleanTmdb ? '🌐 Sunucu 2 (VidSrc ICU)' : '🌐 Sunucu 1 (VidSrc ICU)',
-        detail: `${epCode} • Coklu Yedek CDN`,
-        url: `https://vidsrc.icu/embed/tv/${preferredId}/${s}/${e}`,
-        kind: 'auto-embed',
-      },
-      {
-        label: cleanTmdb ? '🌐 Sunucu 3 (Embed.su)' : '🌐 Sunucu 2 (Embed.su)',
-        detail: `${epCode} • 1080p Adaptif HLS`,
-        url: `https://embed.su/embed/tv/${preferredId}/${s}/${e}`,
-        kind: 'auto-embed',
-      },
-      {
-        label: cleanTmdb ? '🌐 Sunucu 4 (VidSrc CC)' : '🌐 Sunucu 3 (VidSrc CC)',
-        detail: `${epCode} • Coklu Altyazi & Kalite`,
-        url: `https://vidsrc.cc/v2/embed/tv/${preferredId}/${s}/${e}`,
-        kind: 'auto-embed',
-      },
-    );
-
     if (cleanImdb) {
       out.push(
         {
-          label: `🌐 Sunucu ${out.length + 1} (VidSrc PM)`,
-          detail: `${epCode} • Alternatif Ayna (Mirror 1)`,
-          url: `https://vidsrc.pm/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`,
+          label: `🌐 Sunucu ${out.length + 1} (2Embed Skin)`,
+          detail: `${epCode} • Alternatif Global Sunucu`,
+          url: `https://www.2embed.skin/embedtv/${cleanImdb}&s=${s}&e=${e}`,
           kind: 'auto-embed',
         },
         {
-          label: `🌐 Sunucu ${out.length + 2} (VidSrc IN)`,
-          detail: `${epCode} • Alternatif Ayna (Mirror 2)`,
-          url: `https://vidsrc.in/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`,
+          label: `🌐 Sunucu ${out.length + 2} (AutoEmbed CO)`,
+          detail: `${epCode} • Coklu Kaynak Toplayici`,
+          url: `https://autoembed.co/tv/imdb/${cleanImdb}-${s}-${e}`,
           kind: 'auto-embed',
         },
       );
     }
 
+    out.push(
+      {
+        label: `🌐 Sunucu ${out.length + 1} (VidSrc TO)`,
+        detail: `${epCode} • VidPlay & FileMoon Kaynagi`,
+        url: `https://vidsrc.to/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+      {
+        label: `🌐 Sunucu ${out.length + 2} (VidSrc PM)`,
+        detail: `${epCode} • Alternatif Ayna (Mirror)`,
+        url: cleanImdb
+          ? `https://vidsrc.pm/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`
+          : `https://vidsrc.pm/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+      {
+        label: `🌐 Sunucu ${out.length + 3} (VidSrc CC)`,
+        detail: `${epCode} • Yedek Oynatici`,
+        url: `https://vidsrc.cc/v2/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+    );
+
     if (cleanTmdb) {
       out.push({
-        label: `🌐 Sunucu ${out.length + 1} (MoviesAPI)`,
-        detail: `${epCode} • Yedek Global Oynatici`,
-        url: `https://moviesapi.club/tv/${cleanTmdb}-${s}-${e}`,
+        label: `🌐 Sunucu ${out.length + 1} (MoviesAPI TO)`,
+        detail: `${epCode} • Yedek Film/Dizi CDN`,
+        url: `https://moviesapi.to/tv/${cleanTmdb}-${s}-${e}`,
         kind: 'auto-embed',
       });
     }
@@ -817,59 +987,68 @@ export function buildAutoEmbedServersForImdb(params: {
     return out;
   }
 
-  // FILM SUNUCULARI:
+  // FILM SUNUCULARI (2026 Aktif Dogrulanmis Ayna Listesi):
+  out.push({
+    label: `🌐 Sunucu ${out.length + 1} (VidFast Pro)`,
+    detail: '1080p Hizli HLS & Coklu Altyazi',
+    url: `https://vidfast.pro/movie/${preferredId}?autoPlay=true`,
+    kind: 'auto-embed',
+  });
+
   if (cleanTmdb) {
     out.push({
-      label: '🌐 Sunucu 1 (VidLink Pro)',
-      detail: `TMDB #${cleanTmdb} • Hizli 1080p HLS & Altyazi`,
+      label: `🌐 Sunucu ${out.length + 1} (VidLink Pro)`,
+      detail: `TMDB #${cleanTmdb} • 1080p HLS & Altyazi`,
       url: `https://vidlink.pro/movie/${cleanTmdb}?autoplay=true`,
       kind: 'auto-embed',
     });
   }
 
-  out.push(
-    {
-      label: cleanTmdb ? '🌐 Sunucu 2 (VidSrc ICU)' : '🌐 Sunucu 1 (VidSrc ICU)',
-      detail: 'Otomatik Akis • Coklu Yedek CDN',
-      url: `https://vidsrc.icu/embed/movie/${preferredId}`,
-      kind: 'auto-embed',
-    },
-    {
-      label: cleanTmdb ? '🌐 Sunucu 3 (Embed.su)' : '🌐 Sunucu 2 (Embed.su)',
-      detail: 'Otomatik Akis • 1080p Adaptif HLS',
-      url: `https://embed.su/embed/movie/${preferredId}`,
-      kind: 'auto-embed',
-    },
-    {
-      label: cleanTmdb ? '🌐 Sunucu 4 (VidSrc CC)' : '🌐 Sunucu 3 (VidSrc CC)',
-      detail: 'Otomatik Akis • Coklu Altyazi & 1080p',
-      url: `https://vidsrc.cc/v2/embed/movie/${preferredId}`,
-      kind: 'auto-embed',
-    },
-  );
-
   if (cleanImdb) {
     out.push(
       {
-        label: `🌐 Sunucu ${out.length + 1} (VidSrc PM)`,
-        detail: 'Alternatif Ayna Sunucu (Mirror 1)',
-        url: `https://vidsrc.pm/embed/movie?imdb=${cleanImdb}`,
+        label: `🌐 Sunucu ${out.length + 1} (2Embed Skin)`,
+        detail: 'Alternatif Global Film Sunucusu',
+        url: `https://www.2embed.skin/embed/${cleanImdb}`,
         kind: 'auto-embed',
       },
       {
-        label: `🌐 Sunucu ${out.length + 2} (VidSrc IN)`,
-        detail: 'Alternatif Ayna Sunucu (Mirror 2)',
-        url: `https://vidsrc.in/embed/movie?imdb=${cleanImdb}`,
+        label: `🌐 Sunucu ${out.length + 2} (AutoEmbed CO)`,
+        detail: 'Coklu Kaynak Toplayici',
+        url: `https://autoembed.co/movie/imdb/${cleanImdb}`,
         kind: 'auto-embed',
       },
     );
   }
 
+  out.push(
+    {
+      label: `🌐 Sunucu ${out.length + 1} (VidSrc TO)`,
+      detail: 'VidPlay & FileMoon Kaynagi',
+      url: `https://vidsrc.to/embed/movie/${preferredId}`,
+      kind: 'auto-embed',
+    },
+    {
+      label: `🌐 Sunucu ${out.length + 2} (VidSrc PM)`,
+      detail: 'Alternatif Ayna Sunucu (Mirror)',
+      url: cleanImdb
+        ? `https://vidsrc.pm/embed/movie?imdb=${cleanImdb}`
+        : `https://vidsrc.pm/embed/movie/${preferredId}`,
+      kind: 'auto-embed',
+    },
+    {
+      label: `🌐 Sunucu ${out.length + 3} (VidSrc CC)`,
+      detail: 'Yedek Oynatici',
+      url: `https://vidsrc.cc/v2/embed/movie/${preferredId}`,
+      kind: 'auto-embed',
+    },
+  );
+
   if (cleanTmdb) {
     out.push({
-      label: `🌐 Sunucu ${out.length + 1} (MoviesAPI)`,
-      detail: 'Yedek Global Film Sunucusu',
-      url: `https://moviesapi.club/movie/${cleanTmdb}`,
+      label: `🌐 Sunucu ${out.length + 1} (MoviesAPI TO)`,
+      detail: 'Yedek Global Film CDN',
+      url: `https://moviesapi.to/movie/${cleanTmdb}`,
       kind: 'auto-embed',
     });
   }
@@ -1518,4 +1697,205 @@ export function customSourceToCatalogItem(source: {
     director: meta?.director || '',
     source: 'custom',
   };
+}
+
+
+// -------------------------------------------------------------------------
+// Bilindik Turkce Film Siteleri: <iframe src> Ayiklayici, Cloudflare Worker
+// Evrensel Referer Koprusu, Chrome Medya Yakalayici ve OpenSubtitles v3 TR
+// -------------------------------------------------------------------------
+export type CapturedBrowserMediaItem = {
+  url: string;
+  kind: 'hls' | 'mp4' | 'subtitle' | 'embed';
+  referer: string;
+  pageUrl: string;
+  tabTitle: string;
+  capturedAt: number;
+};
+
+export function normalizeCinemaStreamInputWithWorker(
+  rawInput: string,
+  explicitReferer = '',
+): { url: string; usedWorkerProxy: boolean } {
+  let text = rawInput.trim();
+  if (!text) return { url: '', usedWorkerProxy: false };
+
+  // Kullanici film sitesinden <iframe src="https://..."></iframe> kodu kopyalayip yapistirdiysa src'yi cikar
+  if (text.toLowerCase().includes('<iframe')) {
+    const srcMatch = text.match(/\bsrc=["']([^"']+)["']/i);
+    if (srcMatch?.[1]) {
+      text = srcMatch[1].trim();
+    }
+  }
+
+  if (text.startsWith('//')) {
+    text = `https:${text}`;
+  }
+
+  // Chrome Koprusunden gelen "https://.../master.m3u8|Referer=https://..." formatini ayristir
+  let inlineReferer = explicitReferer.trim();
+  const pipeIdx = text.indexOf('|');
+  if (pipeIdx > 0) {
+    const metaPart = text.slice(pipeIdx + 1).trim();
+    text = text.slice(0, pipeIdx).trim();
+    const refMatch = metaPart.match(/(?:referer|origin)\s*=\s*([^\s|]+)/i);
+    if (refMatch?.[1] && !inlineReferer) {
+      inlineReferer = refMatch[1].trim();
+    }
+  }
+
+  const normalizedStreamUrl = normalizeUrl(text);
+  if (!isValidUrl(normalizedStreamUrl)) {
+    return { url: normalizedStreamUrl, usedWorkerProxy: false };
+  }
+
+  // Zaten Cloudflare Worker proxy linkiyse dokunma
+  if (
+    normalizedStreamUrl.includes('/proxy.m3u8?') ||
+    normalizedStreamUrl.includes('/direct.mp4?')
+  ) {
+    return { url: normalizedStreamUrl, usedWorkerProxy: true };
+  }
+
+  const workerOrigin = getHuhuWorkerBaseUrl();
+  if (inlineReferer && workerOrigin) {
+    const cleanRef = normalizeUrl(inlineReferer);
+    if (isValidUrl(cleanRef)) {
+      if (isHlsUrl(normalizedStreamUrl) || normalizedStreamUrl.includes('master.txt')) {
+        return {
+          url: `${workerOrigin}/proxy.m3u8?url=${encodeURIComponent(
+            normalizedStreamUrl,
+          )}&ref=${encodeURIComponent(cleanRef)}`,
+          usedWorkerProxy: true,
+        };
+      }
+      if (isStaticDirectMediaUrl(normalizedStreamUrl)) {
+        return {
+          url: `${workerOrigin}/direct.mp4?url=${encodeURIComponent(
+            normalizedStreamUrl,
+          )}&ref=${encodeURIComponent(cleanRef)}`,
+          usedWorkerProxy: true,
+        };
+      }
+    }
+  }
+
+  return { url: normalizedStreamUrl, usedWorkerProxy: false };
+}
+
+export function fetchCapturedMediaFromChromeBridge(): Promise<CapturedBrowserMediaItem[]> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !isChromeHuhuBridgeAvailable()) {
+      resolve([]);
+      return;
+    }
+
+    const reqId = `media-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const handleMsg = (event: MessageEvent) => {
+      if (settled || event.source !== window) return;
+      const data = event.data as {
+        type?: string;
+        reqId?: string;
+        items?: CapturedBrowserMediaItem[];
+      } | null;
+      if (!data || data.type !== 'IZLE_GET_CAPTURED_MEDIA_RES' || data.reqId !== reqId) {
+        return;
+      }
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      resolve(Array.isArray(data.items) ? data.items : []);
+    };
+
+    window.addEventListener('message', handleMsg);
+    window.postMessage({ type: 'IZLE_GET_CAPTURED_MEDIA_REQ', reqId }, '*');
+
+    window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      resolve([]);
+    }, 1500);
+  });
+}
+
+export async function fetchOpenSubtitlesForImdb(params: {
+  imdbId: string;
+  mediaType: CinemaMediaType;
+  season?: number;
+  episode?: number;
+}): Promise<CinemaSubtitleTrack[]> {
+  const cleanImdb = params.imdbId.trim().toLowerCase();
+  if (!/^tt\d+$/i.test(cleanImdb)) return [];
+
+  const isEnabled = loadStremioAddons().some(
+    (a) => a.enabled && a.baseUrl.includes('opensubtitles-v3.strem.io'),
+  );
+  if (!isEnabled) return [];
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 6000);
+
+  try {
+    const qs = new URLSearchParams({
+      action: 'opensubtitles',
+      type: params.mediaType,
+      imdbId: cleanImdb,
+    });
+    if (params.season && params.season > 0) qs.set('season', String(params.season));
+    if (params.episode && params.episode > 0) qs.set('episode', String(params.episode));
+
+    const res = await fetch(`/api/cinema?${qs.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    const cType = res.headers.get('content-type') || '';
+    if (res.ok && cType.includes('application/json')) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        subtitles?: CinemaSubtitleTrack[];
+      };
+      if (data?.ok && Array.isArray(data.subtitles)) {
+        return data.subtitles;
+      }
+    }
+  } catch {
+    // Fallback to direct OpenSubtitles v3 fetch below
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  try {
+    const subId =
+      params.mediaType === 'series' && params.season && params.episode
+        ? `${cleanImdb}:${params.season}:${params.episode}`
+        : cleanImdb;
+    const directRes = await fetch(
+      `https://opensubtitles-v3.strem.io/subtitles/${params.mediaType}/${encodeURIComponent(
+        subId,
+      )}.json`,
+    );
+    if (!directRes.ok) return [];
+    const directData = (await directRes.json()) as {
+      subtitles?: Array<{ url?: string; lang?: string }>;
+    };
+    const trList: CinemaSubtitleTrack[] = [];
+    for (const s of directData.subtitles ?? []) {
+      const url = String(s.url || '').trim();
+      const lang = String(s.lang || '').toLowerCase();
+      if (!url.startsWith('http')) continue;
+      if ((lang === 'tur' || lang === 'tr') && trList.length < 6) {
+        trList.push({
+          label: `🇹🇷 Turkce #${trList.length + 1} (OpenSubtitles)`,
+          lang: 'tr',
+          url,
+        });
+      }
+    }
+    return trList;
+  } catch {
+    return [];
+  }
 }

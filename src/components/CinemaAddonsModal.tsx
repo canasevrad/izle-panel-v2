@@ -5,11 +5,13 @@ import {
   installStremioAddonFromUrl,
   loadCustomEmbedTemplates,
   loadStremioAddons,
+  READY_STREMIO_ADDON_DIRECTORY,
   saveCustomEmbedTemplates,
   saveStremioAddons,
   saveTmdbApiKey,
   setAutoEmbedServersEnabled,
   type CustomEmbedServerTemplate,
+  type StremioAddonPresetItem,
   type StremioInstalledAddon,
 } from '../utils/cinemaHelpers';
 
@@ -22,6 +24,7 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
   const [addons, setAddons] = useState<StremioInstalledAddon[]>(() => loadStremioAddons());
   const [manifestInput, setManifestInput] = useState('');
   const [isInstalling, setIsInstalling] = useState(false);
+  const [installingPresetId, setInstallingPresetId] = useState('');
   const [addonFeedback, setAddonFeedback] = useState('');
 
   const [autoEmbedsEnabled, setAutoEmbedsEnabledState] = useState<boolean>(() =>
@@ -58,6 +61,19 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
     setAddonFeedback(res.message);
     if (res.ok) {
       setManifestInput('');
+      onConfigChanged();
+    }
+  }
+
+  async function handleQuickInstallPreset(preset: StremioAddonPresetItem) {
+    if (!preset.manifestUrl || installingPresetId) return;
+    setAddonFeedback('');
+    setInstallingPresetId(preset.id);
+    const res = await installStremioAddonFromUrl(preset.manifestUrl);
+    setInstallingPresetId('');
+    setAddons(res.addons);
+    setAddonFeedback(res.message);
+    if (res.ok) {
       onConfigChanged();
     }
   }
@@ -103,7 +119,10 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
         id: `tpl-${Date.now()}`,
         name: cleanName,
         movieUrlTemplate: cleanMovie,
-        seriesUrlTemplate: cleanSeries.startsWith('https://') || cleanSeries.startsWith('http://') ? cleanSeries : cleanMovie,
+        seriesUrlTemplate:
+          cleanSeries.startsWith('https://') || cleanSeries.startsWith('http://')
+            ? cleanSeries
+            : cleanMovie,
         enabled: true,
       },
     ];
@@ -140,15 +159,15 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-700/90 bg-zinc-950 text-zinc-100 shadow-2xl"
+        className="flex max-h-[92vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zinc-700/90 bg-zinc-950 text-zinc-100 shadow-2xl"
       >
         <div className="flex items-center justify-between border-b border-zinc-800 px-4 py-3 sm:px-5">
           <div>
             <h2 className="text-base font-bold text-white sm:text-lg">
-              🧩 Sinema Kaynaklari &amp; Stremio Eklentileri
+              🧩 Hazir Stremio Eklentileri &amp; Sinema Kaynaklari
             </h2>
             <p className="text-[11px] text-zinc-400">
-              IMDb ve sayisal TMDB kimlikleri Stremio Cinemeta uzerinden ucretsiz/uyeliksiz cozulur.
+              Stremio eklenti sorgulari Turkiye ISS / ofis engellerine takilmamasi icin otomatik Vercel ABD koprusunden gecirilir.
             </p>
           </div>
           <button
@@ -161,15 +180,154 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
-          {/* 1. Otomatik 7'li IMDb + TMDB Embed Sunuculari */}
+          {/* 1. Hazir Stremio Eklenti Katalogu (Tek Tikla Kur) */}
+          <div className="space-y-2.5 rounded-xl border border-purple-500/35 bg-zinc-900/60 p-3.5">
+            <div>
+              <p className="text-xs font-bold text-purple-200 sm:text-sm">
+                🚀 Hazir Stremio Eklenti Magazasi (Tek Tikla Kur &amp; Yonet)
+              </p>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+                <strong>WebStreamrMBG</strong> (ucretsiz HTTP akislar) ve <strong>OpenSubtitles v3</strong> (otomatik Turkce altyazi) sisteminizde varsayilan olarak kurulu ve aktiftir. Diger topluluk eklentilerini tek tikla ekleyebilir veya kendi <code className="text-purple-200">manifest.json</code> adresinizi yapistirabilirsiniz.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              {READY_STREMIO_ADDON_DIRECTORY.map((preset) => {
+                const installed = addons.find(
+                  (a) =>
+                    preset.manifestUrl &&
+                    a.manifestUrl.toLowerCase() === preset.manifestUrl.toLowerCase(),
+                );
+                const isBusy = installingPresetId === preset.id;
+
+                return (
+                  <div
+                    key={preset.id}
+                    className="flex flex-col justify-between gap-2 rounded-xl border border-zinc-800 bg-black/80 p-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-1">
+                        <span className="font-bold text-white">{preset.name}</span>
+                        <span
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                            preset.requiresDebrid
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                              : 'border-emerald-500/45 bg-emerald-500/15 text-emerald-200'
+                          }`}
+                        >
+                          {preset.badge}
+                        </span>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-zinc-400">
+                        {preset.description}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                      {preset.manifestUrl && (
+                        <button
+                          type="button"
+                          disabled={Boolean(installed) || isBusy}
+                          onClick={() => void handleQuickInstallPreset(preset)}
+                          className={`rounded-lg px-2.5 py-1 text-[11px] font-bold transition ${
+                            installed
+                              ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+                              : 'bg-purple-400 text-zinc-950 hover:bg-purple-300 disabled:opacity-50'
+                          }`}
+                        >
+                          {installed ? '✓ Kurulu' : isBusy ? 'Kuruluyor...' : '+ Tek Tikla Kur'}
+                        </button>
+                      )}
+
+                      {preset.configureUrl && (
+                        <a
+                          href={preset.configureUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] font-medium text-zinc-200 hover:border-purple-400 hover:text-purple-200"
+                        >
+                          ⚙️ Ayar Sayfasi ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <form onSubmit={(e) => void handleInstallAddon(e)} className="flex flex-wrap gap-1.5 pt-1">
+              <input
+                type="text"
+                value={manifestInput}
+                onChange={(e) => setManifestInput(e.target.value)}
+                placeholder="Ozel Stremio eklenti linki: https://.../manifest.json veya stremio://..."
+                className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-black px-3 py-2 text-xs text-zinc-100 outline-none focus:border-purple-400"
+              />
+              <button
+                type="submit"
+                disabled={isInstalling || !manifestInput.trim()}
+                className="rounded-lg bg-purple-400 px-3.5 py-2 text-xs font-bold text-zinc-950 transition hover:bg-purple-300 disabled:opacity-50"
+              >
+                {isInstalling ? 'Ekleniyor...' : '+ Manifest Ekle'}
+              </button>
+            </form>
+
+            {addonFeedback && <p className="text-[11px] text-purple-200">{addonFeedback}</p>}
+
+            {addons.length > 0 && (
+              <div className="space-y-1.5 border-t border-zinc-800 pt-2.5">
+                <p className="text-[11px] font-semibold text-zinc-300">
+                  Kurulu Stremio Eklentileri ({addons.length}):
+                </p>
+                {addons.map((addon) => (
+                  <div
+                    key={addon.manifestUrl}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-black/80 px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold text-white">
+                        {addon.name}{' '}
+                        <span className="text-[10px] font-normal text-zinc-500">
+                          v{addon.version}
+                        </span>
+                      </p>
+                      <p className="truncate text-[10px] text-zinc-500">{addon.manifestUrl}</p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleAddon(addon.manifestUrl)}
+                        className={`rounded border px-2 py-1 text-[11px] font-medium ${
+                          addon.enabled
+                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
+                            : 'border-zinc-700 text-zinc-400'
+                        }`}
+                      >
+                        {addon.enabled ? 'Aktif' : 'Pasif'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveAddon(addon.manifestUrl)}
+                        className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
+                      >
+                        Kaldir
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 2. Otomatik 8'li 2026 Dogrulanmis Embed Sunuculari */}
           <div className="space-y-2 rounded-xl border border-emerald-500/35 bg-zinc-900/60 p-3.5">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-bold text-emerald-200 sm:text-sm">
-                  🌐 Otomatik IMDb / TMDB Oynatma Sunuculari (7 Yedekli Ayna)
+                  🌐 2026 Aktif Yedek Web Oynatici Sunuculari (8 Ayna)
                 </p>
                 <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                  Cinemeta uzerinden sayisal TMDB kimligini otomatik cozerek VidLink Pro, VidSrc ICU, Embed.su, VidSrc CC, VidSrc PM/IN ve MoviesAPI sunucularini uretir. Bulundugunuz agda engelli bir sunucu cikarsa ust cubuktaki S1..S7 dugmeleriyle tek tikla digerine gecebilirsiniz.
+                  Kapanan eski adresler temizlenerek VidFast Pro, VidLink Pro, 2Embed Skin, AutoEmbed CO, VidSrc TO/PM/CC ve MoviesAPI TO sunuculari tanimlandi. (Not: Ofis agi guvenlik duvari yabanci video gomme sitelerini engelliyorsa 1.1.1.1 DNS acik telefonda/ev TV&apos;sinde veya ozel yakalanan Worker .m3u8 akislarinda engelsiz acilir.)
                 </p>
               </div>
               <button
@@ -186,18 +344,18 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
             </div>
           </div>
 
-          {/* 2. Ozel Oto-Sunucu Ayna (Mirror) Sablonu Ekleme */}
+          {/* 3. Ozel Oto-Sunucu Ayna Sablonu Ekleme */}
           <div className="space-y-2.5 rounded-xl border border-cyan-500/30 bg-zinc-900/50 p-3.5">
             <div>
               <p className="text-xs font-bold text-cyan-200 sm:text-sm">
                 🛠️ Ozel Oto-Sunucu Ayna (Mirror) Sablonu Ekle
               </p>
               <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                Turkiye&apos;de engellenmeyen yeni bir embed alan adi buldugunuzda{' '}
+                Agınızda engelsiz calisan herhangi bir embed oynatici adresini{' '}
                 <code className="text-cyan-200">{'{tmdbId}'}</code>,{' '}
                 <code className="text-cyan-200">{'{imdbId}'}</code>,{' '}
-                <code className="text-cyan-200">{'{s}'}</code> ve{' '}
-                <code className="text-cyan-200">{'{e}'}</code> degiskenleriyle tum kataloga tek seferde baglayabilirsiniz.
+                <code className="text-cyan-200">{'{s}'}</code>,{' '}
+                <code className="text-cyan-200">{'{e}'}</code> degiskenleriyle tum kataloga baglayabilirsiniz.
               </p>
             </div>
 
@@ -255,78 +413,6 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
                     >
                       Sil
                     </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {/* 3. Stremio Akis Eklentileri (manifest.json) */}
-          <div className="space-y-2.5 rounded-xl border border-purple-500/35 bg-zinc-900/60 p-3.5">
-            <div>
-              <p className="text-xs font-bold text-purple-200 sm:text-sm">
-                🧩 Stremio Akis Eklentileri (manifest.json)
-              </p>
-              <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                HTTP / HTTPS dogrudan video akisi (.m3u8 / .mp4) donduren Stremio eklentileri reklamsiz dahili oynaticida acilir.
-              </p>
-            </div>
-
-            <form onSubmit={(e) => void handleInstallAddon(e)} className="flex flex-wrap gap-1.5">
-              <input
-                type="text"
-                value={manifestInput}
-                onChange={(e) => setManifestInput(e.target.value)}
-                placeholder="https://.../manifest.json veya stremio://.../manifest.json"
-                className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-black px-3 py-2 text-xs text-zinc-100 outline-none focus:border-purple-400"
-              />
-              <button
-                type="submit"
-                disabled={isInstalling || !manifestInput.trim()}
-                className="rounded-lg bg-purple-400 px-3.5 py-2 text-xs font-bold text-zinc-950 transition hover:bg-purple-300 disabled:opacity-50"
-              >
-                {isInstalling ? 'Ekleniyor...' : '+ Eklenti Kur'}
-              </button>
-            </form>
-
-            {addonFeedback && <p className="text-[11px] text-purple-200">{addonFeedback}</p>}
-
-            {addons.length > 0 && (
-              <div className="space-y-1.5 pt-1">
-                {addons.map((addon) => (
-                  <div
-                    key={addon.manifestUrl}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-black/80 px-3 py-2"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-semibold text-white">
-                        {addon.name}{' '}
-                        <span className="text-[10px] font-normal text-zinc-500">
-                          v{addon.version}
-                        </span>
-                      </p>
-                      <p className="truncate text-[10px] text-zinc-500">{addon.manifestUrl}</p>
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleAddon(addon.manifestUrl)}
-                        className={`rounded border px-2 py-1 text-[11px] font-medium ${
-                          addon.enabled
-                            ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                            : 'border-zinc-700 text-zinc-400'
-                        }`}
-                      >
-                        {addon.enabled ? 'Aktif' : 'Pasif'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleRemoveAddon(addon.manifestUrl)}
-                        className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
-                      >
-                        Kaldir
-                      </button>
-                    </div>
                   </div>
                 ))}
               </div>
