@@ -7,6 +7,7 @@ import {
   isStaticDirectMediaUrl,
 } from './streamHelpers';
 import {
+  buildFreshWorkerPlayRetryUrl,
   buildWorkerStreamProxyUrl,
   getHuhuWorkerBaseUrl,
   isChromeHuhuBridgeAvailable,
@@ -502,6 +503,7 @@ export function attachStreamToVideo(
 
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
     if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
+    if (Boolean(parseWorkerBackedHuhuUrl(targetUrl))) return ['hls'];
     if (formatHint === 'hls') return ['hls', 'mpegts'];
     if (getUrlPathExtension(targetUrl) === 'ts') return ['mpegts', 'hls'];
     if (isHlsUrl(targetUrl)) return ['hls', 'mpegts'];
@@ -706,7 +708,11 @@ export function attachStreamToVideo(
       return;
     }
 
-    const maxAttempts = hasMediaLoaded ? MAX_LIVE_RECONNECT_ATTEMPTS : 1;
+    const maxAttempts = hasMediaLoaded
+      ? MAX_LIVE_RECONNECT_ATTEMPTS
+      : isWorkerBackedHuhu || isHuhuFixedSource
+      ? 2
+      : 1;
     if (reconnectAttempt >= maxAttempts) {
       recovering = false;
       fallbackPending = false;
@@ -748,7 +754,13 @@ export function attachStreamToVideo(
       const launchReconnectEngine = async () => {
         let nextKind = targetKind;
 
-        if (isHuhuFixedSource) {
+        if (isWorkerBackedHuhu) {
+          activeStreamUrl = buildFreshWorkerPlayRetryUrl(url);
+          huhuResolvedVia = 'cloudflare-worker';
+          engineOrder = ['hls'];
+          currentStepIndex = 0;
+          nextKind = 'hls';
+        } else if (isHuhuFixedSource) {
           const fresh = await resolveHuhuPlayUrl(url, { bypassCache: true });
           if (disposed) return;
           if (fresh.ok && fresh.streamUrl) {

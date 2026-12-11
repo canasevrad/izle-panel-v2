@@ -51,7 +51,11 @@ import type {
 } from './types/stream';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
 import { isHighFpsValue } from './utils/fpsProbeHelpers';
-import { isHuhuPlayUrl, parseWorkerBackedHuhuUrl } from './utils/huhuHelpers';
+import {
+  isHuhuPlayUrl,
+  parseWorkerBackedHuhuUrl,
+  syncHuhuWorkerBaseUrlFromSources,
+} from './utils/huhuHelpers';
 import {
   buildInstantStreamTitle,
   EPHEMERAL_SOURCE_ID_PREFIX,
@@ -1330,6 +1334,8 @@ export default function App() {
         return null;
       }
 
+      syncHuhuWorkerBaseUrlFromSources(result.sources);
+
       if (!hasSourceAccessRef.current) {
         setSources(result.sources);
         setHasSourceAccess(true);
@@ -1444,6 +1450,7 @@ export default function App() {
 
       if (!supabase) {
         const localList = getLocalSources();
+        syncHuhuWorkerBaseUrlFromSources(localList);
         setSources(localList);
         applyRestoredChannel(localList, 'local', true);
         setStorageMode('local');
@@ -1481,6 +1488,7 @@ export default function App() {
         return;
       }
 
+      syncHuhuWorkerBaseUrlFromSources(result.sources);
       setSources(result.sources);
       applyRestoredChannel(result.sources, authUserEmail, isAdminEmail(authUserEmail));
       setHasSourceAccess(true);

@@ -8,8 +8,8 @@ import {
 import { getSourceVariantLabel, wait } from '../utils/streamHelpers';
 import { isSmartTvBrowser } from '../utils/tvEnvironment';
 
-const AUTO_FPS_SCAN_PREF_KEY = 'stream-hub-auto-fps-scan-v1';
-const FPS_PRIORITY_SORT_PREF_KEY = 'stream-hub-fps-priority-sort-v1';
+const AUTO_FPS_SCAN_PREF_KEY = 'stream-hub-auto-fps-scan-v2';
+const FPS_PRIORITY_SORT_PREF_KEY = 'stream-hub-fps-priority-sort-v2';
 
 // Secili kategorideki kanallari arka planda 3.5 dakikada bir tarar
 const AUTO_FPS_SCAN_INTERVAL_MS = 210_000;
@@ -86,10 +86,10 @@ export function useSourceHealthScanner({
   const [scanningSourceId, setScanningSourceId] = useState('');
   const [isHealthScanRunning, setIsHealthScanRunning] = useState(false);
   const [autoHealthCheckEnabled, setAutoHealthCheckEnabledState] = useState<boolean>(() =>
-    loadBooleanPref(AUTO_FPS_SCAN_PREF_KEY, true),
+    loadBooleanPref(AUTO_FPS_SCAN_PREF_KEY, false),
   );
   const [fpsPrioritySortEnabled, setFpsPrioritySortEnabledState] = useState<boolean>(() =>
-    loadBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, true),
+    loadBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, false),
   );
   const [healthScanMessage, setHealthScanMessage] = useState('');
 

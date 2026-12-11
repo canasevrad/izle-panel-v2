@@ -80,6 +80,20 @@ export function buildWorkerPlayUrl(workerBaseUrl: string, target: ParsedHuhuTarg
   return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8`;
 }
 
+export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
+  try {
+    const parsed = new URL(rawWorkerPlayUrl);
+    parsed.searchParams.set('fresh', '1');
+    parsed.searchParams.set('_t', String(Date.now()));
+    if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+      parsed.searchParams.set('panel', window.location.origin);
+    }
+    return parsed.href;
+  } catch {
+    return rawWorkerPlayUrl;
+  }
+}
+
 export function buildWorkerStreamProxyUrl(
   workerBaseUrl: string,
   rawStreamUrl: string,
@@ -405,9 +419,13 @@ async function resolveViaCloudflareWorker(
   const timeoutId = window.setTimeout(() => controller.abort(), 7000);
 
   try {
+    const panelParam =
+      typeof window !== 'undefined' && window.location.protocol === 'https:'
+        ? `&panel=${encodeURIComponent(window.location.origin)}`
+        : '';
     const endpoint = `${workerOrigin}/resolve?url=${encodeURIComponent(
       target.canonicalPlayUrl,
-    )}&region=${encodeURIComponent(region)}&language=${encodeURIComponent(language)}`;
+    )}&region=${encodeURIComponent(region)}&language=${encodeURIComponent(language)}${panelParam}`;
 
     const response = await fetch(endpoint, {
       method: 'GET',
