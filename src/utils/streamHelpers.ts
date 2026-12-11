@@ -13,6 +13,7 @@ export const STREAM_INFO_OSD_MODE_KEY = 'stream-hub-info-osd-mode-v1';
 export const LEGACY_FILM_PREFIX = '[FILM] ';
 export const MUSIC_CATEGORY_PREFIX = '[MUZIK] ';
 export const HIDDEN_CATEGORY_PREFIX = '[GIZLI] ';
+export const CINEMA_VOD_PREFIX = '[SINEMA_VOD] ';
 export const IZLE_META_LINE_PREFIX = '#IZLE_META:';
 
 export const AUTO_SWITCH_MIN_SOURCE_WAIT_MS = 3500;
@@ -251,6 +252,7 @@ export function isMixedContentUrl(url: string): boolean {
 export function categoryLabel(category: SourceCategory): string {
   if (category === 'sports') return 'Mac Yayinlari';
   if (category === 'film') return 'Film';
+  if (category === 'cinema_vod') return 'Sinema';
   if (category === 'tv') return 'TV';
   if (category === 'hidden') return 'Gizli';
   return 'Muzik';
@@ -262,7 +264,8 @@ export function isSourceCategory(value: string): value is SourceCategory {
     value === 'tv' ||
     value === 'film' ||
     value === 'music' ||
-    value === 'hidden'
+    value === 'hidden' ||
+    value === 'cinema_vod'
   );
 }
 
@@ -278,14 +281,22 @@ export function stripHiddenPrefix(name: string): string {
   return name.startsWith(HIDDEN_CATEGORY_PREFIX) ? name.slice(HIDDEN_CATEGORY_PREFIX.length) : name;
 }
 
+export function stripCinemaVodPrefix(name: string): string {
+  return name.startsWith(CINEMA_VOD_PREFIX) ? name.slice(CINEMA_VOD_PREFIX.length) : name;
+}
+
 export function stripCategoryPrefixes(name: string): string {
-  return stripHiddenPrefix(stripMusicPrefix(stripLegacyFilmPrefix(name)));
+  return stripCinemaVodPrefix(stripHiddenPrefix(stripMusicPrefix(stripLegacyFilmPrefix(name))));
 }
 
 export function getDisplayCategoryFromStored(
   storedCategory: string,
   storedName: string,
 ): SourceCategory | null {
+  if (storedCategory === 'cinema_vod') return 'cinema_vod';
+  if (storedCategory === 'general' && storedName.startsWith(CINEMA_VOD_PREFIX)) {
+    return 'cinema_vod';
+  }
   if (storedCategory === 'film') return 'film';
   if (storedCategory === 'general' && storedName.startsWith(LEGACY_FILM_PREFIX)) return 'film';
   if (storedCategory === 'general' && storedName.startsWith(MUSIC_CATEGORY_PREFIX)) return 'music';
@@ -301,6 +312,9 @@ export function toStoredSourcePayload(
 ): { name: string; category: StoredSourceCategory } {
   const sanitizedName = stripCategoryPrefixes(name.trim());
 
+  if (category === 'cinema_vod') {
+    return { name: `${CINEMA_VOD_PREFIX}${sanitizedName}`, category: 'general' };
+  }
   if (category === 'film') {
     return { name: `${LEGACY_FILM_PREFIX}${sanitizedName}`, category: 'general' };
   }

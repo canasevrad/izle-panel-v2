@@ -1,4 +1,4 @@
-export type SourceCategory = 'tv' | 'sports' | 'film' | 'music' | 'hidden';
+export type SourceCategory = 'tv' | 'sports' | 'film' | 'music' | 'hidden' | 'cinema_vod';
 
 export type StoredSourceCategory = 'sports' | 'tv' | 'general';
 

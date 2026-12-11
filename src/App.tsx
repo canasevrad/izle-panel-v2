@@ -2,7 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminAccessPanels } from './components/AdminAccessPanels';
 import { AuthPanel } from './components/AuthPanel';
 import type { CinemaEditorSubmitPayload } from './components/CinemaEditorModal';
-import { CinemaHubSection } from './components/CinemaHubSection';
+import {
+  CinemaHubSection,
+  type CinemaPlaybackLaunchRequest,
+} from './components/CinemaHubSection';
 import type { BulkCinemaImportItem } from './components/CinemaVodImportModal';
 import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
 import { PlayerSection } from './components/PlayerSection';
@@ -55,9 +58,16 @@ import type {
   WorkspaceMode,
 } from './types/stream';
 import {
+  CINEMA_VIRTUAL_SOURCE_PREFIX,
+  isCinemaVirtualSourceId,
   loadCinemaProgressMap,
+  loadCinemaWatchlist,
+  recordCinemaLaunchHistory,
   removeCinemaProgressEntry,
-  saveCinemaProgressEntry,
+  toggleCinemaWatchlistEntry,
+  updateCinemaPlaybackSeconds,
+  type CinemaCatalogSearchItem,
+  type CinemaWatchlistEntry,
   type CinemaWatchProgress,
 } from './utils/cinemaHelpers';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
@@ -102,7 +112,10 @@ export default function App() {
   const [showSourceList, setShowSourceList] = useState(true);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('live');
   const [isCinemaPlaying, setIsCinemaPlaying] = useState(false);
+  const [cinemaVirtualSource, setCinemaVirtualSource] = useState<StreamSource | null>(null);
+  const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
+  const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
   const [cinemaProgressMap, setCinemaProgressMap] = useState<Record<string, CinemaWatchProgress>>(
     {},
   );
@@ -211,8 +224,16 @@ export default function App() {
 
   useEffect(() => {
     setFavoriteIdList(loadFavoriteIds(favoriteScope));
+    setCinemaWatchlist(loadCinemaWatchlist(favoriteScope));
     setCinemaProgressMap(loadCinemaProgressMap(favoriteScope));
   }, [favoriteScope]);
+
+  const handleToggleCinemaWatchlist = useCallback(
+    (item: CinemaCatalogSearchItem) => {
+      setCinemaWatchlist(toggleCinemaWatchlistEntry(favoriteScope, item));
+    },
+    [favoriteScope],
+  );
 
   const favoriteIds = useMemo(() => new Set(favoriteIdList), [favoriteIdList]);
 
@@ -228,23 +249,34 @@ export default function App() {
     [favoriteScope],
   );
 
+  const liveSources = useMemo(
+    () => sources.filter((source) => source.category !== 'cinema_vod'),
+    [sources],
+  );
+
   const accessibleSources = useMemo(
     () =>
       isAdmin
-        ? sources
-        : sources.filter(
+        ? liveSources
+        : liveSources.filter(
             (source) =>
               source.enabled &&
+              source.category !== 'film' &&
               source.category !== 'music' &&
-              source.category !== 'hidden' &&
-              (source.category !== 'film' || source.cinemaMeta?.shared !== false),
+              source.category !== 'hidden',
           ),
-    [isAdmin, sources],
+    [isAdmin, liveSources],
   );
 
-  const cinemaSources = useMemo(
-    () => accessibleSources.filter((source) => source.enabled && source.category === 'film'),
-    [accessibleSources],
+  const customCinemaSources = useMemo(
+    () =>
+      sources.filter(
+        (source) =>
+          source.enabled &&
+          source.category === 'cinema_vod' &&
+          (isAdmin || source.cinemaMeta?.shared !== false),
+      ),
+    [isAdmin, sources],
   );
 
   const disabledSourcesCount = useMemo(
@@ -258,11 +290,14 @@ export default function App() {
   );
 
   const rawActiveSource = useMemo(() => {
+    if (cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id) {
+      return cinemaVirtualSource;
+    }
     if (ephemeralSource && activeSourceId === ephemeralSource.id) {
       return ephemeralSource;
     }
     return accessibleSources.find((source) => source.id === activeSourceId) ?? null;
-  }, [ephemeralSource, accessibleSources, activeSourceId]);
+  }, [cinemaVirtualSource, ephemeralSource, accessibleSources, activeSourceId]);
 
   const activeVariantUrls = useMemo(
     () =>
@@ -415,10 +450,6 @@ export default function App() {
   const baseFilteredSources = useMemo(() => {
     let filtered = accessibleSources;
 
-    if (!isAdmin) {
-      filtered = filtered.filter((source) => source.category !== 'film');
-    }
-
     if (selectedCategoryFilter === 'favorites') {
       filtered = filtered.filter((source) => favoriteIds.has(source.id));
     } else if (selectedCategoryFilter !== 'all') {
@@ -483,7 +514,7 @@ export default function App() {
     runSourceHealthScan,
     reportLivePlaybackTelemetry,
   } = useSourceHealthScanner({
-    sources,
+    sources: liveSources,
     accessibleSources,
     scopedSources: baseFilteredSources,
     excludedSourceIds: excludedScanSourceIds,
@@ -1451,9 +1482,10 @@ export default function App() {
       const applyRestoredChannel = (loadedList: StreamSource[], scope: string, adminFlag: boolean) => {
         const saved = loadLastWatchedState(scope);
         if (!saved?.sourceId) return;
+        const liveOnly = loadedList.filter((item) => item.category !== 'cinema_vod');
         const accessible = adminFlag
-          ? loadedList
-          : loadedList.filter(
+          ? liveOnly
+          : liveOnly.filter(
               (item) =>
                 item.enabled &&
                 item.category !== 'film' &&
@@ -1561,7 +1593,10 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    if (ephemeralSource && activeSourceId === ephemeralSource.id) {
+    if (
+      (ephemeralSource && activeSourceId === ephemeralSource.id) ||
+      (cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id)
+    ) {
       return;
     }
 
@@ -1585,7 +1620,15 @@ export default function App() {
     setActiveVariantIndex(0);
     triedVariantsInSourceRef.current = new Set([0]);
     triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
-  }, [ephemeralSource, visibleSources, accessibleSources, activeSourceId, searchQuery, statusFilter]);
+  }, [
+    cinemaVirtualSource,
+    ephemeralSource,
+    visibleSources,
+    accessibleSources,
+    activeSourceId,
+    searchQuery,
+    statusFilter,
+  ]);
 
   const activeSourceUrl = activeSource?.url ?? '';
   const activeSourceName = activeSource?.name ?? '';
@@ -1834,6 +1877,8 @@ export default function App() {
     }
     await signOutCloudSession();
     setEphemeralSource(null);
+    setCinemaVirtualSource(null);
+    setActiveCinemaItemKey('');
     setViewerEmails([]);
   }
 
@@ -2241,36 +2286,97 @@ export default function App() {
       positionSec: number;
       durationSec: number;
     }) => {
-      const updated = saveCinemaProgressEntry(favoriteScope, {
-        sourceId: report.sourceId,
-        variantIndex: report.variantIndex,
-        positionSec: report.positionSec,
-        durationSec: report.durationSec,
-        updatedAt: Date.now(),
-      });
+      if (!activeCinemaItemKey) return;
+      const updated = updateCinemaPlaybackSeconds(
+        favoriteScope,
+        activeCinemaItemKey,
+        report.positionSec,
+        report.durationSec,
+        report.variantIndex,
+      );
       setCinemaProgressMap(updated);
     },
-    [favoriteScope],
+    [activeCinemaItemKey, favoriteScope],
   );
 
   const handleClearCinemaProgress = useCallback(
-    (sourceId: string) => {
-      setCinemaProgressMap(removeCinemaProgressEntry(favoriteScope, sourceId));
+    (itemKey: string) => {
+      setCinemaProgressMap(removeCinemaProgressEntry(favoriteScope, itemKey));
     },
     [favoriteScope],
   );
 
-  const handlePlayCinemaSource = useCallback(
-    (sourceId: string, variantIdx: number, resumeSec = 0) => {
+  const handleLaunchCinemaPlayback = useCallback(
+    (request: CinemaPlaybackLaunchRequest) => {
+      const cleanUrls = parseSourceUrlList('', request.urls);
+      if (cleanUrls.length === 0) return;
+
       if (isMultiView) {
         setMultiViewMode('single');
       }
-      setCinemaResumeSec(resumeSec > 5 ? Math.floor(resumeSec) : 0);
-      selectSourceWithVariant(sourceId, variantIdx);
+
+      const safeVar =
+        request.selectedVariantIndex >= 0 && request.selectedVariantIndex < cleanUrls.length
+          ? request.selectedVariantIndex
+          : 0;
+
+      const virtualId = `${CINEMA_VIRTUAL_SOURCE_PREFIX}${request.itemKey}`;
+      const virtualSource: StreamSource = {
+        id: virtualId,
+        name: request.displayTitle,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: 'cinema_vod',
+        enabled: true,
+        cinemaMeta: {
+          mediaType: request.mediaType,
+          imdbId: request.imdbId,
+          poster: request.poster,
+          backdrop: request.backdrop,
+          year: request.year,
+          rating: request.rating,
+          variantLabels: request.variantLabels,
+          subtitles: request.subtitles,
+        },
+      };
+
+      const updatedHistory = recordCinemaLaunchHistory(favoriteScope, {
+        itemKey: request.itemKey,
+        imdbId: request.imdbId,
+        customSourceId: request.customSourceId,
+        mediaType: request.mediaType,
+        title: request.title,
+        poster: request.poster,
+        backdrop: request.backdrop,
+        year: request.year,
+        rating: request.rating,
+        season: request.season,
+        episode: request.episode,
+        episodeTitle: request.episodeTitle,
+        variantIndex: safeVar,
+        variantLabel: request.variantLabels[safeVar],
+      });
+      setCinemaProgressMap(updatedHistory);
+
+      setCinemaVirtualSource(virtualSource);
+      setActiveCinemaItemKey(request.itemKey);
+      setCinemaResumeSec(
+        request.resumePositionSec && request.resumePositionSec > 5
+          ? Math.floor(request.resumePositionSec)
+          : 0,
+      );
+      prevActiveSourceIdRef.current = virtualId;
+      triedInCycleRef.current = new Set([virtualId]);
+      triedVariantsInSourceRef.current = new Set([safeVar]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+      setActiveVariantIndex(safeVar);
+      setActiveSourceId(virtualId);
+      setReloadNonce((prev) => prev + 1);
       setWorkspaceMode('cinema');
       setIsCinemaPlaying(true);
     },
-    [isMultiView, selectSourceWithVariant],
+    [favoriteScope, isMultiView],
   );
 
   const handleSwitchToLiveTv = useCallback(() => {
@@ -2278,14 +2384,26 @@ export default function App() {
     setIsCinemaPlaying(false);
     setCinemaResumeSec(0);
     setWorkspaceMode('live');
-    if (activeSource?.category === 'film') {
-      const firstLive =
-        accessibleSources.find((s) => s.enabled && s.category !== 'film') ?? null;
-      if (firstLive) {
-        selectSourceWithVariant(firstLive.id, 0);
+
+    if (!activeSourceId || isCinemaVirtualSourceId(activeSourceId)) {
+      const rememberedId = committedSourceIdRef.current || previousWatchedSourceIdRef.current;
+      const targetLive =
+        (rememberedId
+          ? accessibleSources.find((s) => s.id === rememberedId && s.enabled)
+          : undefined) ??
+        visibleSources.find((s) => s.enabled) ??
+        accessibleSources.find((s) => s.enabled) ??
+        null;
+
+      if (targetLive) {
+        selectSourceWithVariant(targetLive.id, 0);
+      } else {
+        setActiveSourceId('');
+        setPlayerState('idle');
+        setPlayerMessage('Kaynak secip yayini baslatin.');
       }
     }
-  }, [accessibleSources, activeSource?.category, selectSourceWithVariant]);
+  }, [accessibleSources, activeSourceId, selectSourceWithVariant, visibleSources]);
 
   const handleOpenCinemaShowcase = useCallback(() => {
     setIsOledStageMode(false);
@@ -2307,13 +2425,13 @@ export default function App() {
         const res = await updateCloudSource(existing.id, {
           name: payload.name,
           urls: cleanUrls,
-          category: 'film',
+          category: 'cinema_vod',
           enabled: existing.enabled,
           cinemaMeta: payload.cinemaMeta,
         });
         if (res.errorMessage) {
           setPlayerState('failed');
-          setPlayerMessage(`Film guncellenemedi: ${res.errorMessage}`);
+          setPlayerMessage(`Sinema kaydi guncellenemedi: ${res.errorMessage}`);
           return false;
         }
       }
@@ -2326,7 +2444,7 @@ export default function App() {
                 name: payload.name,
                 url: cleanUrls[0],
                 urls: cleanUrls,
-                category: 'film',
+                category: 'cinema_vod',
                 cinemaMeta: payload.cinemaMeta,
               }
             : item,
@@ -2341,7 +2459,7 @@ export default function App() {
         {
           name: payload.name,
           urls: cleanUrls,
-          category: 'film',
+          category: 'cinema_vod',
           enabled: true,
           cinemaMeta: payload.cinemaMeta,
         },
@@ -2349,7 +2467,7 @@ export default function App() {
       );
       if (res.errorMessage || !res.source) {
         setPlayerState('failed');
-        setPlayerMessage(`Film kaydedilemedi: ${res.errorMessage ?? 'Bilinmeyen hata'}`);
+        setPlayerMessage(`Sinema kaydi eklenemedi: ${res.errorMessage ?? 'Bilinmeyen hata'}`);
         return false;
       }
       setSources((prev) => [...prev, res.source!]);
@@ -2361,7 +2479,7 @@ export default function App() {
       name: payload.name,
       url: cleanUrls[0],
       urls: cleanUrls,
-      category: 'film',
+      category: 'cinema_vod',
       enabled: true,
       cinemaMeta: payload.cinemaMeta,
     };
@@ -2374,7 +2492,7 @@ export default function App() {
 
     const existingNames = new Set(
       sources
-        .filter((s) => s.category === 'film')
+        .filter((s) => s.category === 'cinema_vod')
         .map((s) => s.name.trim().toLowerCase()),
     );
 
@@ -2394,7 +2512,7 @@ export default function App() {
           {
             name: item.name.trim(),
             urls: cleanUrls,
-            category: 'film',
+            category: 'cinema_vod',
             enabled: true,
             cinemaMeta: item.cinemaMeta,
           },
@@ -2410,7 +2528,7 @@ export default function App() {
           name: item.name.trim(),
           url: cleanUrls[0],
           urls: cleanUrls,
-          category: 'film',
+          category: 'cinema_vod',
           enabled: true,
           cinemaMeta: item.cinemaMeta,
         });
@@ -2436,26 +2554,35 @@ export default function App() {
   if (canViewContent && workspaceMode === 'cinema' && !isCinemaPlaying) {
     return (
       <CinemaHubSection
-        cinemaSources={cinemaSources}
+        customCinemaSources={customCinemaSources}
         isAdmin={isAdmin}
         isTvMode={isTvMode}
-        favoriteIds={favoriteIds}
-        onToggleFavorite={handleToggleFavorite}
+        watchlist={cinemaWatchlist}
+        onToggleWatchlist={handleToggleCinemaWatchlist}
         progressMap={cinemaProgressMap}
         onClearProgress={handleClearCinemaProgress}
-        activeCinemaSourceId={activeSource?.category === 'film' ? activeSource.id : ''}
+        hasActiveCinemaSession={Boolean(
+          cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id,
+        )}
         canCastToTv={canCastToTv}
-        onCastCinemaToTv={(sourceId, sourceName, variantIdx) => {
-          castSourceToTv(sourceId, sourceName, variantIdx);
+        onCastCinemaStreamToTv={({ urls, title, variantIndex }) => {
+          castInstantUrlsToTv({
+            urls,
+            title,
+            playerMode: 'auto',
+            variantIndex,
+          });
         }}
-        onPlayCinemaSource={handlePlayCinemaSource}
+        onLaunchCinemaPlayback={handleLaunchCinemaPlayback}
         onResumeActivePlayer={
-          activeSource?.category === 'film' ? () => setIsCinemaPlaying(true) : undefined
+          cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id
+            ? () => setIsCinemaPlaying(true)
+            : undefined
         }
         onSwitchToLiveTv={handleSwitchToLiveTv}
         onSaveCinemaItem={handleSaveCinemaItem}
         onBulkImportCinemaItems={handleBulkImportCinemaItems}
-        onDeleteCinemaItem={handleRemoveSource}
+        onDeleteCustomCinemaItem={handleRemoveSource}
       />
     );
   }
@@ -2640,7 +2767,7 @@ export default function App() {
             {/* SEKME 1: KANALLAR (Varsayilan Acik) */}
             <div className={!canViewContent || sidebarTab === 'channels' ? 'block' : 'hidden'}>
               <SourceListPanel
-                allSources={sources}
+                allSources={liveSources}
                 accessibleSourcesCount={accessibleSources.length}
                 disabledSourcesCount={disabledSourcesCount}
                 visibleSources={visibleSources}
@@ -2735,7 +2862,7 @@ export default function App() {
               <div className={sidebarTab === 'manage' ? 'space-y-2.5' : 'hidden'}>
                 {isAdmin && (
                   <SourceManagementPanels
-                    sources={sources}
+                    sources={liveSources}
                     isLoadingSources={isLoadingSources}
                     canViewContent={canViewContent}
                     storageMode={storageMode}
@@ -2751,7 +2878,7 @@ export default function App() {
 
                 {isAdmin && (
                   <HuhuAutoRefresherPanel
-                    sources={sources}
+                    sources={liveSources}
                     isLoadingSources={isLoadingSources}
                     storageMode={storageMode}
                     supportsCloudOrdering={supportsCloudOrdering}
@@ -2877,7 +3004,7 @@ export default function App() {
           canCastToTv={canCastToTv}
           onCastActiveSourceToTv={() => {
             if (!activeSource) return;
-            if (isEphemeralSourceId(activeSource.id)) {
+            if (isEphemeralSourceId(activeSource.id) || isCinemaVirtualSourceId(activeSource.id)) {
               const urls =
                 activeSource.urls && activeSource.urls.length > 0
                   ? activeSource.urls

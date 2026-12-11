@@ -22,6 +22,7 @@ import {
   convertSrtOrVttTextToVttBlobUrl,
   decodeSubtitleBytesWithTurkishFallback,
   formatDurationClock,
+  isCinemaVirtualSourceId,
   loadRemoteSubtitleAsVttBlobUrl,
 } from '../utils/cinemaHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
@@ -804,7 +805,7 @@ export function PlayerSection({
       !activeSource ||
       !activeSource.enabled ||
       effectivePlaybackMode !== 'video' ||
-      (activeSource.category !== 'film' && !isCinemaWorkspace)
+      (activeSource.category !== 'cinema_vod' && !isCinemaWorkspace)
     ) {
       return;
     }
@@ -1471,7 +1472,14 @@ export function PlayerSection({
           if (Number.isFinite(fps) && fps >= 0) {
             setVideoFps(`${fps.toFixed(1)} FPS`);
             setNumericFps(fps);
-            if (activeSource && !isEphemeralSourceId(activeSource.id) && fps >= 15 && fps <= 125) {
+            if (
+              activeSource &&
+              !isEphemeralSourceId(activeSource.id) &&
+              !isCinemaVirtualSourceId(activeSource.id) &&
+              activeSource.category !== 'cinema_vod' &&
+              fps >= 15 &&
+              fps <= 125
+            ) {
               reportTelemetryRef.current?.({
                 sourceId: activeSource.id,
                 variantIndex: activeVariantIndex,
@@ -2101,6 +2109,7 @@ export function PlayerSection({
               activeSource?.enabled &&
               effectivePlaybackMode === 'video' &&
               (isCinemaWorkspace ||
+                activeSource.category === 'cinema_vod' ||
                 activeSource.category === 'film' ||
                 savedCinemaSubtitles.length > 0 ||
                 Boolean(subtitleBlobUrl)) && (

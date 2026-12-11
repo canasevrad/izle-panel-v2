@@ -49,6 +49,28 @@ const TMDB_GENRE_ID_TR = {
   10765: 'Bilim Kurgu & Fantastik',
 };
 
+const ALLOWED_CINEMETA_GENRES = new Set([
+  'Action',
+  'Adventure',
+  'Animation',
+  'Biography',
+  'Comedy',
+  'Crime',
+  'Documentary',
+  'Drama',
+  'Family',
+  'Fantasy',
+  'History',
+  'Horror',
+  'Mystery',
+  'Romance',
+  'Sci-Fi',
+  'Sport',
+  'Thriller',
+  'War',
+  'Western',
+]);
+
 function translateGenre(raw) {
   const clean = String(raw || '').trim();
   if (!clean) return '';
@@ -75,7 +97,7 @@ function formatRuntimeTr(rawRuntime) {
   return str;
 }
 
-async function fetchJsonWithTimeout(url, timeoutMs = 4500) {
+async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -101,6 +123,75 @@ function normalizeTitleKey(title) {
   return String(title || '')
     .toLowerCase()
     .replace(/[^a-z0-9ğüşıöç]/gi, '');
+}
+
+function mapCinemetaMetaItem(m, mType) {
+  if (!m) return null;
+  const imdbId = String(m.imdb_id || m.id || '').trim();
+  const title = String(m.name || '').trim();
+  if (!title) return null;
+  const yearRaw = String(m.releaseInfo || m.year || '').trim();
+  const year = yearRaw.match(/\d{4}/)?.[0] || '';
+  const validImdb = /^tt\d+$/i.test(imdbId) ? imdbId.toLowerCase() : '';
+
+  return {
+    id: validImdb || `${mType}:${title}`,
+    imdbId: validImdb,
+    mediaType: mType === 'series' ? 'series' : 'movie',
+    title,
+    year,
+    rating: m.imdbRating ? String(m.imdbRating) : '',
+    runtime: formatRuntimeTr(m.runtime),
+    genres: Array.isArray(m.genres) ? m.genres.map(translateGenre).filter(Boolean) : [],
+    poster:
+      String(m.poster || '').trim() ||
+      (validImdb ? `https://images.metahub.space/poster/medium/${validImdb}/img` : ''),
+    backdrop:
+      String(m.background || '').trim() ||
+      (validImdb ? `https://images.metahub.space/background/medium/${validImdb}/img` : ''),
+    overview: String(m.description || '').trim(),
+    cast: Array.isArray(m.cast) ? m.cast.slice(0, 4).join(', ') : '',
+    director: Array.isArray(m.director) ? m.director.slice(0, 2).join(', ') : '',
+    source: 'cinemeta',
+  };
+}
+
+async function fetchCinemetaLiveCatalog({ mediaType, catalogId, genre, skip }) {
+  const safeType = mediaType === 'series' ? 'series' : 'movie';
+  const safeCatalog = catalogId === 'imdbRating' ? 'imdbRating' : 'top';
+  const safeGenre = ALLOWED_CINEMETA_GENRES.has(genre) ? genre : '';
+  const safeSkip = Number.isFinite(skip) && skip > 0 ? Math.floor(skip) : 0;
+
+  const extraParts = [];
+  if (safeGenre) {
+    extraParts.push(`genre=${encodeURIComponent(safeGenre)}`);
+  }
+  if (safeSkip > 0) {
+    extraParts.push(`skip=${safeSkip}`);
+  }
+
+  const endpoint =
+    extraParts.length > 0
+      ? `https://v3-cinemeta.strem.io/catalog/${safeType}/${safeCatalog}/${extraParts.join('&')}.json`
+      : `https://v3-cinemeta.strem.io/catalog/${safeType}/${safeCatalog}.json`;
+
+  const data = await fetchJsonWithTimeout(endpoint, 5500);
+  const metas = Array.isArray(data?.metas) ? data.metas : [];
+  const items = [];
+  const seen = new Set();
+
+  for (const m of metas) {
+    const mapped = mapCinemetaMetaItem(m, safeType);
+    if (!mapped || !mapped.imdbId) continue;
+    if (seen.has(mapped.imdbId)) continue;
+    seen.add(mapped.imdbId);
+    items.push(mapped);
+  }
+
+  return {
+    items,
+    hasMore: metas.length >= 20,
+  };
 }
 
 async function searchTmdbTr(query, mediaTypeFilter, apiKey) {
@@ -193,7 +284,7 @@ async function searchImdbSuggestions(query, mediaTypeFilter) {
   const out = [];
 
   for (const item of list) {
-    const id = String(item?.id || '').trim();
+    const id = String(item?.id || '').trim().toLowerCase();
     if (!/^tt\d+$/i.test(id)) continue;
     const qid = String(item?.qid || item?.q || '').toLowerCase();
     const isSeries =
@@ -247,7 +338,7 @@ async function searchCinemetaCatalog(query, mediaTypeFilter) {
     types.map((t) =>
       fetchJsonWithTimeout(
         `https://v3-cinemeta.strem.io/catalog/${t}/top/search=${encodeURIComponent(query)}.json`,
-        4200,
+        4500,
       ),
     ),
   );
@@ -257,36 +348,9 @@ async function searchCinemetaCatalog(query, mediaTypeFilter) {
     if (entry.status !== 'fulfilled' || !entry.value) return;
     const mType = types[idx];
     const metas = Array.isArray(entry.value.metas) ? entry.value.metas : [];
-    for (const m of metas.slice(0, 10)) {
-      const imdbId = String(m?.imdb_id || m?.id || '').trim();
-      const title = String(m?.name || '').trim();
-      if (!title) continue;
-      const yearRaw = String(m?.releaseInfo || m?.year || '').trim();
-      const year = yearRaw.match(/\d{4}/)?.[0] || '';
-      out.push({
-        id: imdbId || `cinemeta:${mType}:${title}`,
-        imdbId: /^tt\d+$/i.test(imdbId) ? imdbId : '',
-        mediaType: mType,
-        title,
-        year,
-        rating: m?.imdbRating ? String(m.imdbRating) : '',
-        runtime: formatRuntimeTr(m?.runtime),
-        genres: Array.isArray(m?.genres) ? m.genres.map(translateGenre).filter(Boolean) : [],
-        poster:
-          String(m?.poster || '').trim() ||
-          (/^tt\d+$/i.test(imdbId)
-            ? `https://images.metahub.space/poster/medium/${imdbId}/img`
-            : ''),
-        backdrop:
-          String(m?.background || '').trim() ||
-          (/^tt\d+$/i.test(imdbId)
-            ? `https://images.metahub.space/background/medium/${imdbId}/img`
-            : ''),
-        overview: String(m?.description || '').trim(),
-        cast: Array.isArray(m?.cast) ? m.cast.slice(0, 4).join(', ') : '',
-        director: Array.isArray(m?.director) ? m.director.slice(0, 2).join(', ') : '',
-        source: 'cinemeta',
-      });
+    for (const m of metas.slice(0, 14)) {
+      const mapped = mapCinemetaMetaItem(m, mType);
+      if (mapped) out.push(mapped);
     }
   });
   return out;
@@ -296,7 +360,7 @@ async function searchItunesTrMovies(query) {
   const endpoint = `https://itunes.apple.com/search?term=${encodeURIComponent(
     query,
   )}&country=tr&media=movie&entity=movie&limit=8`;
-  const data = await fetchJsonWithTimeout(endpoint, 4000);
+  const data = await fetchJsonWithTimeout(endpoint, 3800);
   const results = Array.isArray(data?.results) ? data.results : [];
   return results
     .map((item) => {
@@ -327,7 +391,7 @@ async function searchItunesTrMovies(query) {
 async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKey }) {
   const safeType = mediaType === 'series' ? 'series' : 'movie';
   const result = {
-    imdbId: imdbId || '',
+    imdbId: imdbId ? imdbId.toLowerCase() : '',
     mediaType: safeType,
     title: title || '',
     year: year || '',
@@ -339,57 +403,78 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
     overview: '',
     director: '',
     cast: '',
+    episodes: [],
   };
 
-  if (tmdbKey && tmdbId) {
+  if (tmdbKey && (tmdbId || result.imdbId)) {
+    let resolvedTmdbId = tmdbId;
     const tmdbType = safeType === 'series' ? 'tv' : 'movie';
-    const detail = await fetchJsonWithTimeout(
-      `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
-        tmdbId,
-      )}?api_key=${encodeURIComponent(tmdbKey)}&language=tr-TR&append_to_response=external_ids,credits`,
-      4500,
-    );
-    if (detail) {
-      result.imdbId = String(detail?.external_ids?.imdb_id || result.imdbId || '');
-      result.title = String(detail.title || detail.name || result.title || '').trim();
-      result.year = String(detail.release_date || detail.first_air_date || result.year || '').slice(
-        0,
-        4,
+
+    if (!resolvedTmdbId && /^tt\d+$/i.test(result.imdbId)) {
+      const findData = await fetchJsonWithTimeout(
+        `https://api.themoviedb.org/3/find/${encodeURIComponent(
+          result.imdbId,
+        )}?api_key=${encodeURIComponent(tmdbKey)}&external_source=imdb_id&language=tr-TR`,
+        4000,
       );
-      if (typeof detail.vote_average === 'number' && detail.vote_average > 0) {
-        result.rating = detail.vote_average.toFixed(1);
+      const foundItem =
+        safeType === 'series' ? findData?.tv_results?.[0] : findData?.movie_results?.[0];
+      if (foundItem?.id) {
+        resolvedTmdbId = String(foundItem.id);
       }
-      const rt =
-        typeof detail.runtime === 'number'
-          ? detail.runtime
-          : Array.isArray(detail.episode_run_time) && detail.episode_run_time[0]
-          ? detail.episode_run_time[0]
-          : 0;
-      result.runtime = formatRuntimeTr(rt);
-      if (Array.isArray(detail.genres)) {
-        result.genres = detail.genres.map((g) => g?.name).filter(Boolean);
-      }
-      if (detail.poster_path) {
-        result.poster = `https://image.tmdb.org/t/p/w500${detail.poster_path}`;
-      }
-      if (detail.backdrop_path) {
-        result.backdrop = `https://image.tmdb.org/t/p/w1280${detail.backdrop_path}`;
-      }
-      result.overview = String(detail.overview || '').trim();
-      if (Array.isArray(detail?.credits?.cast)) {
-        result.cast = detail.credits.cast
-          .slice(0, 4)
-          .map((c) => c?.name)
-          .filter(Boolean)
-          .join(', ');
-      }
-      if (Array.isArray(detail?.credits?.crew)) {
-        const dirs = detail.credits.crew
-          .filter((c) => c?.job === 'Director')
-          .slice(0, 2)
-          .map((c) => c?.name)
-          .filter(Boolean);
-        if (dirs.length > 0) result.director = dirs.join(', ');
+    }
+
+    if (resolvedTmdbId) {
+      const detail = await fetchJsonWithTimeout(
+        `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
+          resolvedTmdbId,
+        )}?api_key=${encodeURIComponent(tmdbKey)}&language=tr-TR&append_to_response=external_ids,credits`,
+        4500,
+      );
+      if (detail) {
+        result.imdbId = String(detail?.external_ids?.imdb_id || result.imdbId || '').toLowerCase();
+        result.title = String(detail.title || detail.name || result.title || '').trim();
+        result.year = String(
+          detail.release_date || detail.first_air_date || result.year || '',
+        ).slice(0, 4);
+        if (typeof detail.vote_average === 'number' && detail.vote_average > 0) {
+          result.rating = detail.vote_average.toFixed(1);
+        }
+        const rt =
+          typeof detail.runtime === 'number'
+            ? detail.runtime
+            : Array.isArray(detail.episode_run_time) && detail.episode_run_time[0]
+            ? detail.episode_run_time[0]
+            : 0;
+        result.runtime = formatRuntimeTr(rt);
+        if (Array.isArray(detail.genres)) {
+          result.genres = detail.genres.map((g) => g?.name).filter(Boolean);
+        }
+        if (detail.poster_path) {
+          result.poster = `https://image.tmdb.org/t/p/w500${detail.poster_path}`;
+        }
+        if (detail.backdrop_path) {
+          result.backdrop = `https://image.tmdb.org/t/p/w1280${detail.backdrop_path}`;
+        }
+        const trOverview = String(detail.overview || '').trim();
+        if (trOverview) {
+          result.overview = trOverview;
+        }
+        if (Array.isArray(detail?.credits?.cast)) {
+          result.cast = detail.credits.cast
+            .slice(0, 4)
+            .map((c) => c?.name)
+            .filter(Boolean)
+            .join(', ');
+        }
+        if (Array.isArray(detail?.credits?.crew)) {
+          const dirs = detail.credits.crew
+            .filter((c) => c?.job === 'Director')
+            .slice(0, 2)
+            .map((c) => c?.name)
+            .filter(Boolean);
+          if (dirs.length > 0) result.director = dirs.join(', ');
+        }
       }
     }
   }
@@ -398,7 +483,7 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
     const cleanImdb = result.imdbId.toLowerCase();
     const cmData = await fetchJsonWithTimeout(
       `https://v3-cinemeta.strem.io/meta/${safeType}/${cleanImdb}.json`,
-      4500,
+      5200,
     );
     const meta = cmData?.meta;
     if (meta) {
@@ -430,6 +515,32 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
       }
       if (!result.director && Array.isArray(meta.director)) {
         result.director = meta.director.slice(0, 2).join(', ');
+      }
+
+      if (safeType === 'series' && Array.isArray(meta.videos)) {
+        const eps = [];
+        for (const v of meta.videos) {
+          const season = Number(v?.season);
+          const episode = Number(v?.episode ?? v?.number);
+          if (!Number.isFinite(season) || !Number.isFinite(episode) || episode <= 0) continue;
+          if (season < 0) continue;
+          eps.push({
+            id: String(v.id || `${cleanImdb}:${season}:${episode}`),
+            season,
+            episode,
+            title: String(v.name || v.title || `${episode}. Bolum`).trim(),
+            overview: String(v.overview || v.description || '').trim(),
+            thumbnail: String(v.thumbnail || '').trim(),
+            released: v.released ? String(v.released).slice(0, 10) : '',
+          });
+        }
+        eps.sort((a, b) => {
+          if (a.season === 0 && b.season !== 0) return 1;
+          if (b.season === 0 && a.season !== 0) return -1;
+          if (a.season !== b.season) return a.season - b.season;
+          return a.episode - b.episode;
+        });
+        result.episodes = eps;
       }
     } else {
       if (!result.poster) {
@@ -524,6 +635,36 @@ export default async function handler(req, res) {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  if (action === 'catalog') {
+    const mediaType = String(
+      (Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type) || 'movie',
+    ).trim();
+    const catalogId = String(
+      (Array.isArray(req.query?.catalog) ? req.query.catalog[0] : req.query?.catalog) || 'top',
+    ).trim();
+    const genre = String(
+      (Array.isArray(req.query?.genre) ? req.query.genre[0] : req.query?.genre) || '',
+    ).trim();
+    const skipRaw = Number.parseInt(
+      String((Array.isArray(req.query?.skip) ? req.query.skip[0] : req.query?.skip) || '0'),
+      10,
+    );
+
+    const feed = await fetchCinemetaLiveCatalog({
+      mediaType,
+      catalogId,
+      genre,
+      skip: Number.isFinite(skipRaw) ? skipRaw : 0,
+    });
+
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).json({
+      ok: true,
+      items: feed.items,
+      hasMore: feed.hasMore,
+    });
   }
 
   const userTmdbKey = String(
@@ -644,6 +785,6 @@ export default async function handler(req, res) {
   res.setHeader('Cache-Control', 'public, max-age=900');
   return res.status(200).json({
     ok: true,
-    results: merged.slice(0, 16),
+    results: merged.slice(0, 24),
   });
 }

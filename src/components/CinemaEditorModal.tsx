@@ -29,6 +29,7 @@ type StreamRowDraft = {
 
 type CinemaEditorModalProps = {
   editingSource: StreamSource | null;
+  prefillCatalogItem?: CinemaCatalogSearchItem | null;
   isSaving: boolean;
   onClose: () => void;
   onSubmit: (payload: CinemaEditorSubmitPayload) => Promise<boolean>;
@@ -36,6 +37,7 @@ type CinemaEditorModalProps = {
 
 export function CinemaEditorModal({
   editingSource,
+  prefillCatalogItem = null,
   isSaving,
   onClose,
   onSubmit,
@@ -52,24 +54,42 @@ export function CinemaEditorModal({
   const [showTmdbConfig, setShowTmdbConfig] = useState(false);
   const [tmdbKeyInput, setTmdbKeyInput] = useState<string>(() => getSavedTmdbApiKey());
 
-  const [title, setTitle] = useState(editingSource?.name ?? '');
-  const [mediaType, setMediaType] = useState<CinemaMediaType>(
-    existingMeta?.mediaType ?? 'movie',
+  const [title, setTitle] = useState(
+    editingSource?.name ?? prefillCatalogItem?.title ?? '',
   );
-  const [imdbId, setImdbId] = useState(existingMeta?.imdbId ?? '');
-  const [year, setYear] = useState(existingMeta?.year ?? '');
-  const [rating, setRating] = useState(existingMeta?.rating ?? '');
-  const [runtime, setRuntime] = useState(existingMeta?.runtime ?? '');
+  const [mediaType, setMediaType] = useState<CinemaMediaType>(
+    existingMeta?.mediaType ?? prefillCatalogItem?.mediaType ?? 'movie',
+  );
+  const [imdbId, setImdbId] = useState(
+    existingMeta?.imdbId ?? prefillCatalogItem?.imdbId ?? '',
+  );
+  const [year, setYear] = useState(existingMeta?.year ?? prefillCatalogItem?.year ?? '');
+  const [rating, setRating] = useState(
+    existingMeta?.rating ?? prefillCatalogItem?.rating ?? '',
+  );
+  const [runtime, setRuntime] = useState(
+    existingMeta?.runtime ?? prefillCatalogItem?.runtime ?? '',
+  );
   const [genresText, setGenresText] = useState(
     existingMeta?.genres && existingMeta.genres.length > 0
       ? existingMeta.genres.join(', ')
+      : prefillCatalogItem?.genres && prefillCatalogItem.genres.length > 0
+      ? prefillCatalogItem.genres.join(', ')
       : '',
   );
-  const [poster, setPoster] = useState(existingMeta?.poster ?? '');
-  const [backdrop, setBackdrop] = useState(existingMeta?.backdrop ?? '');
-  const [director, setDirector] = useState(existingMeta?.director ?? '');
-  const [cast, setCast] = useState(existingMeta?.cast ?? '');
-  const [overview, setOverview] = useState(existingMeta?.overview ?? '');
+  const [poster, setPoster] = useState(
+    existingMeta?.poster ?? prefillCatalogItem?.poster ?? '',
+  );
+  const [backdrop, setBackdrop] = useState(
+    existingMeta?.backdrop ?? prefillCatalogItem?.backdrop ?? '',
+  );
+  const [director, setDirector] = useState(
+    existingMeta?.director ?? prefillCatalogItem?.director ?? '',
+  );
+  const [cast, setCast] = useState(existingMeta?.cast ?? prefillCatalogItem?.cast ?? '');
+  const [overview, setOverview] = useState(
+    existingMeta?.overview ?? prefillCatalogItem?.overview ?? '',
+  );
   const [sharedWithViewers, setSharedWithViewers] = useState<boolean>(
     existingMeta?.shared ?? true,
   );
