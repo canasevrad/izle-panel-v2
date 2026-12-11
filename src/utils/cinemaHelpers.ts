@@ -5,6 +5,7 @@ const CINEMA_PROGRESS_PREFIX_V2 = 'stream-hub-cinema-progress-v2:';
 const CINEMA_WATCHLIST_PREFIX_V1 = 'stream-hub-cinema-watchlist-v1:';
 const CINEMA_ADDONS_STORAGE_KEY = 'stream-hub-stremio-addons-v1';
 const CINEMA_AUTO_EMBEDS_ENABLED_KEY = 'stream-hub-cinema-auto-embeds-v1';
+const CINEMA_CUSTOM_EMBED_TEMPLATES_KEY = 'stream-hub-cinema-embed-templates-v1';
 const TMDB_API_KEY_STORAGE_KEY = 'stream-hub-tmdb-api-key-v1';
 
 export const CINEMA_VIRTUAL_SOURCE_PREFIX = '__cinema_virtual__:';
@@ -46,6 +47,7 @@ export type CinemaCatalogSearchItem = {
 export type CinemaWatchProgress = {
   itemKey: string;
   imdbId?: string;
+  tmdbId?: string;
   customSourceId?: string;
   mediaType: CinemaMediaType;
   title: string;
@@ -66,6 +68,7 @@ export type CinemaWatchProgress = {
 export type CinemaWatchlistEntry = {
   key: string;
   imdbId: string;
+  tmdbId?: string;
   customSourceId?: string;
   mediaType: CinemaMediaType;
   title: string;
@@ -229,6 +232,7 @@ export function toggleCinemaWatchlistEntry(
         {
           key,
           imdbId: item.imdbId || '',
+          tmdbId: item.tmdbId,
           customSourceId: item.customSourceId,
           mediaType: item.mediaType,
           title: item.title,
@@ -604,84 +608,273 @@ export async function queryInstalledStremioAddonStreams(params: {
   return { streams: collected, p2pSkippedCount };
 }
 
+export type CustomEmbedServerTemplate = {
+  id: string;
+  name: string;
+  movieUrlTemplate: string;
+  seriesUrlTemplate: string;
+  enabled: boolean;
+};
+
+export function loadCustomEmbedTemplates(): CustomEmbedServerTemplate[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(CINEMA_CUSTOM_EMBED_TEMPLATES_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is CustomEmbedServerTemplate =>
+        Boolean(
+          item &&
+            typeof item === 'object' &&
+            typeof (item as CustomEmbedServerTemplate).name === 'string' &&
+            typeof (item as CustomEmbedServerTemplate).movieUrlTemplate === 'string',
+        ),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomEmbedTemplates(templates: CustomEmbedServerTemplate[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(CINEMA_CUSTOM_EMBED_TEMPLATES_KEY, JSON.stringify(templates));
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+const tmdbIdMemoryCache = new Map<string, string>();
+
+export function rememberImdbToTmdbMapping(imdbId?: string, tmdbId?: string): void {
+  const cleanImdb = String(imdbId || '').trim().toLowerCase();
+  const cleanTmdb = String(tmdbId || '').trim();
+  if (/^tt\d+$/i.test(cleanImdb) && /^\d+$/.test(cleanTmdb)) {
+    tmdbIdMemoryCache.set(cleanImdb, cleanTmdb);
+  }
+}
+
+export function getCachedTmdbIdForImdb(imdbId?: string): string {
+  const cleanImdb = String(imdbId || '').trim().toLowerCase();
+  if (!cleanImdb) return '';
+  return tmdbIdMemoryCache.get(cleanImdb) || '';
+}
+
+export async function resolveNumericTmdbIdForImdb(
+  imdbId: string,
+  mediaType: CinemaMediaType,
+): Promise<string> {
+  const cleanImdb = imdbId.trim().toLowerCase();
+  if (!/^tt\d+$/i.test(cleanImdb)) return '';
+  const cached = tmdbIdMemoryCache.get(cleanImdb);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 3600);
+  try {
+    const res = await fetch(
+      `https://v3-cinemeta.strem.io/meta/${mediaType}/${cleanImdb}.json`,
+      { method: 'GET', signal: controller.signal },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        meta?: { moviedb_id?: number | string; tmdb_id?: number | string };
+      };
+      const raw = data?.meta?.moviedb_id ?? data?.meta?.tmdb_id ?? '';
+      const str = String(raw).trim();
+      if (/^\d+$/.test(str)) {
+        tmdbIdMemoryCache.set(cleanImdb, str);
+        return str;
+      }
+    }
+  } catch {
+    // Ignore timeout or network errors
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return '';
+}
+
+function fillEmbedTemplate(
+  template: string,
+  vars: { imdbId: string; tmdbId: string; s: number; e: number },
+): string {
+  if (!template.trim()) return '';
+  if (template.includes('{tmdbId}') && !vars.tmdbId) return '';
+  return template
+    .replace(/\{tmdbId\}/g, vars.tmdbId)
+    .replace(/\{imdbId\}/g, vars.imdbId)
+    .replace(/\{s\}/g, String(vars.s))
+    .replace(/\{e\}/g, String(vars.e));
+}
+
 export function buildAutoEmbedServersForImdb(params: {
   imdbId: string;
+  tmdbId?: string;
   mediaType: CinemaMediaType;
   season?: number;
   episode?: number;
 }): ResolvedCinemaStreamOption[] {
   const cleanImdb = params.imdbId.trim().toLowerCase();
-  if (!/^tt\d+$/i.test(cleanImdb)) return [];
+  const cleanTmdb =
+    params.tmdbId && /^\d+$/.test(params.tmdbId.trim())
+      ? params.tmdbId.trim()
+      : getCachedTmdbIdForImdb(cleanImdb);
 
-  if (params.mediaType === 'series') {
-    const s = typeof params.season === 'number' && params.season > 0 ? params.season : 1;
-    const e = typeof params.episode === 'number' && params.episode > 0 ? params.episode : 1;
-    return [
-      {
-        label: '🌐 Oto-Sunucu 1 (VidSrc CC)',
-        detail: `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')} • Coklu Altyazi & Kalite`,
-        url: `https://vidsrc.cc/v2/embed/tv/${cleanImdb}/${s}/${e}`,
+  if (!/^tt\d+$/i.test(cleanImdb) && !cleanTmdb) return [];
+
+  const s = typeof params.season === 'number' && params.season > 0 ? params.season : 1;
+  const e = typeof params.episode === 'number' && params.episode > 0 ? params.episode : 1;
+  const epCode = `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')}`;
+  const preferredId = cleanTmdb || cleanImdb;
+
+  const out: ResolvedCinemaStreamOption[] = [];
+
+  // 0. Kullanicinin ekledigi ozel oto-sunucu sablonlari (varsa en ustte)
+  const customTemplates = loadCustomEmbedTemplates().filter((t) => t.enabled);
+  for (const tpl of customTemplates) {
+    const targetTpl =
+      params.mediaType === 'series' ? tpl.seriesUrlTemplate : tpl.movieUrlTemplate;
+    const builtUrl = fillEmbedTemplate(targetTpl, {
+      imdbId: cleanImdb,
+      tmdbId: cleanTmdb,
+      s,
+      e,
+    });
+    if (builtUrl && /^https?:\/\//i.test(builtUrl)) {
+      out.push({
+        label: `🌐 ${tpl.name}`,
+        detail:
+          params.mediaType === 'series'
+            ? `${epCode} • Ozel Sunucu Sablonu`
+            : 'Ozel Sunucu Sablonu',
+        url: builtUrl,
         kind: 'auto-embed',
-      },
-      {
-        label: '🌐 Oto-Sunucu 2 (VidSrc XYZ)',
-        detail: `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')} • Yedek Global Oynatici`,
-        url: `https://vidsrc.xyz/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`,
-        kind: 'auto-embed',
-      },
-      {
-        label: '🌐 Oto-Sunucu 3 (VidLink)',
-        detail: `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')} • Hizli HLS Embed`,
-        url: `https://vidlink.pro/tv/${cleanImdb}/${s}/${e}`,
-        kind: 'auto-embed',
-      },
-      {
-        label: '🌐 Oto-Sunucu 4 (AutoEmbed)',
-        detail: `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')} • Alternatif Kaynak`,
-        url: `https://player.autoembed.cc/embed/tv/${cleanImdb}/${s}/${e}`,
-        kind: 'auto-embed',
-      },
-      {
-        label: '🌐 Oto-Sunucu 5 (MultiEmbed)',
-        detail: `S${String(s).padStart(2, '0')}E${String(e).padStart(2, '0')} • Coklu Sunucu Secici`,
-        url: `https://multiembed.mov/?video_id=${cleanImdb}&s=${s}&e=${e}`,
-        kind: 'auto-embed',
-      },
-    ];
+      });
+    }
   }
 
-  return [
+  if (params.mediaType === 'series') {
+    // 1. VidLink Pro — Sadece sayisal TMDB ID ile calisir (tt... verildiginde sonsuz doner!)
+    if (cleanTmdb) {
+      out.push({
+        label: '🌐 Sunucu 1 (VidLink Pro)',
+        detail: `${epCode} • TMDB #${cleanTmdb} • Hizli HLS & Altyazi`,
+        url: `https://vidlink.pro/tv/${cleanTmdb}/${s}/${e}?autoplay=true`,
+        kind: 'auto-embed',
+      });
+    }
+
+    out.push(
+      {
+        label: cleanTmdb ? '🌐 Sunucu 2 (VidSrc ICU)' : '🌐 Sunucu 1 (VidSrc ICU)',
+        detail: `${epCode} • Coklu Yedek CDN`,
+        url: `https://vidsrc.icu/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+      {
+        label: cleanTmdb ? '🌐 Sunucu 3 (Embed.su)' : '🌐 Sunucu 2 (Embed.su)',
+        detail: `${epCode} • 1080p Adaptif HLS`,
+        url: `https://embed.su/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+      {
+        label: cleanTmdb ? '🌐 Sunucu 4 (VidSrc CC)' : '🌐 Sunucu 3 (VidSrc CC)',
+        detail: `${epCode} • Coklu Altyazi & Kalite`,
+        url: `https://vidsrc.cc/v2/embed/tv/${preferredId}/${s}/${e}`,
+        kind: 'auto-embed',
+      },
+    );
+
+    if (cleanImdb) {
+      out.push(
+        {
+          label: `🌐 Sunucu ${out.length + 1} (VidSrc PM)`,
+          detail: `${epCode} • Alternatif Ayna (Mirror 1)`,
+          url: `https://vidsrc.pm/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`,
+          kind: 'auto-embed',
+        },
+        {
+          label: `🌐 Sunucu ${out.length + 2} (VidSrc IN)`,
+          detail: `${epCode} • Alternatif Ayna (Mirror 2)`,
+          url: `https://vidsrc.in/embed/tv?imdb=${cleanImdb}&season=${s}&episode=${e}`,
+          kind: 'auto-embed',
+        },
+      );
+    }
+
+    if (cleanTmdb) {
+      out.push({
+        label: `🌐 Sunucu ${out.length + 1} (MoviesAPI)`,
+        detail: `${epCode} • Yedek Global Oynatici`,
+        url: `https://moviesapi.club/tv/${cleanTmdb}-${s}-${e}`,
+        kind: 'auto-embed',
+      });
+    }
+
+    return out;
+  }
+
+  // FILM SUNUCULARI:
+  if (cleanTmdb) {
+    out.push({
+      label: '🌐 Sunucu 1 (VidLink Pro)',
+      detail: `TMDB #${cleanTmdb} • Hizli 1080p HLS & Altyazi`,
+      url: `https://vidlink.pro/movie/${cleanTmdb}?autoplay=true`,
+      kind: 'auto-embed',
+    });
+  }
+
+  out.push(
     {
-      label: '🌐 Oto-Sunucu 1 (VidSrc CC)',
-      detail: 'Otomatik IMDb Akisi • Coklu Altyazi & 1080p',
-      url: `https://vidsrc.cc/v2/embed/movie/${cleanImdb}`,
+      label: cleanTmdb ? '🌐 Sunucu 2 (VidSrc ICU)' : '🌐 Sunucu 1 (VidSrc ICU)',
+      detail: 'Otomatik Akis • Coklu Yedek CDN',
+      url: `https://vidsrc.icu/embed/movie/${preferredId}`,
       kind: 'auto-embed',
     },
     {
-      label: '🌐 Oto-Sunucu 2 (VidSrc XYZ)',
-      detail: 'Otomatik IMDb Akisi • Global Yedek Sunucu',
-      url: `https://vidsrc.xyz/embed/movie?imdb=${cleanImdb}`,
+      label: cleanTmdb ? '🌐 Sunucu 3 (Embed.su)' : '🌐 Sunucu 2 (Embed.su)',
+      detail: 'Otomatik Akis • 1080p Adaptif HLS',
+      url: `https://embed.su/embed/movie/${preferredId}`,
       kind: 'auto-embed',
     },
     {
-      label: '🌐 Oto-Sunucu 3 (VidLink)',
-      detail: 'Otomatik IMDb Akisi • Hizli HLS Embed',
-      url: `https://vidlink.pro/movie/${cleanImdb}`,
+      label: cleanTmdb ? '🌐 Sunucu 4 (VidSrc CC)' : '🌐 Sunucu 3 (VidSrc CC)',
+      detail: 'Otomatik Akis • Coklu Altyazi & 1080p',
+      url: `https://vidsrc.cc/v2/embed/movie/${preferredId}`,
       kind: 'auto-embed',
     },
-    {
-      label: '🌐 Oto-Sunucu 4 (AutoEmbed)',
-      detail: 'Otomatik IMDb Akisi • Alternatif Kaynak',
-      url: `https://player.autoembed.cc/embed/movie/${cleanImdb}`,
+  );
+
+  if (cleanImdb) {
+    out.push(
+      {
+        label: `🌐 Sunucu ${out.length + 1} (VidSrc PM)`,
+        detail: 'Alternatif Ayna Sunucu (Mirror 1)',
+        url: `https://vidsrc.pm/embed/movie?imdb=${cleanImdb}`,
+        kind: 'auto-embed',
+      },
+      {
+        label: `🌐 Sunucu ${out.length + 2} (VidSrc IN)`,
+        detail: 'Alternatif Ayna Sunucu (Mirror 2)',
+        url: `https://vidsrc.in/embed/movie?imdb=${cleanImdb}`,
+        kind: 'auto-embed',
+      },
+    );
+  }
+
+  if (cleanTmdb) {
+    out.push({
+      label: `🌐 Sunucu ${out.length + 1} (MoviesAPI)`,
+      detail: 'Yedek Global Film Sunucusu',
+      url: `https://moviesapi.club/movie/${cleanTmdb}`,
       kind: 'auto-embed',
-    },
-    {
-      label: '🌐 Oto-Sunucu 5 (MultiEmbed)',
-      detail: 'Otomatik IMDb Akisi • Coklu Sunucu Secici',
-      url: `https://multiembed.mov/?video_id=${cleanImdb}`,
-      kind: 'auto-embed',
-    },
-  ];
+    });
+  }
+
+  return out;
 }
 
 export async function fetchLiveImdbCatalog(params: {
@@ -718,6 +911,9 @@ export async function fetchLiveImdbCatalog(params: {
         hasMore?: boolean;
       };
       if (data?.ok && Array.isArray(data.items) && data.items.length > 0) {
+        for (const it of data.items) {
+          rememberImdbToTmdbMapping(it.imdbId, it.tmdbId);
+        }
         return {
           items: data.items,
           hasMore: Boolean(data.hasMore),
@@ -745,6 +941,8 @@ export async function fetchLiveImdbCatalog(params: {
       metas?: Array<{
         id?: string;
         imdb_id?: string;
+        moviedb_id?: number | string;
+        tmdb_id?: number | string;
         name?: string;
         releaseInfo?: string;
         year?: string;
@@ -769,8 +967,12 @@ export async function fetchLiveImdbCatalog(params: {
       if (!title || !/^tt\d+$/i.test(imdbId) || seen.has(imdbId)) continue;
       seen.add(imdbId);
       const year = String(m.releaseInfo || m.year || '').match(/\d{4}/)?.[0] ?? '';
+      const rawTmdb = String(m.moviedb_id ?? m.tmdb_id ?? '').trim();
+      const validTmdb = /^\d+$/.test(rawTmdb) ? rawTmdb : undefined;
+      rememberImdbToTmdbMapping(imdbId, validTmdb);
       items.push({
         id: imdbId,
+        tmdbId: validTmdb,
         imdbId,
         mediaType: params.mediaType,
         title,
@@ -822,6 +1024,9 @@ export async function searchCinemaCatalog(
     if (res.ok && contentType.includes('application/json')) {
       const data = (await res.json()) as { ok?: boolean; results?: CinemaCatalogSearchItem[] };
       if (data?.ok && Array.isArray(data.results)) {
+        for (const it of data.results) {
+          rememberImdbToTmdbMapping(it.imdbId, it.tmdbId);
+        }
         return data.results;
       }
     }
@@ -845,6 +1050,8 @@ export async function searchCinemaCatalog(
         metas?: Array<{
           id?: string;
           imdb_id?: string;
+          moviedb_id?: number | string;
+          tmdb_id?: number | string;
           name?: string;
           releaseInfo?: string;
           year?: string;
@@ -863,8 +1070,12 @@ export async function searchCinemaCatalog(
         const title = String(m.name || '').trim();
         if (!title) continue;
         const year = String(m.releaseInfo || m.year || '').match(/\d{4}/)?.[0] ?? '';
+        const rawTmdb = String(m.moviedb_id ?? m.tmdb_id ?? '').trim();
+        const validTmdb = /^\d+$/.test(rawTmdb) ? rawTmdb : undefined;
+        rememberImdbToTmdbMapping(imdbId, validTmdb);
         fallbackOut.push({
           id: imdbId || `${t}:${title}`,
+          tmdbId: validTmdb,
           imdbId: /^tt\d+$/i.test(imdbId) ? imdbId : '',
           mediaType: t,
           title,
@@ -927,8 +1138,11 @@ export async function fetchCinemaMetadataDetails(
         meta?: Partial<CinemaCatalogSearchItem>;
       };
       if (data?.ok && data.meta) {
+        const mergedTmdb = data.meta.tmdbId || item.tmdbId;
+        rememberImdbToTmdbMapping(data.meta.imdbId || item.imdbId, mergedTmdb);
         return {
           ...item,
+          tmdbId: mergedTmdb,
           imdbId: data.meta.imdbId || item.imdbId,
           title: data.meta.title || item.title,
           year: data.meta.year || item.year,
@@ -962,6 +1176,8 @@ export async function fetchCinemaMetadataDetails(
       if (cmRes.ok) {
         const cmData = (await cmRes.json()) as {
           meta?: {
+            moviedb_id?: number | string;
+            tmdb_id?: number | string;
             name?: string;
             releaseInfo?: string;
             year?: string;
@@ -1020,8 +1236,13 @@ export async function fetchCinemaMetadataDetails(
             });
           }
 
+          const cmTmdbRaw = String(meta.moviedb_id ?? meta.tmdb_id ?? '').trim();
+          const cmTmdb = /^\d+$/.test(cmTmdbRaw) ? cmTmdbRaw : item.tmdbId;
+          rememberImdbToTmdbMapping(cleanImdb, cmTmdb);
+
           return {
             ...item,
+            tmdbId: cmTmdb,
             title: meta.name || item.title,
             year:
               String(meta.releaseInfo || meta.year || item.year || '').match(/\d{4}/)?.[0] ||

@@ -14,6 +14,7 @@ import {
   loadStremioAddons,
   parseSeasonEpisodeTag,
   queryInstalledStremioAddonStreams,
+  resolveNumericTmdbIdForImdb,
   searchCinemaCatalog,
   type CinemaCatalogSearchItem,
   type CinemaEpisodeItem,
@@ -44,6 +45,7 @@ type CatalogTabKey =
 export type CinemaPlaybackLaunchRequest = {
   itemKey: string;
   imdbId?: string;
+  tmdbId?: string;
   customSourceId?: string;
   mediaType: CinemaMediaType;
   title: string;
@@ -278,6 +280,7 @@ export function CinemaHubSection({
     if (activeTab === 'watchlist') {
       return watchlist.map((w) => ({
         id: w.imdbId || w.customSourceId || w.key,
+        tmdbId: w.tmdbId,
         imdbId: w.imdbId,
         customSourceId: w.customSourceId,
         mediaType: w.mediaType,
@@ -484,9 +487,10 @@ export function CinemaHubSection({
       options.push(addonOpt);
     }
 
-    if (autoEmbedEnabled && detailItem.imdbId) {
+    if (autoEmbedEnabled && (detailItem.imdbId || detailItem.tmdbId)) {
       const autoEmbeds = buildAutoEmbedServersForImdb({
         imdbId: detailItem.imdbId,
+        tmdbId: detailItem.tmdbId,
         mediaType: detailItem.mediaType,
         season: selectedEpisode?.season ?? 1,
         episode: selectedEpisode?.episode ?? 1,
@@ -500,7 +504,7 @@ export function CinemaHubSection({
     }
 
     return options;
-  }, [addonStreams, autoEmbedEnabled, detailItem, linkedCustomSource, selectedEpisode]);
+  }, [addonStreams, autoEmbedEnabled, configVersion, detailItem, linkedCustomSource, selectedEpisode]);
 
   function launchStreamOptionFromDetail(optionIndex: number, resumeSec = 0) {
     if (!detailItem || resolvedStreamOptions.length === 0) return;
@@ -522,6 +526,7 @@ export function CinemaHubSection({
     onLaunchCinemaPlayback({
       itemKey: getCinemaItemKey(detailItem),
       imdbId: detailItem.imdbId || undefined,
+      tmdbId: detailItem.tmdbId || undefined,
       customSourceId: linkedCustomSource?.id ?? detailItem.customSourceId,
       mediaType: detailItem.mediaType,
       title: detailItem.title,
@@ -542,11 +547,17 @@ export function CinemaHubSection({
     setDetailItem(null);
   }
 
-  function handleQuickPlayHero(card: CinemaCatalogSearchItem) {
+  async function handleQuickPlayHero(card: CinemaCatalogSearchItem) {
     if (card.mediaType === 'series') {
       openDetailForCard(card);
       return;
     }
+
+    let resolvedTmdb = card.tmdbId || '';
+    if (!resolvedTmdb && card.imdbId) {
+      resolvedTmdb = await resolveNumericTmdbIdForImdb(card.imdbId, 'movie');
+    }
+
     const customMatch = card.customSourceId
       ? customCinemaSources.find((s) => s.id === card.customSourceId)
       : card.imdbId
@@ -569,10 +580,11 @@ export function CinemaHubSection({
         });
       });
     }
-    if (card.imdbId && autoEmbedEnabled) {
+    if ((card.imdbId || resolvedTmdb) && autoEmbedEnabled) {
       streams.push(
         ...buildAutoEmbedServersForImdb({
           imdbId: card.imdbId,
+          tmdbId: resolvedTmdb,
           mediaType: 'movie',
         }),
       );
@@ -589,6 +601,7 @@ export function CinemaHubSection({
     onLaunchCinemaPlayback({
       itemKey: key,
       imdbId: card.imdbId || undefined,
+      tmdbId: resolvedTmdb || undefined,
       customSourceId: customMatch?.id,
       mediaType: 'movie',
       title: card.title,
@@ -606,7 +619,12 @@ export function CinemaHubSection({
     });
   }
 
-  function handleResumeFromShelf(prog: CinemaWatchProgress) {
+  async function handleResumeFromShelf(prog: CinemaWatchProgress) {
+    let resolvedTmdb = prog.tmdbId || '';
+    if (!resolvedTmdb && prog.imdbId) {
+      resolvedTmdb = await resolveNumericTmdbIdForImdb(prog.imdbId, prog.mediaType);
+    }
+
     const customMatch = prog.customSourceId
       ? customCinemaSources.find((s) => s.id === prog.customSourceId)
       : prog.imdbId
@@ -629,10 +647,11 @@ export function CinemaHubSection({
         });
       });
     }
-    if (prog.imdbId && autoEmbedEnabled) {
+    if ((prog.imdbId || resolvedTmdb) && autoEmbedEnabled) {
       streams.push(
         ...buildAutoEmbedServersForImdb({
-          imdbId: prog.imdbId,
+          imdbId: prog.imdbId || '',
+          tmdbId: resolvedTmdb,
           mediaType: prog.mediaType,
           season: prog.season ?? 1,
           episode: prog.episode ?? 1,
@@ -643,6 +662,7 @@ export function CinemaHubSection({
     if (streams.length === 0) {
       openDetailForCard({
         id: prog.imdbId || prog.itemKey,
+        tmdbId: resolvedTmdb || undefined,
         imdbId: prog.imdbId || '',
         customSourceId: prog.customSourceId,
         mediaType: prog.mediaType,
@@ -672,6 +692,7 @@ export function CinemaHubSection({
     onLaunchCinemaPlayback({
       itemKey: prog.itemKey,
       imdbId: prog.imdbId,
+      tmdbId: resolvedTmdb || undefined,
       customSourceId: customMatch?.id ?? prog.customSourceId,
       mediaType: prog.mediaType,
       title: prog.title,
@@ -996,7 +1017,7 @@ export function CinemaHubSection({
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 <button
                   type="button"
-                  onClick={() => handleQuickPlayHero(heroItem)}
+                  onClick={() => void handleQuickPlayHero(heroItem)}
                   className="rounded-xl bg-white px-5 py-2.5 text-xs font-bold text-zinc-950 transition hover:bg-zinc-200 sm:text-sm"
                 >
                   {heroItem.mediaType === 'series' ? '📺 Bolumleri Ac' : '▶ Hemen Izle'}
@@ -1045,7 +1066,7 @@ export function CinemaHubSection({
                 return (
                   <div
                     key={`cw-${prog.itemKey}`}
-                    onClick={() => handleResumeFromShelf(prog)}
+                    onClick={() => void handleResumeFromShelf(prog)}
                     className="group relative flex cursor-pointer items-center gap-3 overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-900/70 p-2.5 transition hover:border-cyan-400/70 hover:bg-zinc-900"
                   >
                     <div

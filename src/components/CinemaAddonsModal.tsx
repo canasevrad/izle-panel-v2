@@ -3,10 +3,13 @@ import {
   getAutoEmbedServersEnabled,
   getSavedTmdbApiKey,
   installStremioAddonFromUrl,
+  loadCustomEmbedTemplates,
   loadStremioAddons,
+  saveCustomEmbedTemplates,
   saveStremioAddons,
   saveTmdbApiKey,
   setAutoEmbedServersEnabled,
+  type CustomEmbedServerTemplate,
   type StremioInstalledAddon,
 } from '../utils/cinemaHelpers';
 
@@ -24,6 +27,15 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
   const [autoEmbedsEnabled, setAutoEmbedsEnabledState] = useState<boolean>(() =>
     getAutoEmbedServersEnabled(),
   );
+
+  const [customTemplates, setCustomTemplates] = useState<CustomEmbedServerTemplate[]>(() =>
+    loadCustomEmbedTemplates(),
+  );
+  const [tplName, setTplName] = useState('');
+  const [tplMovieUrl, setTplMovieUrl] = useState('');
+  const [tplSeriesUrl, setTplSeriesUrl] = useState('');
+  const [tplFeedback, setTplFeedback] = useState('');
+
   const [tmdbKeyInput, setTmdbKeyInput] = useState<string>(() => getSavedTmdbApiKey());
   const [tmdbFeedback, setTmdbFeedback] = useState('');
 
@@ -73,6 +85,44 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
     onConfigChanged();
   }
 
+  function handleAddCustomTemplate(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setTplFeedback('');
+    const cleanName = tplName.trim() || `Ozel Sunucu ${customTemplates.length + 1}`;
+    const cleanMovie = tplMovieUrl.trim();
+    const cleanSeries = tplSeriesUrl.trim();
+
+    if (!cleanMovie.startsWith('https://') && !cleanMovie.startsWith('http://')) {
+      setTplFeedback('Film sablonu https:// ile baslamalidir (orn: https://site.com/movie/{tmdbId}).');
+      return;
+    }
+
+    const next: CustomEmbedServerTemplate[] = [
+      ...customTemplates,
+      {
+        id: `tpl-${Date.now()}`,
+        name: cleanName,
+        movieUrlTemplate: cleanMovie,
+        seriesUrlTemplate: cleanSeries.startsWith('https://') || cleanSeries.startsWith('http://') ? cleanSeries : cleanMovie,
+        enabled: true,
+      },
+    ];
+    setCustomTemplates(next);
+    saveCustomEmbedTemplates(next);
+    setTplName('');
+    setTplMovieUrl('');
+    setTplSeriesUrl('');
+    setTplFeedback(`✓ "${cleanName}" sunucu sablonu 1. siraya eklendi.`);
+    onConfigChanged();
+  }
+
+  function handleRemoveTemplate(id: string) {
+    const next = customTemplates.filter((t) => t.id !== id);
+    setCustomTemplates(next);
+    saveCustomEmbedTemplates(next);
+    onConfigChanged();
+  }
+
   function handleSaveTmdb() {
     saveTmdbApiKey(tmdbKeyInput);
     setTmdbFeedback(
@@ -98,7 +148,7 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
               🧩 Sinema Kaynaklari &amp; Stremio Eklentileri
             </h2>
             <p className="text-[11px] text-zinc-400">
-              IMDb katalogu tamamen ucretsiz ve uyeliksiz calisir. Buradan oynatma kaynaklarini yonetebilirsiniz.
+              IMDb ve sayisal TMDB kimlikleri Stremio Cinemeta uzerinden ucretsiz/uyeliksiz cozulur.
             </p>
           </div>
           <button
@@ -111,14 +161,15 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
         </div>
 
         <div className="flex-1 space-y-4 overflow-y-auto p-4 text-xs sm:p-5">
+          {/* 1. Otomatik 7'li IMDb + TMDB Embed Sunuculari */}
           <div className="space-y-2 rounded-xl border border-emerald-500/35 bg-zinc-900/60 p-3.5">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-bold text-emerald-200 sm:text-sm">
-                  🌐 Otomatik Ucretsiz IMDb Oynatma Sunuculari (5 Sunucu)
+                  🌐 Otomatik IMDb / TMDB Oynatma Sunuculari (7 Yedekli Ayna)
                 </p>
                 <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                  Hicbir link veya eklenti girmeden IMDb katalogundaki tum film ve dizi bolumleri icin 5 adet hazir web oynatici sunucusu (VidSrc, VidLink, AutoEmbed, MultiEmbed) uretir.
+                  Cinemeta uzerinden sayisal TMDB kimligini otomatik cozerek VidLink Pro, VidSrc ICU, Embed.su, VidSrc CC, VidSrc PM/IN ve MoviesAPI sunucularini uretir. Bulundugunuz agda engelli bir sunucu cikarsa ust cubuktaki S1..S7 dugmeleriyle tek tikla digerine gecebilirsiniz.
                 </p>
               </div>
               <button
@@ -135,13 +186,89 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
             </div>
           </div>
 
+          {/* 2. Ozel Oto-Sunucu Ayna (Mirror) Sablonu Ekleme */}
+          <div className="space-y-2.5 rounded-xl border border-cyan-500/30 bg-zinc-900/50 p-3.5">
+            <div>
+              <p className="text-xs font-bold text-cyan-200 sm:text-sm">
+                🛠️ Ozel Oto-Sunucu Ayna (Mirror) Sablonu Ekle
+              </p>
+              <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
+                Turkiye&apos;de engellenmeyen yeni bir embed alan adi buldugunuzda{' '}
+                <code className="text-cyan-200">{'{tmdbId}'}</code>,{' '}
+                <code className="text-cyan-200">{'{imdbId}'}</code>,{' '}
+                <code className="text-cyan-200">{'{s}'}</code> ve{' '}
+                <code className="text-cyan-200">{'{e}'}</code> degiskenleriyle tum kataloga tek seferde baglayabilirsiniz.
+              </p>
+            </div>
+
+            <form onSubmit={handleAddCustomTemplate} className="space-y-1.5">
+              <div className="flex flex-wrap gap-1.5">
+                <input
+                  type="text"
+                  value={tplName}
+                  onChange={(e) => setTplName(e.target.value)}
+                  placeholder="Sunucu Adi (orn: Ozel Ayna 1)"
+                  className="w-40 rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
+                />
+                <input
+                  type="text"
+                  value={tplMovieUrl}
+                  onChange={(e) => setTplMovieUrl(e.target.value)}
+                  placeholder="Film: https://ornek.com/movie/{tmdbId}"
+                  className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
+                />
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                <input
+                  type="text"
+                  value={tplSeriesUrl}
+                  onChange={(e) => setTplSeriesUrl(e.target.value)}
+                  placeholder="Dizi: https://ornek.com/tv/{tmdbId}/{s}/{e}"
+                  className="min-w-[200px] flex-1 rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-cyan-500 px-3.5 py-1.5 text-xs font-bold text-zinc-950 transition hover:bg-cyan-400"
+                >
+                  + Sablon Ekle
+                </button>
+              </div>
+            </form>
+
+            {tplFeedback && <p className="text-[11px] text-cyan-200">{tplFeedback}</p>}
+
+            {customTemplates.length > 0 && (
+              <div className="space-y-1.5 pt-1">
+                {customTemplates.map((tpl) => (
+                  <div
+                    key={tpl.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-black/80 px-3 py-2"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-xs font-semibold text-white">{tpl.name}</p>
+                      <p className="truncate text-[10px] text-zinc-500">{tpl.movieUrlTemplate}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveTemplate(tpl.id)}
+                      className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
+                    >
+                      Sil
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* 3. Stremio Akis Eklentileri (manifest.json) */}
           <div className="space-y-2.5 rounded-xl border border-purple-500/35 bg-zinc-900/60 p-3.5">
             <div>
               <p className="text-xs font-bold text-purple-200 sm:text-sm">
                 🧩 Stremio Akis Eklentileri (manifest.json)
               </p>
               <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                HTTP / HTTPS dogrudan video akisi (.m3u8 / .mp4) donduren herhangi bir Stremio eklenti adresini (https://.../manifest.json veya stremio://...) ekleyebilirsiniz. (Not: Web tarayicilari saf P2P torrent/magnet protokolunu dogrudan acamaz; HTTPS akis veren eklentiler oynatilir.)
+                HTTP / HTTPS dogrudan video akisi (.m3u8 / .mp4) donduren Stremio eklentileri reklamsiz dahili oynaticida acilir.
               </p>
             </div>
 
@@ -164,7 +291,7 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
 
             {addonFeedback && <p className="text-[11px] text-purple-200">{addonFeedback}</p>}
 
-            {addons.length > 0 ? (
+            {addons.length > 0 && (
               <div className="space-y-1.5 pt-1">
                 {addons.map((addon) => (
                   <div
@@ -203,19 +330,13 @@ export function CinemaAddonsModal({ onClose, onConfigChanged }: CinemaAddonsModa
                   </div>
                 ))}
               </div>
-            ) : (
-              <p className="text-[11px] text-zinc-500">
-                Henuz harici Stremio eklentisi eklenmedi (ustteki 5 otomatik IMDb sunucusu tek basina yeterlidir).
-              </p>
             )}
           </div>
 
+          {/* 4. Opsiyonel TMDB Turkce Dil Anahtari */}
           <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/40 p-3.5">
             <p className="text-xs font-semibold text-zinc-200">
               🌍 Opsiyonel Turkce Ozet Anahtari (TMDB — Ucretsiz, Zorunlu Degil)
-            </p>
-            <p className="text-[11px] leading-relaxed text-zinc-400">
-              Bos birakirsaniz hicbir uyelik gerekmeden Stremio&apos;nun kendi ucretsiz Cinemeta servisi kullanilir. Ileride ucretsiz bir TMDB v3 API anahtari girerseniz film konulari Turkce ceviriyle zenginlestirilir.
             </p>
             <div className="flex flex-wrap gap-1.5">
               <input

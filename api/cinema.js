@@ -133,9 +133,12 @@ function mapCinemetaMetaItem(m, mType) {
   const yearRaw = String(m.releaseInfo || m.year || '').trim();
   const year = yearRaw.match(/\d{4}/)?.[0] || '';
   const validImdb = /^tt\d+$/i.test(imdbId) ? imdbId.toLowerCase() : '';
+  const rawTmdb = m.moviedb_id || m.tmdb_id || '';
+  const validTmdb = /^\d+$/.test(String(rawTmdb).trim()) ? String(rawTmdb).trim() : '';
 
   return {
     id: validImdb || `${mType}:${title}`,
+    ...(validTmdb ? { tmdbId: validTmdb } : {}),
     imdbId: validImdb,
     mediaType: mType === 'series' ? 'series' : 'movie',
     title,
@@ -392,6 +395,7 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
   const safeType = mediaType === 'series' ? 'series' : 'movie';
   const result = {
     imdbId: imdbId ? imdbId.toLowerCase() : '',
+    tmdbId: tmdbId && /^\d+$/.test(String(tmdbId).trim()) ? String(tmdbId).trim() : '',
     mediaType: safeType,
     title: title || '',
     year: year || '',
@@ -432,6 +436,7 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
         4500,
       );
       if (detail) {
+        result.tmdbId = String(resolvedTmdbId);
         result.imdbId = String(detail?.external_ids?.imdb_id || result.imdbId || '').toLowerCase();
         result.title = String(detail.title || detail.name || result.title || '').trim();
         result.year = String(
@@ -487,6 +492,10 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
     );
     const meta = cmData?.meta;
     if (meta) {
+      const cmTmdb = meta.moviedb_id || meta.tmdb_id || '';
+      if (!result.tmdbId && /^\d+$/.test(String(cmTmdb).trim())) {
+        result.tmdbId = String(cmTmdb).trim();
+      }
       if (!result.title && meta.name) result.title = String(meta.name).trim();
       if (!result.year) {
         const yr = String(meta.releaseInfo || meta.year || '').match(/\d{4}/)?.[0];

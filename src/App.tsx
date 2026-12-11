@@ -2343,6 +2343,7 @@ export default function App() {
       const updatedHistory = recordCinemaLaunchHistory(favoriteScope, {
         itemKey: request.itemKey,
         imdbId: request.imdbId,
+        tmdbId: request.tmdbId,
         customSourceId: request.customSourceId,
         mediaType: request.mediaType,
         title: request.title,

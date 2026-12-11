@@ -1811,10 +1811,30 @@ export function PlayerSection({
 
             {!isMultiView && !isTvMode && canViewContent && activeSource && activeVariantCount > 1 && (
               <div
-                className="flex shrink-0 items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
-                title="Alternatif (Yedek) yayin linkleri arasinda gecis yap (Kisayol: Y)"
+                className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
+                title="Alternatif sunucular arasinda tek tikla gecis yap (Kisayol: Y)"
               >
-                {activeVariantCount <= 3 && !customVariantLabels?.some(Boolean) ? (
+                {isCinemaWorkspace && activeVariantCount <= 8 ? (
+                  Array.from({ length: activeVariantCount }).map((_, vIdx) => {
+                    const selected = activeVariantIndex === vIdx;
+                    const fullLabel = getSourceVariantLabel(vIdx, customVariantLabels);
+                    return (
+                      <button
+                        key={`top-cin-srv-${vIdx}`}
+                        type="button"
+                        onClick={() => onSelectVariant(vIdx)}
+                        title={fullLabel}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
+                          selected
+                            ? 'bg-purple-400 text-zinc-950'
+                            : 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
+                        }`}
+                      >
+                        S{vIdx + 1}
+                      </button>
+                    );
+                  })
+                ) : activeVariantCount <= 3 && !customVariantLabels?.some(Boolean) ? (
                   Array.from({ length: activeVariantCount }).map((_, vIdx) => {
                     const selected = activeVariantIndex === vIdx;
                     return (
@@ -1836,7 +1856,7 @@ export function PlayerSection({
                   <select
                     value={activeVariantIndex}
                     onChange={(event) => onSelectVariant(Number(event.target.value))}
-                    className="max-w-[175px] rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11px] text-amber-100"
+                    className="max-w-[185px] rounded border border-amber-500/40 bg-zinc-950 px-2 py-0.5 text-[11px] text-amber-100"
                   >
                     {Array.from({ length: activeVariantCount }).map((_, vIdx) => (
                       <option key={`top-var-opt-${vIdx}`} value={vIdx}>
@@ -1847,6 +1867,21 @@ export function PlayerSection({
                 )}
               </div>
             )}
+
+            {isCinemaWorkspace &&
+              !isMultiView &&
+              !isTvMode &&
+              activeSource &&
+              effectivePlaybackMode === 'iframe' && (
+                <button
+                  type="button"
+                  onClick={onOpenActiveSourceInNewTab}
+                  className="shrink-0 rounded-lg border border-zinc-700 bg-zinc-900/80 px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                  title="Sunucu gomulu iframe icinde acilmayi reddederse dogrudan yeni sekmede ac"
+                >
+                  ↗ Yeni Sekme
+                </button>
+              )}
           </div>
 
           {/* Sag Grup: Temel Kontroller + Coklu Ekran + TV Gonder + Oynatici Ayarlari */}
@@ -2871,6 +2906,7 @@ export function PlayerSection({
                 src={activeSource.url}
                 title="Canli Yayin"
                 className="h-full w-full"
+                referrerPolicy="origin"
                 allow="autoplay; encrypted-media; picture-in-picture; fullscreen"
                 allowFullScreen
                 onLoad={onIframeLoaded}
