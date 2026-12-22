@@ -1309,7 +1309,7 @@ export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
-  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Content-Type');
+  res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Length, Content-Range, Content-Type');
 
   if (req.method === 'OPTIONS') {
     return res.status(204).end();
@@ -1328,7 +1328,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.3.0',
+      version: '1.3.1',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
@@ -1576,10 +1576,24 @@ export default async function handler(req, res) {
 
       clearTimeout(connectTimer);
 
-      const contentType = upstreamRes.headers.get('content-type') || 'video/mp2t';
-      if (contentType.toLowerCase().includes('text/html')) {
+      const extHintParam = firstQueryParam(req.query?.ext).toLowerCase();
+      const cleanTargetPath = targetUrl.split('?')[0].toLowerCase();
+      const fallbackMime = cleanTargetPath.endsWith('.mkv')
+        ? 'video/x-matroska'
+        : cleanTargetPath.endsWith('.webm')
+        ? 'video/webm'
+        : cleanTargetPath.endsWith('.mp4') ||
+          cleanTargetPath.endsWith('.m4v') ||
+          cleanTargetPath.endsWith('.mov') ||
+          extHintParam === 'mp4'
+        ? 'video/mp4'
+        : 'video/mp2t';
+
+      const rawUpstreamType = (upstreamRes.headers.get('content-type') || '').trim();
+      if (rawUpstreamType.toLowerCase().includes('text/html')) {
         return res.status(403).send('Blocked HTML response from upstream');
       }
+      const contentType = rawUpstreamType || fallbackMime;
 
       res.setHeader('Content-Type', contentType);
       res.setHeader(
@@ -1591,7 +1605,11 @@ export default async function handler(req, res) {
       const contentRange = upstreamRes.headers.get('content-range');
       if (contentRange) res.setHeader('Content-Range', contentRange);
       const acceptRanges = upstreamRes.headers.get('accept-ranges');
-      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+      if (acceptRanges) {
+        res.setHeader('Accept-Ranges', acceptRanges);
+      } else if (upstreamRes.status === 206 || contentRange || extHintParam === 'mp4') {
+        res.setHeader('Accept-Ranges', 'bytes');
+      }
 
       if (req.method === 'HEAD' || !upstreamRes.body) {
         return res.status(upstreamRes.status).end();

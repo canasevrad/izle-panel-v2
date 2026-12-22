@@ -697,12 +697,35 @@ export function attachStreamToVideo(
     }
   };
 
+  const canNativeVodTunnelFailover = (): boolean => {
+    const activeKind = engineOrder[currentStepIndex];
+    return (
+      activeKind === 'native' &&
+      !hasMediaLoaded &&
+      !triedVercelTunnelFailover &&
+      !activeStreamUrl.includes('/api/stream?')
+    );
+  };
+
+  const handleNativeVideoError = () => {
+    if (disposed) return;
+    const activeKind = engineOrder[currentStepIndex];
+    if (activeKind !== 'native') return;
+    if (canNativeVodTunnelFailover()) {
+      scheduleAutoReconnect(
+        'VOD HTTPS tuneline baglaniyor',
+        'Bu VOD medya dosyasi oynatilmadi.',
+      );
+    }
+  };
+
   video.addEventListener('loadedmetadata', markMediaLoaded);
   video.addEventListener('canplay', handleCanPlayDuringRecovery);
   video.addEventListener('playing', handlePlaying);
   video.addEventListener('pause', handlePause);
   video.addEventListener('seeking', handleSeeking);
   video.addEventListener('volumechange', handleVolumeChange);
+  video.addEventListener('error', handleNativeVideoError);
 
   callbacks.onAudioTracksChange?.([], -1);
   emitEmptyQuality();
@@ -727,6 +750,7 @@ export function attachStreamToVideo(
     }
 
     const isStaticVod = isStaticDirectMediaUrl(activeStreamUrl);
+    const canTryNativeVodTunnel = canNativeVodTunnelFailover();
     const canTryWorkerProxyOnCors =
       !hasMediaLoaded &&
       !isStaticVod &&
@@ -746,7 +770,8 @@ export function attachStreamToVideo(
       : isWorkerBackedHuhu ||
         isVercelTunnelHuhu ||
         isHuhuFixedSource ||
-        canTryVercelTunnelAfterWorker
+        canTryVercelTunnelAfterWorker ||
+        canTryNativeVodTunnel
       ? 2
       : 1;
     if (reconnectAttempt >= maxAttempts) {
@@ -826,6 +851,16 @@ export function attachStreamToVideo(
             currentStepIndex = 0;
             nextKind = engineOrder[0];
           }
+        } else if (!hasMediaLoaded && isStaticVod && !triedVercelTunnelFailover) {
+          // VOD (.mkv / .mp4) dogrudan HTTPS veya Worker /direct.mp4 uzerinden acilamadiysa Dahili Node.js Tuneline (/api/stream?mode=seg) gec!
+          triedVercelTunnelFailover = true;
+          triedWorkerProxyFailover = true;
+          const tunneledVod = preparePlayableStreamUrl(activeStreamUrl, 'force-vercel');
+          activeStreamUrl = tunneledVod.finalUrl;
+          huhuResolvedVia = tunneledVod.via;
+          engineOrder = ['native'];
+          currentStepIndex = 0;
+          nextKind = 'native';
         } else if (!hasMediaLoaded && !isStaticVod) {
           if (!triedWorkerProxyFailover && !isAlreadyProxiedStreamUrl(activeStreamUrl)) {
             // 1. CORS Yedegi: Once Cloudflare Worker (veya Worker yoksa dogrudan HTTPS Port Tuneli) ile sar!
@@ -1421,6 +1456,7 @@ export function attachStreamToVideo(
       video.removeEventListener('pause', handlePause);
       video.removeEventListener('seeking', handleSeeking);
       video.removeEventListener('volumechange', handleVolumeChange);
+      video.removeEventListener('error', handleNativeVideoError);
       cleanupEngines();
       resetVideoElement(video);
     },
@@ -1470,7 +1506,7 @@ export function attachStreamToVideo(
         );
       }
     },
-    isFallbackPending: () => fallbackPending && !hasMediaLoaded,
+    isFallbackPending: () => (fallbackPending || canNativeVodTunnelFailover()) && !hasMediaLoaded,
     isRecovering: () => recovering || reconnectDelayTimerId !== null,
   };
 }

@@ -305,13 +305,25 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   }
 
   const cleanPath = text.split('?')[0].toLowerCase();
+  const isExplicitHlsOrTs =
+    cleanPath.endsWith('.m3u8') ||
+    cleanPath.endsWith('.m3u') ||
+    cleanPath.endsWith('.ts') ||
+    /[?&](output|extension|type)=(m3u8|hls|ts|mpegts)(?:&|$)/i.test(text);
+
   const looksStaticVod =
-    cleanPath.endsWith('.mp4') ||
-    cleanPath.endsWith('.mkv') ||
-    cleanPath.endsWith('.m4v') ||
-    cleanPath.endsWith('.mov') ||
-    cleanPath.endsWith('.webm') ||
-    /[?&](output|extension|type)=mp4(?:&|$)/i.test(text);
+    !isExplicitHlsOrTs &&
+    (cleanPath.endsWith('.mp4') ||
+      cleanPath.endsWith('.mkv') ||
+      cleanPath.endsWith('.m4v') ||
+      cleanPath.endsWith('.mov') ||
+      cleanPath.endsWith('.webm') ||
+      cleanPath.endsWith('.avi') ||
+      cleanPath.endsWith('.mpg') ||
+      cleanPath.endsWith('.mpeg') ||
+      cleanPath.endsWith('.flv') ||
+      /\/(?:movie|series)\/[^/]+\/[^/]+\//i.test(cleanPath) ||
+      /[?&](output|extension|type)=(mp4|mkv)(?:&|$)/i.test(text));
 
   let looksExtensionlessXtreamTs = false;
   if (!looksStaticVod && !cleanPath.endsWith('.m3u8') && !cleanPath.endsWith('.m3u')) {
@@ -338,7 +350,10 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   const cfPortOk = isCloudflareSafeStreamPort(text);
   const encoded = toBase64UrlUtf8(text);
 
-  // 1. Katman: Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker Koprusu (Worker v5/v6/v7/v8 tam uyumlu!)
+  // 1. Katman: Canli HLS/TS yayinlarda ve yalnizca Referer korumali web MP4'lerde Cloudflare Worker Koprusu!
+  // KRITIK (v16 uyumu): IPTV VOD dosyalari (.mkv, .mp4, /movie/, /series/) cogunlukla :25461 / :8000 / :8880
+  // depolama portlarina 302 yonlendirmesi yaptigi ve Matroska (.mkv) Accept-Ranges basligi istedigi icin
+  // inlineReferer olmayan tum VOD dosyalari dogrudan asagidaki Dahili Node.js Tuneline (/api/stream?mode=seg) gider!
   if (workerBase && cfPortOk && !isIpLocked) {
     const workerRefSuffix = inlineReferer
       ? `&r=${toBase64UrlUtf8(inlineReferer)}`
@@ -354,30 +369,32 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     }
 
     if (looksStaticVod) {
-      const vodRef = inlineReferer ? `&ref=${encodeURIComponent(inlineReferer)}` : '';
-      return {
-        finalUrl: `${workerBase}/direct.mp4?url=${encodeURIComponent(text)}${vodRef}`,
-        via: 'cloudflare-worker',
-      };
-    }
-
-    if (inlineReferer) {
+      if (inlineReferer) {
+        return {
+          finalUrl: `${workerBase}/direct.mp4?url=${encodeURIComponent(
+            text,
+          )}&ref=${encodeURIComponent(inlineReferer)}`,
+          via: 'cloudflare-worker',
+        };
+      }
+      // inlineReferer yoksa Worker'a sokma; dogrudan 2. Katman (/api/stream?mode=seg&ext=mp4) acsin!
+    } else if (inlineReferer) {
       return {
         finalUrl: `${workerBase}/proxy.m3u8?url=${encodeURIComponent(
           text,
         )}&ref=${encodeURIComponent(inlineReferer)}`,
         via: 'cloudflare-worker',
       };
+    } else {
+      return {
+        finalUrl: buildWorkerStreamProxyUrl(
+          workerBase,
+          text,
+          defaultRefDom || (isSunshine ? 'huhu.to' : ''),
+        ),
+        via: 'cloudflare-worker',
+      };
     }
-
-    return {
-      finalUrl: buildWorkerStreamProxyUrl(
-        workerBase,
-        text,
-        defaultRefDom || (isSunshine ? 'huhu.to' : ''),
-      ),
-      via: 'cloudflare-worker',
-    };
   }
 
   // 2. Katman: :8008 / :8000 / :25461 ozel portlar ve Worker yedegi olarak Dahili Vercel HTTPS Tuneli (/api/stream)

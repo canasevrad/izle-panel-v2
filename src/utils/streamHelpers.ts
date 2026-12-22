@@ -350,11 +350,18 @@ export function isKnownEmbedHost(url: string): boolean {
 
 export function isStaticDirectMediaUrl(url: string): boolean {
   const ext = getUrlPathExtension(url);
-  if (['mp4', 'mkv', 'm4v', 'mov', 'webm', 'ogg', 'mp3', 'aac'].includes(ext)) {
+  if (
+    ['mp4', 'mkv', 'm4v', 'mov', 'webm', 'avi', 'mpg', 'mpeg', 'flv', 'ogg', 'mp3', 'aac'].includes(
+      ext,
+    )
+  ) {
     return true;
   }
   if (/\/direct\.mp4(\?|$)/i.test(url)) return true;
-  if (/\/api\/stream\?[^#]*\bmode=seg\b/i.test(url) && /\bext=(mp4|mkv|m4v|mov|webm)\b/i.test(url)) {
+  if (
+    /\/api\/stream\?[^#]*\bmode=seg\b/i.test(url) &&
+    /\bext=(mp4|mkv|m4v|mov|webm|avi)\b/i.test(url)
+  ) {
     return true;
   }
   return false;
