@@ -174,6 +174,25 @@ export function fromBase64UrlUtf8(b64url: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+export function withFreshStreamAttemptParams(rawUrl: string): string {
+  if (!rawUrl || !isAlreadyProxiedStreamUrl(rawUrl)) {
+    return rawUrl;
+  }
+  try {
+    const baseOrigin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://localhost';
+    const isRelative = rawUrl.startsWith('/');
+    const parsed = new URL(rawUrl, baseOrigin);
+    parsed.searchParams.set('fresh', '1');
+    parsed.searchParams.set('_t', String(Date.now()));
+    return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.href;
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function isAlreadyProxiedStreamUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
   return (

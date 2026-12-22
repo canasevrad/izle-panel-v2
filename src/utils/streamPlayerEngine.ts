@@ -16,6 +16,7 @@ import {
   resolveHuhuPlayUrl,
   unwrapWorkerProxiedStreamUrl,
   upgradeRawStreamUrlForHttpsPlayback,
+  withFreshStreamAttemptParams,
   type HuhuResolveVia,
 } from './huhuHelpers';
 import { isSmartTvBrowser } from './tvEnvironment';
@@ -661,6 +662,7 @@ export function attachStreamToVideo(
         reconnectAttemptTimerId = null;
       }
       recovering = false;
+      isGracefulTsSliceReconnect = false;
       callbacks.onReconnected?.();
     }
   };
@@ -697,24 +699,26 @@ export function attachStreamToVideo(
     }
   };
 
-  const canNativeVodTunnelFailover = (): boolean => {
+  let isGracefulTsSliceReconnect = false;
+
+  const canNativeVodRetryOrFailover = (): boolean => {
     const activeKind = engineOrder[currentStepIndex];
-    return (
-      activeKind === 'native' &&
-      !hasMediaLoaded &&
-      !triedVercelTunnelFailover &&
-      !activeStreamUrl.includes('/api/stream?')
-    );
+    if (activeKind !== 'native' || hasMediaLoaded) return false;
+    // Tunellenmemis VOD icin 1 tunel gecisi + 2 koltuk bosalma tekrari; zaten tunelli VOD icin 2 koltuk bosalma tekrari!
+    return reconnectAttempt < 2;
   };
 
   const handleNativeVideoError = () => {
     if (disposed) return;
     const activeKind = engineOrder[currentStepIndex];
     if (activeKind !== 'native') return;
-    if (canNativeVodTunnelFailover()) {
+    if (canNativeVodRetryOrFailover()) {
+      const msg = !activeStreamUrl.includes('/api/stream?')
+        ? 'VOD HTTPS tuneline baglaniyor'
+        : 'Sunucu oturumu hazirlaniyor, tekrar deneniyor';
       scheduleAutoReconnect(
-        'VOD HTTPS tuneline baglaniyor',
-        'Bu VOD medya dosyasi oynatilmadi.',
+        msg,
+        'Bu VOD medya dosyasi su an yanit vermedi. Birkac saniye sonra tekrar deneyin.',
       );
     }
   };
@@ -750,33 +754,34 @@ export function attachStreamToVideo(
     }
 
     const isStaticVod = isStaticDirectMediaUrl(activeStreamUrl);
-    const canTryNativeVodTunnel = canNativeVodTunnelFailover();
+    const isProxiedStream = isAlreadyProxiedStreamUrl(activeStreamUrl);
+    const canTryNativeVod = canNativeVodRetryOrFailover();
     const canTryWorkerProxyOnCors =
       !hasMediaLoaded &&
       !isStaticVod &&
       !triedWorkerProxyFailover &&
-      !isAlreadyProxiedStreamUrl(activeStreamUrl);
+      !isProxiedStream;
     const canTryVercelTunnelAfterWorker =
       !hasMediaLoaded &&
       !isStaticVod &&
       !triedVercelTunnelFailover &&
-      (Boolean(unwrapWorkerProxiedStreamUrl(activeStreamUrl)) ||
-        !isAlreadyProxiedStreamUrl(activeStreamUrl));
+      (Boolean(unwrapWorkerProxiedStreamUrl(activeStreamUrl)) || !isProxiedStream);
 
     const maxAttempts = hasMediaLoaded
       ? MAX_LIVE_RECONNECT_ATTEMPTS
-      : canTryWorkerProxyOnCors
+      : canTryWorkerProxyOnCors || isProxiedStream
       ? 3
       : isWorkerBackedHuhu ||
         isVercelTunnelHuhu ||
         isHuhuFixedSource ||
         canTryVercelTunnelAfterWorker ||
-        canTryNativeVodTunnel
+        canTryNativeVod
       ? 2
       : 1;
     if (reconnectAttempt >= maxAttempts) {
       recovering = false;
       fallbackPending = false;
+      isGracefulTsSliceReconnect = false;
       clearReconnectTimers();
       cleanupEngines();
       emitLiveStateIfChanged({ ...EMPTY_LIVE_EDGE_STATE }, true);
@@ -802,11 +807,21 @@ export function attachStreamToVideo(
 
     callbacks.onReconnecting?.(reconnectAttempt, maxAttempts, reason);
 
-    const delayMs = !hasMediaLoaded
-      ? 500
-      : reason.toLowerCase().includes('dondu') || reason.toLowerCase().includes('surduruluyor')
-      ? 350
-      : reconnectAttempt * 1200;
+    // 1/1 koltuklu (max_connections=1) IPTV sunucularinda eski oturumun dusmesi ve
+    // uyuyan (On-Demand) kanallarin uyanmasi 1.5 - 3 sn surdugu icin akilli bekleme uygula:
+    const delayMs = isGracefulTsSliceReconnect
+      ? reconnectAttempt === 1
+        ? 320
+        : 1850
+      : !hasMediaLoaded
+      ? canTryWorkerProxyOnCors && reconnectAttempt === 1
+        ? 450
+        : reconnectAttempt === 1
+        ? 1550
+        : 2600
+      : reason.toLowerCase().includes('dondu')
+      ? 900
+      : Math.min(3600, reconnectAttempt * 1450);
     const targetKind = hasMediaLoaded ? engineOrder[currentStepIndex] : engineOrder[0];
     if (!hasMediaLoaded) {
       currentStepIndex = 0;
@@ -851,13 +866,17 @@ export function attachStreamToVideo(
             currentStepIndex = 0;
             nextKind = engineOrder[0];
           }
-        } else if (!hasMediaLoaded && isStaticVod && !triedVercelTunnelFailover) {
-          // VOD (.mkv / .mp4) dogrudan HTTPS veya Worker /direct.mp4 uzerinden acilamadiysa Dahili Node.js Tuneline (/api/stream?mode=seg) gec!
-          triedVercelTunnelFailover = true;
-          triedWorkerProxyFailover = true;
-          const tunneledVod = preparePlayableStreamUrl(activeStreamUrl, 'force-vercel');
-          activeStreamUrl = tunneledVod.finalUrl;
-          huhuResolvedVia = tunneledVod.via;
+        } else if (!hasMediaLoaded && isStaticVod) {
+          if (!triedVercelTunnelFailover && !activeStreamUrl.includes('/api/stream?')) {
+            triedVercelTunnelFailover = true;
+            triedWorkerProxyFailover = true;
+            const tunneledVod = preparePlayableStreamUrl(activeStreamUrl, 'force-vercel');
+            activeStreamUrl = withFreshStreamAttemptParams(tunneledVod.finalUrl);
+            huhuResolvedVia = tunneledVod.via;
+          } else {
+            // Zaten /api/stream tunelindeyse 1.5-2.6 sn koltuk bosalma beklemesinden sonra taze baglantiyla dene!
+            activeStreamUrl = withFreshStreamAttemptParams(activeStreamUrl);
+          }
           engineOrder = ['native'];
           currentStepIndex = 0;
           nextKind = 'native';
@@ -878,12 +897,18 @@ export function attachStreamToVideo(
             // 2. Port / CDN Yedegi: Worker acamadiysa (orn. :25461 port yonlendirmesi) Dahili Vercel HTTPS Tuneline gec!
             triedVercelTunnelFailover = true;
             const tunneled = preparePlayableStreamUrl(activeStreamUrl, 'force-vercel');
-            activeStreamUrl = tunneled.finalUrl;
+            activeStreamUrl = withFreshStreamAttemptParams(tunneled.finalUrl);
             huhuResolvedVia = tunneled.via;
             engineOrder = computeEngineOrderForUrl(activeStreamUrl);
             currentStepIndex = 0;
             nextKind = engineOrder[0];
+          } else {
+            // 3. Koltuk Bosalma / On-Demand Uyanma Tekrari: Bayat token onbellegini temizle (fresh=1) ve tekrar baglan!
+            activeStreamUrl = withFreshStreamAttemptParams(activeStreamUrl);
           }
+        } else if (hasMediaLoaded) {
+          // Aktif izlenirken kesilen veya 46. sn'de dilim yenileyen canli yayinlarda bayat tokeni temizle!
+          activeStreamUrl = withFreshStreamAttemptParams(activeStreamUrl);
         }
 
         if (disposed) return;
@@ -1091,6 +1116,9 @@ export function attachStreamToVideo(
       mpegtsInstance = player;
       player.attachMediaElement(video);
       player.load();
+      if (options.isReconnect) {
+        void Promise.resolve(player.play()).catch(() => undefined);
+      }
 
       player.on(mpegts.Events.ERROR, () => {
         if (disposed || mpegtsInstance !== player) return;
@@ -1105,8 +1133,9 @@ export function attachStreamToVideo(
       player.on(mpegts.Events.LOADING_COMPLETE, () => {
         if (disposed || mpegtsInstance !== player || !hasMediaLoaded) return;
         reconnectAttempt = 0;
+        isGracefulTsSliceReconnect = true;
         scheduleAutoReconnect(
-          'Canli TS akisi surduruluyor',
+          'Canli TS akisi kesintisiz surduruluyor',
           'MPEG-TS (.ts) canli akisi sonlandi.',
         );
       });
@@ -1506,7 +1535,7 @@ export function attachStreamToVideo(
         );
       }
     },
-    isFallbackPending: () => (fallbackPending || canNativeVodTunnelFailover()) && !hasMediaLoaded,
+    isFallbackPending: () => (fallbackPending || canNativeVodRetryOrFailover()) && !hasMediaLoaded,
     isRecovering: () => recovering || reconnectDelayTimerId !== null,
   };
 }

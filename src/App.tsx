@@ -80,6 +80,7 @@ import {
   isHuhuPlayUrl,
   parseWorkerBackedHuhuUrl,
   syncHuhuWorkerBaseUrlFromSources,
+  withFreshStreamAttemptParams,
 } from './utils/huhuHelpers';
 import {
   buildInstantStreamTitle,
@@ -124,6 +125,7 @@ export default function App() {
   const [cinemaVirtualSource, setCinemaVirtualSource] = useState<StreamSource | null>(null);
   const [isIptvPlaying, setIsIptvPlaying] = useState(false);
   const [iptvVirtualSource, setIptvVirtualSource] = useState<StreamSource | null>(null);
+  const [lastIptvLaunch, setLastIptvLaunch] = useState<IptvPlaybackLaunchRequest | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
   const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
@@ -1937,6 +1939,7 @@ export default function App() {
     setEphemeralSource(null);
     setCinemaVirtualSource(null);
     setIptvVirtualSource(null);
+    setLastIptvLaunch(null);
     setIsIptvPlaying(false);
     setActiveCinemaItemKey('');
     setViewerEmails([]);
@@ -2474,6 +2477,8 @@ export default function App() {
   const handleOpenCinemaShowcase = useCallback(() => {
     setIsOledStageMode(false);
     setIsIptvPlaying(false);
+    setIptvVirtualSource(null);
+    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
     setWorkspaceMode('cinema');
     setIsCinemaPlaying(false);
   }, []);
@@ -2481,23 +2486,27 @@ export default function App() {
   const handleOpenIptvHub = useCallback(() => {
     setIsOledStageMode(false);
     setIsCinemaPlaying(false);
-    setWorkspaceMode('iptv');
     setIsIptvPlaying(false);
+    // Oynaticidan cikildigi an sanal IPTV kaynagini sifirla ki arka planda eski soket veya bayat URL kalmasin!
+    setIptvVirtualSource(null);
+    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
+    setPlayerState('idle');
+    setWorkspaceMode('iptv');
   }, []);
 
   const handleLaunchIptvPlayback = useCallback(
     (request: IptvPlaybackLaunchRequest) => {
-      const cleanUrls = parseSourceUrlList('', request.urls);
-      if (cleanUrls.length === 0) return;
+      const parsedUrls = parseSourceUrlList('', request.urls);
+      if (parsedUrls.length === 0) return;
+
+      // Ayni kanal veya VOD ikinci kez acildiginda bayat oturum onbellegine takilmamasi icin her acilista taze anahtar ekle:
+      const cleanUrls = parsedUrls.map((u) => withFreshStreamAttemptParams(u));
 
       if (isMultiView) {
         setMultiViewMode('single');
       }
 
-      for (const u of cleanUrls) {
-        setPlayerModeOverride(u, 'video');
-      }
-
+      setLastIptvLaunch(request);
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
       const computedLabels = cleanUrls.map((u, idx) => {
         if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
@@ -2712,9 +2721,7 @@ export default function App() {
   if (canViewContent && isAdmin && workspaceMode === 'iptv' && !isIptvPlaying) {
     return (
       <IptvHubSection
-        hasActiveIptvSession={Boolean(
-          iptvVirtualSource && activeSourceId === iptvVirtualSource.id,
-        )}
+        hasActiveIptvSession={Boolean(lastIptvLaunch)}
         canCastToTv={canCastToTv}
         onCastIptvStreamToTv={({ urls, title }) => {
           castInstantUrlsToTv({
@@ -2726,9 +2733,7 @@ export default function App() {
         }}
         onLaunchIptvPlayback={handleLaunchIptvPlayback}
         onResumeActivePlayer={
-          iptvVirtualSource && activeSourceId === iptvVirtualSource.id
-            ? () => setIsIptvPlaying(true)
-            : undefined
+          lastIptvLaunch ? () => handleLaunchIptvPlayback(lastIptvLaunch) : undefined
         }
         onSwitchToLiveTv={handleSwitchToLiveTv}
         onSwitchToCinema={handleOpenCinemaShowcase}

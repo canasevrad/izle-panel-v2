@@ -482,7 +482,12 @@ export function setPlayerModeOverride(url: string, mode: PlayerModeOverride): vo
     } else {
       current[key] = mode;
     }
-    localStorage.setItem(PLAYER_MODE_STORAGE_KEY, JSON.stringify(current));
+    const entries = Object.entries(current);
+    const bounded =
+      entries.length > 150
+        ? Object.fromEntries(entries.slice(entries.length - 150))
+        : current;
+    localStorage.setItem(PLAYER_MODE_STORAGE_KEY, JSON.stringify(bounded));
   } catch {
     // Ignore storage quota errors.
   }

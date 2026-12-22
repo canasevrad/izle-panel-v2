@@ -43,6 +43,8 @@ const liveSessionCache = new Map();
 const PROBE_CACHE_TTL_MS = 45 * 1000;
 const PROBE_MAX_TS_BYTES = 420 * 1024;
 const PROBE_TARGET_PTS_SAMPLES = 20;
+const MAX_VOD_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
+const LIVE_TS_GRACEFUL_SLICE_MS = 46 * 1000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -505,9 +507,12 @@ async function fetchHopByHopTextPlaylist(
   }
 }
 
-async function fetchUpstreamTextPlaylist(targetUrl, refHeaders) {
+async function fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFresh = false) {
   const sessKey = `m3u8:${targetUrl}`;
-  const cached = liveSessionCache.get(sessKey);
+  if (forceFresh) {
+    liveSessionCache.delete(sessKey);
+  }
+  const cached = !forceFresh ? liveSessionCache.get(sessKey) : null;
 
   if (cached && cached.expiresAt > Date.now()) {
     const fromSess = await fetchHopByHopTextPlaylist(
@@ -518,7 +523,8 @@ async function fetchUpstreamTextPlaylist(targetUrl, refHeaders) {
       cached.cookie,
     );
     if (fromSess.ok) {
-      cached.expiresAt = Date.now() + 45000;
+      cached.expiresAt = Date.now() + 55000;
+      if (fromSess.cookie) cached.cookie = fromSess.cookie;
       return {
         ...fromSess,
         effectiveOrigin: cached.origin,
@@ -1328,7 +1334,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.3.1',
+      version: '1.4.0',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
@@ -1497,7 +1503,8 @@ export default async function handler(req, res) {
 
   // 4. Evrensel HTTP / :8008 / IPTV Oturum Onbellekli HLS (.m3u8) Tuneli (?mode=m3u8&u=...)
   if (mode === 'm3u8') {
-    const playlistRes = await fetchUpstreamTextPlaylist(targetUrl, refHeaders);
+    const forceFreshM3u8 = firstQueryParam(req.query?.fresh) === '1';
+    const playlistRes = await fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFreshM3u8);
     if (!playlistRes.ok) {
       return res.status(playlistRes.status || 502).json({
         ok: false,
@@ -1522,62 +1529,188 @@ export default async function handler(req, res) {
     return res.status(200).send(body);
   }
 
-  // 5. Video Parcasi (.ts / .m4s / key / .mp4) Sifir-Tampon Akis Borusu (?mode=seg&u=...)
+  // 5. Video Parcasi (.ts / .m4s / key) ve 8MB Pencereli VOD (.mp4 / .mkv) Akis Borusu (?mode=seg&u=...)
   if (mode === 'seg') {
     const controller = new AbortController();
-    const connectTimer = setTimeout(() => controller.abort(), 14000);
+    const connectTimer = setTimeout(() => controller.abort(), 13000);
 
-    const upstreamHeaders = {
-      Accept: '*/*',
-      'User-Agent': refHeaders.userAgent || USER_AGENT,
-      ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
-      ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
-      ...(refHeaders.cookie ? { Cookie: refHeaders.cookie } : {}),
-    };
+    const extHintParam = firstQueryParam(req.query?.ext).toLowerCase();
+    const cleanTargetPath = targetUrl.split('?')[0].toLowerCase();
+    const isVodTarget =
+      extHintParam === 'mp4' ||
+      /\.(mp4|mkv|m4v|mov|webm|avi|mpg|mpeg|flv)$/.test(cleanTargetPath) ||
+      /\/(?:movie|series)\/[^/]+\/[^/]+\//i.test(cleanTargetPath);
 
-    const rangeHeader = req.headers.range || req.headers.Range;
-    const hasRange = typeof rangeHeader === 'string' && Boolean(rangeHeader.trim());
-    if (hasRange) {
-      upstreamHeaders.Range = rangeHeader.trim();
+    const rawRangeHeader = req.headers.range || req.headers.Range;
+    const rawRange = typeof rawRangeHeader === 'string' ? rawRangeHeader.trim() : '';
+    const hasRange = Boolean(rawRange);
+
+    // KRITIK 1: VOD (.mkv / .mp4) dosyalarinda ucu acik "Range: bytes=0-" istegini 8 MB pencerelere bol!
+    // Boylece her 8 MB parca ~0.3 saniyede biter ve IPTV sunucusundaki 1/1 aktif baglanti koltugu aninda bosalir;
+    // hem .mkv dosya sonu (Cues) okumasinda 2/1 cakismasi yasanmaz hem de 60 sn Vercel suresine HIC takilmaz!
+    let effectiveRange = rawRange;
+    let wasVodRangeClamped = false;
+    if (isVodTarget && hasRange) {
+      const rm = rawRange.match(/^bytes=(\d+)-(\d*)$/i);
+      if (rm) {
+        const startByte = Number.parseInt(rm[1], 10);
+        const endByte = rm[2] ? Number.parseInt(rm[2], 10) : null;
+        if (
+          Number.isFinite(startByte) &&
+          (endByte === null || endByte - startByte >= MAX_VOD_RANGE_CHUNK_BYTES)
+        ) {
+          effectiveRange = `bytes=${startByte}-${startByte + MAX_VOD_RANGE_CHUNK_BYTES - 1}`;
+          wasVodRangeClamped = true;
+        }
+      }
     }
 
+    // KRITIK 2: Tarayici videodan ciktigi an (res.on('close')) upstream IPTV soketini milisaniyesinde dusur!
+    // (Node 18/20+ ve Vercel'de GET istegi govdesiz oldugu icin req.on('close') yanit kapanisini yakalamayabilir;
+    // esas yanit soketi kapanisi res.on('close') uzerinden yakalanir!)
     let aborted = false;
-    req.on('close', () => {
+    let activeReader = null;
+    let liveSliceRotateTimer = null;
+
+    const abortUpstreamImmediately = () => {
+      if (aborted) return;
       aborted = true;
+      if (liveSliceRotateTimer) {
+        clearTimeout(liveSliceRotateTimer);
+        liveSliceRotateTimer = null;
+      }
+      if (activeReader) {
+        try {
+          void activeReader.cancel().catch(() => undefined);
+        } catch {
+          // Ignore
+        }
+      }
       controller.abort();
+    };
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortUpstreamImmediately();
+      }
     });
+    res.on('error', abortUpstreamImmediately);
+    req.on('aborted', abortUpstreamImmediately);
 
-    try {
-      let upstreamRes = await fetch(targetUrl, {
-        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-        redirect: 'follow',
-        headers: upstreamHeaders,
-        signal: controller.signal,
-      });
+    const fetchMethod = req.method === 'HEAD' ? 'HEAD' : 'GET';
 
-      if (
-        (upstreamRes.status === 401 || upstreamRes.status === 403) &&
-        !refHeaders.huhuDomain &&
-        upstreamHeaders['User-Agent'] !== VLC_USER_AGENT
-      ) {
-        const vlcHeaders = {
+    const fetchSegHopByHop = async (startUrl, uaToUse, rangeToSend, initCookie) => {
+      let curUrl = startUrl;
+      let curCookie = initCookie || '';
+
+      for (let hop = 0; hop < 4; hop += 1) {
+        if (!isPublicFetchableUrl(curUrl)) {
+          return { res: null, finalUrl: curUrl, cookie: curCookie };
+        }
+
+        const hdrs = {
           Accept: '*/*',
-          'User-Agent': VLC_USER_AGENT,
-          ...(refHeaders.cookie ? { Cookie: refHeaders.cookie } : {}),
-          ...(hasRange ? { Range: rangeHeader.trim() } : {}),
+          'User-Agent': uaToUse,
+          ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
+          ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
+          ...(curCookie ? { Cookie: curCookie } : {}),
+          ...(rangeToSend ? { Range: rangeToSend } : {}),
         };
-        upstreamRes = await fetch(targetUrl, {
-          method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-          redirect: 'follow',
-          headers: vlcHeaders,
+
+        const r = await fetch(curUrl, {
+          method: fetchMethod,
+          redirect: 'manual',
+          headers: hdrs,
           signal: controller.signal,
         });
+
+        curCookie = mergeSetCookiesOnNode(r.headers, curCookie);
+
+        if (r.status >= 300 && r.status < 400 && r.headers.get('location')) {
+          const nextUrl = new URL(r.headers.get('location').trim(), curUrl).href;
+          if (nextUrl && nextUrl !== curUrl) {
+            try {
+              await r.body?.cancel();
+            } catch {
+              // Ignore
+            }
+            curUrl = nextUrl;
+            continue;
+          }
+        }
+
+        return { res: r, finalUrl: curUrl, cookie: curCookie };
+      }
+
+      return { res: null, finalUrl: curUrl, cookie: curCookie };
+    };
+
+    try {
+      const initialUa = refHeaders.userAgent || USER_AGENT;
+      let hopOut = await fetchSegHopByHop(
+        targetUrl,
+        initialUa,
+        effectiveRange,
+        refHeaders.cookie || '',
+      );
+
+      // Clamped Range dosya boyutu sinirinda 416 donduyse orijinal Range ile tekrar dene
+      if (
+        wasVodRangeClamped &&
+        hopOut.res &&
+        (hopOut.res.status === 416 || hopOut.res.status === 400)
+      ) {
+        try {
+          await hopOut.res.body?.cancel();
+        } catch {
+          // Ignore
+        }
+        hopOut = await fetchSegHopByHop(
+          hopOut.finalUrl || targetUrl,
+          initialUa,
+          rawRange,
+          hopOut.cookie,
+        );
+      }
+
+      // Chrome UA ile 401/403 donduyse ve Huhu degilse VLC UA ile yedek deneme yap
+      if (
+        hopOut.res &&
+        (hopOut.res.status === 401 || hopOut.res.status === 403) &&
+        !refHeaders.huhuDomain &&
+        initialUa !== VLC_USER_AGENT
+      ) {
+        try {
+          await hopOut.res.body?.cancel();
+        } catch {
+          // Ignore
+        }
+        hopOut = await fetchSegHopByHop(
+          hopOut.finalUrl || targetUrl,
+          VLC_USER_AGENT,
+          effectiveRange,
+          hopOut.cookie,
+        );
       }
 
       clearTimeout(connectTimer);
 
-      const extHintParam = firstQueryParam(req.query?.ext).toLowerCase();
-      const cleanTargetPath = targetUrl.split('?')[0].toLowerCase();
+      const upstreamRes = hopOut.res;
+      if (!upstreamRes) {
+        return res.status(502).send('Too many segment redirects or blocked host');
+      }
+
+      if (upstreamRes.status >= 400) {
+        const errStatus = upstreamRes.status;
+        try {
+          await upstreamRes.body?.cancel();
+        } catch {
+          // Ignore
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(errStatus).send(`Upstream segment HTTP ${errStatus}`);
+      }
+
       const fallbackMime = cleanTargetPath.endsWith('.mkv')
         ? 'video/x-matroska'
         : cleanTargetPath.endsWith('.webm')
@@ -1591,15 +1724,17 @@ export default async function handler(req, res) {
 
       const rawUpstreamType = (upstreamRes.headers.get('content-type') || '').trim();
       if (rawUpstreamType.toLowerCase().includes('text/html')) {
+        try {
+          await upstreamRes.body?.cancel();
+        } catch {
+          // Ignore
+        }
         return res.status(403).send('Blocked HTML response from upstream');
       }
       const contentType = rawUpstreamType || fallbackMime;
 
       res.setHeader('Content-Type', contentType);
-      res.setHeader(
-        'Cache-Control',
-        hasRange ? 'public, max-age=30' : 'no-store, no-cache, must-revalidate',
-      );
+      res.setHeader('Cache-Control', 'private, no-store, no-cache, must-revalidate');
       const contentLength = upstreamRes.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       const contentRange = upstreamRes.headers.get('content-range');
@@ -1607,47 +1742,84 @@ export default async function handler(req, res) {
       const acceptRanges = upstreamRes.headers.get('accept-ranges');
       if (acceptRanges) {
         res.setHeader('Accept-Ranges', acceptRanges);
-      } else if (upstreamRes.status === 206 || contentRange || extHintParam === 'mp4') {
+      } else if (upstreamRes.status === 206 || contentRange || isVodTarget) {
         res.setHeader('Accept-Ranges', 'bytes');
       }
 
-      if (req.method === 'HEAD' || !upstreamRes.body) {
+      if (fetchMethod === 'HEAD' || !upstreamRes.body) {
         return res.status(upstreamRes.status).end();
       }
 
       res.status(upstreamRes.status);
       const reader = upstreamRes.body.getReader();
+      activeReader = reader;
+
+      // KRITIK 3: Kesintisiz canli .ts akislarinda Vercel'in 60. saniyedeki SIGKILL / konteyner dondurma
+      // kesintisine HIC yakalanmamak icin 46. saniyede kontrollu TCP FIN gondererek dilimi temiz kapat!
+      // (Konteyner 60. sn'de dondurulursa IPTV sunucusuna TCP FIN gitmez ve 1/1 koltuk 5-15 dk kilitli kalir!)
+      let gracefulRotateTriggered = false;
+      if (!hasRange && !isVodTarget) {
+        liveSliceRotateTimer = setTimeout(() => {
+          gracefulRotateTriggered = true;
+          abortUpstreamImmediately();
+        }, LIVE_TS_GRACEFUL_SLICE_MS);
+      }
 
       try {
-        while (!aborted) {
+        while (!aborted && !res.destroyed && !res.writableEnded) {
           const { done, value } = await reader.read();
           if (done) break;
-          if (value && value.byteLength > 0) {
+          if (value && value.byteLength > 0 && !aborted && !res.destroyed) {
             const ok = res.write(
               Buffer.from(value.buffer, value.byteOffset, value.byteLength),
             );
-            if (!ok && !aborted) {
-              await new Promise((resolve) => res.once('drain', resolve));
+            if (!ok && !aborted && !res.destroyed) {
+              await new Promise((resolve) => {
+                const onDone = () => {
+                  res.removeListener('drain', onDone);
+                  res.removeListener('close', onDone);
+                  res.removeListener('error', onDone);
+                  resolve();
+                };
+                res.once('drain', onDone);
+                res.once('close', onDone);
+                res.once('error', onDone);
+              });
             }
           }
         }
+      } catch {
+        // Controlled abort (client exit or 46s graceful slice rotation)
+        if (gracefulRotateTriggered) {
+          // Expected graceful slice rotation
+        }
       } finally {
+        if (liveSliceRotateTimer) {
+          clearTimeout(liveSliceRotateTimer);
+          liveSliceRotateTimer = null;
+        }
+        activeReader = null;
         try {
           await reader.cancel();
         } catch {
           // Ignore
         }
-        if (!res.writableEnded) {
+        controller.abort();
+        if (!res.writableEnded && !res.destroyed) {
           res.end();
         }
       }
       return;
     } catch {
       clearTimeout(connectTimer);
+      if (liveSliceRotateTimer) {
+        clearTimeout(liveSliceRotateTimer);
+        liveSliceRotateTimer = null;
+      }
       if (!res.headersSent) {
         return res.status(502).send('Upstream segment connection failed');
       }
-      if (!res.writableEnded) {
+      if (!res.writableEnded && !res.destroyed) {
         res.end();
       }
       return;
