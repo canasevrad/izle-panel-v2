@@ -1,3 +1,4 @@
+import { upgradeRawStreamUrlForHttpsPlayback } from './huhuHelpers';
 import {
   isValidUrl,
   normalizeUrl,
@@ -55,15 +56,27 @@ export function extractInstantUrls(rawInput: string): string[] {
   if (!trimmed) return [];
 
   const candidates: string[] = [];
-  const explicitMatches = trimmed.match(/https?:\/\/[^\s"'<>|]+/gi);
+  const lines = splitRawUrlCandidates(trimmed);
 
-  if (explicitMatches && explicitMatches.length > 0) {
-    for (const match of explicitMatches) {
-      candidates.push(cleanTrailingUrlPunctuation(match));
+  for (const line of lines) {
+    if (line.includes('|') && /(?:referer|origin)\s*=/i.test(line)) {
+      const upgraded = upgradeRawStreamUrlForHttpsPlayback(line).finalUrl;
+      if (upgraded) {
+        candidates.push(cleanTrailingUrlPunctuation(upgraded));
+        continue;
+      }
     }
-  } else {
-    for (const part of splitRawUrlCandidates(trimmed)) {
-      candidates.push(cleanTrailingUrlPunctuation(part));
+    const explicitMatches = line.match(/https?:\/\/[^\s"'<>|]+/gi);
+    if (explicitMatches && explicitMatches.length > 0) {
+      for (const match of explicitMatches) {
+        const cleaned = cleanTrailingUrlPunctuation(match);
+        const upgraded = upgradeRawStreamUrlForHttpsPlayback(cleaned).finalUrl;
+        candidates.push(upgraded || cleaned);
+      }
+    } else {
+      const cleaned = cleanTrailingUrlPunctuation(line);
+      const upgraded = upgradeRawStreamUrlForHttpsPlayback(cleaned).finalUrl;
+      candidates.push(upgraded || cleaned);
     }
   }
 

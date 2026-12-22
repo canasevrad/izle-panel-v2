@@ -258,7 +258,7 @@ export function TvRemoteControlPanel({
 
       {hasMixedContentWarning && (
         <p className="text-[11px] text-amber-300/90">
-          Not: HTTPS sitede sifresiz http:// medya linkleri tarayici tarafindan engellenebilir.
+          Ipucu: Sifresiz http:// ve :8008 portlu yayinlar dahili HTTPS koprusuyle otomatik acilir.
         </p>
       )}
 

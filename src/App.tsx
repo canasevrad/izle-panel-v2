@@ -1666,18 +1666,6 @@ export default function App() {
       return;
     }
 
-    if (
-      window.location.protocol === 'https:' &&
-      activeSourceUrl.startsWith('http://') &&
-      playbackMode === 'video'
-    ) {
-      setPlayerState('failed');
-      setPlayerMessage(
-        'HTTPS sitede HTTP medya (.ts/.m3u8) acilamaz. Mumkunse HTTPS kaynak kullanin.',
-      );
-      return;
-    }
-
     const meta = activeDisplayMetaRef.current;
     const variantSuffix =
       meta.variantCount > 1 ? ` (${getSourceVariantLabel(meta.variantIndex)})` : '';
@@ -2552,7 +2540,7 @@ export default function App() {
     }
   }
 
-  if (canViewContent && workspaceMode === 'cinema' && !isCinemaPlaying) {
+  if (canViewContent && isAdmin && workspaceMode === 'cinema' && !isCinemaPlaying) {
     return (
       <CinemaHubSection
         customCinemaSources={customCinemaSources}
@@ -2588,7 +2576,8 @@ export default function App() {
     );
   }
 
-  const isCinemaTheaterActive = canViewContent && workspaceMode === 'cinema' && isCinemaPlaying;
+  const isCinemaTheaterActive =
+    canViewContent && isAdmin && workspaceMode === 'cinema' && isCinemaPlaying;
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
@@ -2664,7 +2653,7 @@ export default function App() {
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1.5">
-                  {canViewContent && (
+                  {canViewContent && isAdmin && (
                     <button
                       type="button"
                       onClick={handleOpenCinemaShowcase}

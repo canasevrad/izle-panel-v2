@@ -120,7 +120,7 @@ export function SourceManagementPanels({
     const seen = new Set<string>();
 
     for (const rawPart of primaryParts) {
-      const normalized = normalizeUrl(rawPart);
+      const normalized = normalizeUrl(upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl || rawPart);
       if (!isValidUrl(normalized)) {
         return {
           urls: [],
@@ -137,7 +137,7 @@ export function SourceManagementPanels({
     for (let i = 0; i < backupUrls.length; i += 1) {
       const parts = splitRawUrlCandidates(backupUrls[i]);
       for (const rawPart of parts) {
-        const normalized = normalizeUrl(rawPart);
+        const normalized = normalizeUrl(upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl || rawPart);
         if (!isValidUrl(normalized)) {
           return {
             urls: [],

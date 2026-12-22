@@ -8,14 +8,13 @@ import {
 } from './streamHelpers';
 import {
   buildFreshWorkerPlayRetryUrl,
-  buildWorkerStreamProxyUrl,
-  getHuhuWorkerBaseUrl,
-  isChromeHuhuBridgeAvailable,
+  buildVercelTunnelPlayUrl,
+  isAlreadyProxiedStreamUrl,
   isHuhuPlayUrl,
-  isSunshineStreamUrl,
+  parseVercelTunnelHuhuUrl,
   parseWorkerBackedHuhuUrl,
-  registerStreamHostWithChromeBridge,
   resolveHuhuPlayUrl,
+  upgradeRawStreamUrlForHttpsPlayback,
   type HuhuResolveVia,
 } from './huhuHelpers';
 import { isSmartTvBrowser } from './tvEnvironment';
@@ -474,36 +473,46 @@ export function attachStreamToVideo(
   };
 
   const isHuhuFixedSource = isHuhuPlayUrl(url);
-  const isWorkerBackedHuhu = Boolean(parseWorkerBackedHuhuUrl(url));
-  const prepareDirectSunshineUrl = (candidateUrl: string): {
+  const parsedWorkerHuhu = parseWorkerBackedHuhuUrl(url);
+  const parsedTunnelHuhu = parseVercelTunnelHuhuUrl(url);
+  const isWorkerBackedHuhu = Boolean(parsedWorkerHuhu);
+  const isVercelTunnelHuhu = Boolean(parsedTunnelHuhu);
+
+  const preparePlayableStreamUrl = (
+    candidateUrl: string,
+    forceVercelTunnel = false,
+  ): {
     finalUrl: string;
     via: HuhuResolveVia | null;
   } => {
-    if (!isSunshineStreamUrl(candidateUrl)) {
-      return { finalUrl: candidateUrl, via: isWorkerBackedHuhu ? 'cloudflare-worker' : null };
+    if (parseWorkerBackedHuhuUrl(candidateUrl) && !forceVercelTunnel) {
+      return { finalUrl: candidateUrl, via: 'cloudflare-worker' };
     }
-    if (isChromeHuhuBridgeAvailable()) {
-      registerStreamHostWithChromeBridge(candidateUrl, 'huhu.to');
-      return { finalUrl: candidateUrl, via: 'chrome-bridge' };
+    if (parseVercelTunnelHuhuUrl(candidateUrl)) {
+      return { finalUrl: candidateUrl, via: 'vercel-tunnel' };
     }
-    const workerBase = getHuhuWorkerBaseUrl();
-    if (workerBase) {
-      return {
-        finalUrl: buildWorkerStreamProxyUrl(workerBase, candidateUrl, 'huhu.to'),
-        via: 'cloudflare-worker',
-      };
-    }
-    return { finalUrl: candidateUrl, via: null };
+    return upgradeRawStreamUrlForHttpsPlayback(candidateUrl, {
+      forceVercelTunnel,
+    });
   };
 
-  const initialPrepared = prepareDirectSunshineUrl(url);
+  const initialPrepared = isHuhuFixedSource
+    ? { finalUrl: url, via: null }
+    : preparePlayableStreamUrl(url);
   let activeStreamUrl = initialPrepared.finalUrl;
   let huhuResolvedVia: HuhuResolveVia | null = initialPrepared.via;
+  let triedVercelTunnelFailover = false;
   let huhuPreRefreshTimerId: number | null = null;
 
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
     if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
-    if (Boolean(parseWorkerBackedHuhuUrl(targetUrl))) return ['hls'];
+    if (
+      Boolean(parseWorkerBackedHuhuUrl(targetUrl)) ||
+      Boolean(parseVercelTunnelHuhuUrl(targetUrl)) ||
+      targetUrl.includes('/api/stream?mode=m3u8')
+    ) {
+      return ['hls'];
+    }
     if (formatHint === 'hls') return ['hls', 'mpegts'];
     if (getUrlPathExtension(targetUrl) === 'ts') return ['mpegts', 'hls'];
     if (isHlsUrl(targetUrl)) return ['hls', 'mpegts'];
@@ -513,9 +522,10 @@ export function attachStreamToVideo(
 
   const formatEngineDisplay = (base: string): string => {
     if (huhuResolvedVia === 'cloudflare-worker') return `${base} • Huhu TV Worker`;
+    if (huhuResolvedVia === 'vercel-tunnel') return `${base} • HTTPS Port Koprusu`;
     if (huhuResolvedVia === 'chrome-bridge') return `${base} • Huhu Ev Koprusu`;
     if (huhuResolvedVia === 'vercel-api') return `${base} • Huhu Bulut`;
-    if (isHuhuFixedSource || isWorkerBackedHuhu) return `${base} • Huhu`;
+    if (isHuhuFixedSource || isWorkerBackedHuhu || isVercelTunnelHuhu) return `${base} • Huhu`;
     return base;
   };
 
@@ -708,9 +718,15 @@ export function attachStreamToVideo(
       return;
     }
 
+    const canAutoTunnelCorsRetry =
+      !hasMediaLoaded &&
+      !triedVercelTunnelFailover &&
+      !isAlreadyProxiedStreamUrl(activeStreamUrl) &&
+      isHlsUrl(url);
+
     const maxAttempts = hasMediaLoaded
       ? MAX_LIVE_RECONNECT_ATTEMPTS
-      : isWorkerBackedHuhu || isHuhuFixedSource
+      : isWorkerBackedHuhu || isVercelTunnelHuhu || isHuhuFixedSource || canAutoTunnelCorsRetry
       ? 2
       : 1;
     if (reconnectAttempt >= maxAttempts) {
@@ -754,9 +770,21 @@ export function attachStreamToVideo(
       const launchReconnectEngine = async () => {
         let nextKind = targetKind;
 
-        if (isWorkerBackedHuhu) {
-          activeStreamUrl = buildFreshWorkerPlayRetryUrl(url);
-          huhuResolvedVia = 'cloudflare-worker';
+        if (isWorkerBackedHuhu && parsedWorkerHuhu) {
+          if (!hasMediaLoaded && !triedVercelTunnelFailover) {
+            triedVercelTunnelFailover = true;
+            activeStreamUrl = buildVercelTunnelPlayUrl(parsedWorkerHuhu, true);
+            huhuResolvedVia = 'vercel-tunnel';
+          } else {
+            activeStreamUrl = buildFreshWorkerPlayRetryUrl(url);
+            huhuResolvedVia = 'cloudflare-worker';
+          }
+          engineOrder = ['hls'];
+          currentStepIndex = 0;
+          nextKind = 'hls';
+        } else if (isVercelTunnelHuhu && parsedTunnelHuhu) {
+          activeStreamUrl = buildVercelTunnelPlayUrl(parsedTunnelHuhu, true);
+          huhuResolvedVia = 'vercel-tunnel';
           engineOrder = ['hls'];
           currentStepIndex = 0;
           nextKind = 'hls';
@@ -764,26 +792,29 @@ export function attachStreamToVideo(
           const fresh = await resolveHuhuPlayUrl(url, { bypassCache: true });
           if (disposed) return;
           if (fresh.ok && fresh.streamUrl) {
-            if (
-              typeof window !== 'undefined' &&
-              window.location.protocol === 'https:' &&
-              fresh.streamUrl.startsWith('http://')
-            ) {
-              recovering = false;
-              clearReconnectTimers();
-              cleanupEngines();
-              callbacks.onFatalError(
-                'Huhu bu kanal icin sifresiz (HTTP) sunucu dondurdu. Baska bir kanal alternatifini deneyin.',
-              );
-              return;
-            }
-            const preparedFresh = prepareDirectSunshineUrl(fresh.streamUrl);
+            const preparedFresh = preparePlayableStreamUrl(
+              fresh.streamUrl,
+              !hasMediaLoaded,
+            );
             activeStreamUrl = preparedFresh.finalUrl;
             huhuResolvedVia = preparedFresh.via ?? fresh.via;
             engineOrder = computeEngineOrderForUrl(activeStreamUrl, fresh.format);
             currentStepIndex = 0;
             nextKind = engineOrder[0];
           }
+        } else if (
+          !hasMediaLoaded &&
+          !triedVercelTunnelFailover &&
+          !isAlreadyProxiedStreamUrl(activeStreamUrl) &&
+          isHlsUrl(url)
+        ) {
+          triedVercelTunnelFailover = true;
+          const tunneled = preparePlayableStreamUrl(url, true);
+          activeStreamUrl = tunneled.finalUrl;
+          huhuResolvedVia = tunneled.via;
+          engineOrder = ['hls'];
+          currentStepIndex = 0;
+          nextKind = 'hls';
         }
 
         if (disposed) return;
@@ -1297,19 +1328,7 @@ export function attachStreamToVideo(
         return;
       }
 
-      if (
-        typeof window !== 'undefined' &&
-        window.location.protocol === 'https:' &&
-        resolved.streamUrl.startsWith('http://')
-      ) {
-        fallbackPending = false;
-        callbacks.onFatalError(
-          'Huhu bu kanal icin sifresiz (HTTP) sunucu dondurdu. HTTPS sitede tarayici bunu engeller; listedeki diger alternatifi deneyin.',
-        );
-        return;
-      }
-
-      const preparedResolved = prepareDirectSunshineUrl(resolved.streamUrl);
+      const preparedResolved = preparePlayableStreamUrl(resolved.streamUrl);
       activeStreamUrl = preparedResolved.finalUrl;
       huhuResolvedVia = preparedResolved.via ?? resolved.via;
       engineOrder = computeEngineOrderForUrl(activeStreamUrl, resolved.format);

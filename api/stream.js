@@ -1,0 +1,1043 @@
+/**
+ * İzle Panel V2 — Dahili Vercel Node.js HTTPS & Tüm Portlar (:8008 / :8080 / :25461) Yayın Tüneli
+ *
+ * Ne İşe Yarar?
+ * 1. Huhu'nun BEIN SPORTS 1 50 FPS gibi kanallarda döndürdüğü şifresiz (http://...:8008/sunshine/...)
+ *    adreslerini (Cloudflare Worker'ın :8008 port kısıtına ve tarayıcıların Mixed Content engeline
+ *    takılmadan) güvenli HTTPS üzerinden PC, telefon ve LG OLED TV'ye aktarır.
+ * 2. Herhangi bir harici şifresiz http://.m3u8 / .ts veya CORS/Referer kilitli yayını HTTPS'e çevirir.
+ * 3. Kalıcı Huhu kanalları için (?mode=play&domain=huhu.to&id=...) ~1 saatlik token süresini arka planda
+ *    otomatik yeniler.
+ * 4. ?mode=probe ucu ile :8008 portlu HTTP kanallarda bile 50/60 FPS MPEG-TS PTS ölçümü yapar.
+ */
+
+const ALLOWED_HUHU_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
+const MIRROR_ROTATION = ['huhu.to', 'kool.to', 'vavoo.to', 'oha.to'];
+const CF_SAFE_PORTS = new Set([
+  '',
+  '80',
+  '443',
+  '8080',
+  '8443',
+  '2052',
+  '2053',
+  '2082',
+  '2083',
+  '2086',
+  '2087',
+  '2095',
+  '2096',
+]);
+
+const USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+const tokenCache = new Map();
+const probeCache = new Map();
+const PROBE_CACHE_TTL_MS = 45 * 1000;
+const PROBE_MAX_TS_BYTES = 420 * 1024;
+const PROBE_TARGET_PTS_SAMPLES = 20;
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function toB64Url(input) {
+  return Buffer.from(String(input), 'utf-8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function fromB64Url(b64url) {
+  const padded = String(b64url).replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  return Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf-8');
+}
+
+function firstQueryParam(val) {
+  if (Array.isArray(val)) return String(val[0] || '').trim();
+  return typeof val === 'string' ? val.trim() : '';
+}
+
+function sanitizeHuhuDomain(raw) {
+  const clean = String(raw || 'huhu.to')
+    .trim()
+    .toLowerCase()
+    .replace(/^www\d*\./, '');
+  return ALLOWED_HUHU_DOMAINS.has(clean) ? clean : 'huhu.to';
+}
+
+function isPrivateOrBlockedHostname(hostname) {
+  const h = String(hostname || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '');
+  if (!h) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h.startsWith('fe80:') ||
+    h.startsWith('fc00:') ||
+    h.startsWith('fd00:')
+  ) {
+    return true;
+  }
+
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPublicFetchableUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl.trim())) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (isPrivateOrBlockedHostname(parsed.hostname)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isCloudflareSafePortUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return CF_SAFE_PORTS.has(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+function getSelfOrigin(req) {
+  const protoHeader = String(req.headers['x-forwarded-proto'] || 'https')
+    .split(',')[0]
+    .trim();
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (!hostHeader) return '';
+  const proto =
+    hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1')
+      ? 'http'
+      : protoHeader || 'https';
+  return `${proto}://${hostHeader}`;
+}
+
+function resolveRefHeaders(query, targetUrl = '') {
+  const b64Ref = firstQueryParam(query?.r);
+  const rawRef = firstQueryParam(query?.ref);
+  let customRef = '';
+
+  if (b64Ref) {
+    try {
+      customRef = fromB64Url(b64Ref).trim();
+    } catch {
+      customRef = '';
+    }
+  } else if (rawRef) {
+    customRef = rawRef;
+  }
+
+  if (customRef) {
+    const withProto = /^https?:\/\//i.test(customRef) ? customRef : `https://${customRef}`;
+    try {
+      const parsed = new URL(withProto);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return {
+          origin: parsed.origin,
+          referer:
+            parsed.href.endsWith('/') || parsed.pathname !== '/'
+              ? parsed.href
+              : `${parsed.origin}/`,
+          customRefUrl: parsed.href,
+          huhuDomain: '',
+        };
+      }
+    } catch {
+      // Ignore malformed custom ref
+    }
+  }
+
+  const explicitDomain = firstQueryParam(query?.d) || firstQueryParam(query?.domain);
+  if (explicitDomain || /\/sunshine\//i.test(targetUrl)) {
+    const dom = sanitizeHuhuDomain(explicitDomain || 'huhu.to');
+    return {
+      origin: `https://www.${dom}`,
+      referer: `https://www.${dom}/`,
+      customRefUrl: '',
+      huhuDomain: dom,
+    };
+  }
+
+  return {
+    origin: '',
+    referer: '',
+    customRefUrl: '',
+    huhuDomain: '',
+  };
+}
+
+function parseHuhuTargetInput(rawInput) {
+  const trimmed = String(rawInput || '').trim();
+  if (!trimmed) return null;
+
+  if (/^\d{4,16}$/.test(trimmed)) {
+    return {
+      baseDomain: 'huhu.to',
+      channelId: trimmed,
+      canonicalPlayUrl: `https://huhu.to/live/play/${trimmed}`,
+    };
+  }
+
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(withProto);
+  } catch {
+    return null;
+  }
+
+  // Worker /play/<domain>/<id>.m3u8
+  const playWorkerMatch = parsed.pathname.match(
+    /^\/play\/(?:([a-z0-9.-]+\.to)\/)?([A-Za-z0-9_-]+?)(?:\.m3u8)?$/i,
+  );
+  const host = parsed.hostname.toLowerCase().replace(/^www\d*\./, '');
+
+  if (!ALLOWED_HUHU_DOMAINS.has(host) && playWorkerMatch && playWorkerMatch[2]) {
+    const dom = sanitizeHuhuDomain(playWorkerMatch[1] || 'huhu.to');
+    const cid = playWorkerMatch[2].replace(/\.m3u8$/i, '');
+    return {
+      baseDomain: dom,
+      channelId: cid,
+      canonicalPlayUrl: `https://${dom}/live/play/${cid}`,
+    };
+  }
+
+  // Vercel /api/stream?mode=play&domain=huhu.to&id=...
+  if (parsed.pathname === '/api/stream' && parsed.searchParams.get('mode') === 'play') {
+    const cid = (parsed.searchParams.get('id') || '').trim();
+    const dom = sanitizeHuhuDomain(parsed.searchParams.get('domain') || 'huhu.to');
+    if (cid) {
+      return {
+        baseDomain: dom,
+        channelId: cid,
+        canonicalPlayUrl: `https://${dom}/live/play/${cid}`,
+      };
+    }
+  }
+
+  if (!ALLOWED_HUHU_DOMAINS.has(host)) return null;
+
+  if (parsed.pathname.toLowerCase().includes('/resolve')) {
+    const nested = parsed.searchParams.get('url');
+    if (nested && nested !== rawInput) return parseHuhuTargetInput(nested);
+  }
+
+  const match = parsed.pathname.match(/\/(?:live\/)?play\/([A-Za-z0-9_-]+)/i);
+  if (!match || !match[1]) return null;
+  const channelId = match[1].replace(/\.m3u8$/i, '');
+  return {
+    baseDomain: host,
+    channelId,
+    canonicalPlayUrl: `https://${host}/live/play/${channelId}`,
+  };
+}
+
+async function fetchSingleHuhuResolve(mirrorDomain, channelId, region = 'TR', language = 'tr') {
+  const playUrl = `https://${mirrorDomain}/live/play/${channelId}`;
+  const endpoint = `https://www.${mirrorDomain}/live/resolve?region=${encodeURIComponent(
+    region,
+  )}&language=${encodeURIComponent(language)}&url=${encodeURIComponent(playUrl)}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5200);
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json, text/plain, */*',
+        'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+        Origin: `https://www.${mirrorDomain}`,
+        Referer: `https://www.${mirrorDomain}/`,
+        'User-Agent': USER_AGENT,
+      },
+      signal: controller.signal,
+    });
+
+    if (!res.ok) {
+      return { ok: false, error: `${mirrorDomain} HTTP ${res.status}` };
+    }
+
+    const data = await res.json();
+    const streamUrl = typeof data?.url === 'string' ? data.url.trim() : '';
+    if (!streamUrl || !isPublicFetchableUrl(streamUrl)) {
+      return { ok: false, error: `${mirrorDomain} gecerli yayin adresi dondurmedi.` };
+    }
+
+    return {
+      ok: true,
+      streamUrl,
+      name: typeof data?.name === 'string' ? data.name.trim() : '',
+      live: data?.live !== false,
+      format: typeof data?.format === 'string' ? data.format.trim().toLowerCase() : 'hls',
+      isHttps: /^https:\/\//i.test(streamUrl),
+      isCfPort: isCloudflareSafePortUrl(streamUrl),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : `${mirrorDomain} baglanti hatasi`,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getOrResolveHuhuToken(baseDomain, channelId, forceRefresh = false, excludeUrl = '') {
+  const cacheKey = `${baseDomain}:${channelId}`;
+  const now = Date.now();
+
+  if (forceRefresh) {
+    tokenCache.delete(cacheKey);
+  } else {
+    const cached = tokenCache.get(cacheKey);
+    if (cached && isPublicFetchableUrl(cached.streamUrl)) {
+      const ageMs = now - cached.resolvedAt;
+      const idleMs = now - cached.lastPolledAt;
+      if (ageMs < 48 * 60 * 1000 && !(idleMs > 90 * 1000 && ageMs > 15 * 60 * 1000)) {
+        cached.lastPolledAt = now;
+        return { ok: true, entry: cached, fromCache: true };
+      }
+    }
+    tokenCache.delete(cacheKey);
+  }
+
+  const orderedMirrors = [baseDomain, ...MIRROR_ROTATION.filter((d) => d !== baseDomain)];
+  let lastError = 'Huhu yayin adresi cozulemedi.';
+  let fallbackCandidate = null;
+
+  for (let i = 0; i < orderedMirrors.length; i += 1) {
+    const dom = orderedMirrors[i];
+    const tries = i === 0 ? 2 : 1;
+    for (let attempt = 0; attempt < tries; attempt += 1) {
+      const res = await fetchSingleHuhuResolve(dom, channelId, 'TR', 'tr');
+      if (!res.ok) {
+        lastError = res.error;
+        break;
+      }
+      if (excludeUrl && res.streamUrl === excludeUrl) {
+        if (attempt + 1 < tries) await sleep(160);
+        continue;
+      }
+      // HTTPS veya her turlu HTTP / :8008 akisini kabul et (Node.js tum portlari acar!)
+      const entry = {
+        streamUrl: res.streamUrl,
+        name: res.name,
+        live: res.live,
+        format: res.format,
+        resolvedAt: Date.now(),
+        lastPolledAt: Date.now(),
+      };
+      if (res.isHttps) {
+        tokenCache.set(cacheKey, entry);
+        return { ok: true, entry, fromCache: false };
+      }
+      if (!fallbackCandidate) {
+        fallbackCandidate = entry;
+      }
+      if (attempt + 1 < tries) await sleep(160);
+    }
+    if (fallbackCandidate) break;
+  }
+
+  if (fallbackCandidate) {
+    tokenCache.set(cacheKey, fallbackCandidate);
+    return { ok: true, entry: fallbackCandidate, fromCache: false };
+  }
+
+  return { ok: false, error: lastError };
+}
+
+async function fetchUpstreamTextPlaylist(targetUrl, refHeaders) {
+  if (!isPublicFetchableUrl(targetUrl)) {
+    return { ok: false, status: 400, text: '', finalUrl: targetUrl };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 7000);
+
+  const headers = {
+    Accept: '*/*',
+    'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+    'User-Agent': USER_AGENT,
+  };
+  if (refHeaders.origin) headers.Origin = refHeaders.origin;
+  if (refHeaders.referer) headers.Referer = refHeaders.referer;
+
+  try {
+    let res = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers,
+      signal: controller.signal,
+    });
+
+    if ((res.status === 401 || res.status === 403) && !refHeaders.origin) {
+      const targetOrigin = new URL(targetUrl).origin;
+      res = await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          ...headers,
+          Origin: targetOrigin,
+          Referer: `${targetOrigin}/`,
+        },
+        signal: controller.signal,
+      });
+    }
+
+    if (!res.ok) {
+      return { ok: false, status: res.status, text: '', finalUrl: res.url || targetUrl };
+    }
+
+    const text = await res.text();
+    if (!text.includes('#EXTM3U')) {
+      return { ok: false, status: 502, text: '', finalUrl: res.url || targetUrl };
+    }
+
+    return { ok: true, status: 200, text, finalUrl: res.url || targetUrl };
+  } catch {
+    return { ok: false, status: 504, text: '', finalUrl: targetUrl };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function rewritePlaylistForVercelTunnel(playlistText, baseUrl, selfOrigin, refHeaders) {
+  const lines = playlistText.split(/\r?\n/);
+  let expectVariantPlaylist = false;
+
+  const refSuffix = refHeaders.customRefUrl
+    ? `&r=${toB64Url(refHeaders.customRefUrl)}`
+    : refHeaders.huhuDomain
+    ? `&d=${encodeURIComponent(refHeaders.huhuDomain)}`
+    : '';
+
+  const prefix = selfOrigin ? `${selfOrigin}/api/stream` : '/api/stream';
+
+  const buildProxiedUri = (rawTarget, forcePlaylist) => {
+    let absUrl;
+    try {
+      absUrl = new URL(rawTarget.trim(), baseUrl).href;
+    } catch {
+      return rawTarget;
+    }
+    if (!isPublicFetchableUrl(absUrl)) return rawTarget;
+
+    const cleanPath = absUrl.split('?')[0].toLowerCase();
+    const isPlaylist =
+      forcePlaylist ||
+      cleanPath.endsWith('.m3u8') ||
+      cleanPath.endsWith('.m3u') ||
+      /[?&](type|format|output)=(m3u8|hls)(?:&|$)/i.test(absUrl);
+
+    const encoded = toB64Url(absUrl);
+    if (isPlaylist) {
+      return `${prefix}?mode=m3u8&u=${encoded}${refSuffix}&type=m3u8`;
+    }
+    return `${prefix}?mode=seg&u=${encoded}${refSuffix}`;
+  };
+
+  return lines
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+
+      if (trimmed.startsWith('#')) {
+        if (trimmed.startsWith('#EXT-X-STREAM-INF')) {
+          expectVariantPlaylist = true;
+        }
+        if (trimmed.includes('URI="')) {
+          const isPlaylistTag =
+            trimmed.startsWith('#EXT-X-MEDIA') ||
+            trimmed.startsWith('#EXT-X-I-FRAME-STREAM-INF');
+          return line.replace(/URI="([^"]+)"/g, (_m, uriVal) => {
+            return `URI="${buildProxiedUri(uriVal, isPlaylistTag)}"`;
+          });
+        }
+        return line;
+      }
+
+      const isVariant = expectVariantPlaylist;
+      expectVariantPlaylist = false;
+      return buildProxiedUri(trimmed, isVariant);
+    })
+    .join('\n');
+}
+
+// ---------------------------------------------------------
+// MPEG-TS 90 kHz PTS & HLS Manifest FPS Olcum Motoru (Port :8008 Destekli)
+// ---------------------------------------------------------
+function snapBroadcastFps(rawFps) {
+  if (!Number.isFinite(rawFps) || rawFps < 10 || rawFps > 125) return null;
+  if (rawFps >= 58.4 && rawFps <= 61.6) return 60;
+  if (rawFps >= 48.4 && rawFps <= 51.6) return 50;
+  if (rawFps >= 29.1 && rawFps <= 30.9) return 30;
+  if (rawFps >= 24.4 && rawFps <= 25.7) return 25;
+  if (rawFps >= 23.4 && rawFps < 24.4) return 24;
+  return Math.round(rawFps);
+}
+
+function extractMpegTsFpsFromBytes(buf) {
+  const n = buf.length;
+  if (n < 564) return { fps: null, sampleCount: 0 };
+
+  let start = -1;
+  const maxScan = Math.min(n - 376, 752);
+  for (let i = 0; i < maxScan; i += 1) {
+    if (buf[i] === 0x47 && buf[i + 188] === 0x47 && buf[i + 376] === 0x47) {
+      start = i;
+      break;
+    }
+  }
+  if (start < 0) return { fps: null, sampleCount: 0 };
+
+  const ptsByPid = new Map();
+  let maxSamples = 0;
+
+  for (let pos = start; pos + 188 <= n; ) {
+    if (buf[pos] !== 0x47) {
+      pos += 1;
+      continue;
+    }
+    if ((buf[pos + 1] & 0x40) !== 0) {
+      const pid = ((buf[pos + 1] & 0x1f) << 8) | buf[pos + 2];
+      const afc = (buf[pos + 3] >> 4) & 0x03;
+      let pay = -1;
+      if (afc === 1) pay = pos + 4;
+      else if (afc === 3) pay = pos + 5 + buf[pos + 4];
+
+      if (pay >= 0 && pay + 14 <= pos + 188) {
+        if (buf[pay] === 0x00 && buf[pay + 1] === 0x00 && buf[pay + 2] === 0x01) {
+          const streamId = buf[pay + 3];
+          if ((streamId & 0xf0) === 0xe0) {
+            const ptsFlags = (buf[pay + 7] >> 6) & 0x03;
+            if ((ptsFlags & 0x02) !== 0) {
+              const pts =
+                ((buf[pay + 9] >> 1) & 0x07) * 1073741824 +
+                buf[pay + 10] * 4194304 +
+                ((buf[pay + 11] >> 1) & 0x7f) * 32768 +
+                buf[pay + 12] * 128 +
+                ((buf[pay + 13] >> 1) & 0x7f);
+
+              let arr = ptsByPid.get(pid);
+              if (!arr) {
+                arr = [];
+                ptsByPid.set(pid, arr);
+              }
+              arr.push(pts);
+              if (arr.length > maxSamples) maxSamples = arr.length;
+            }
+          }
+        }
+      }
+    }
+    pos += 188;
+  }
+
+  let bestPts = null;
+  for (const arr of ptsByPid.values()) {
+    if (!bestPts || arr.length > bestPts.length) bestPts = arr;
+  }
+  if (!bestPts || bestPts.length < 5) return { fps: null, sampleCount: maxSamples };
+
+  const WRAP_33 = 8589934592;
+  const HALF_33 = 4294967296;
+  const refPts = bestPts[0];
+  const uniqueSet = new Set();
+
+  for (let i = 0; i < bestPts.length; i += 1) {
+    const p = bestPts[i];
+    const diff = p - refPts;
+    if (diff > HALF_33) uniqueSet.add(p - WRAP_33);
+    else if (diff < -HALF_33) uniqueSet.add(p + WRAP_33);
+    else uniqueSet.add(p);
+  }
+
+  const sortedPts = Array.from(uniqueSet).sort((a, b) => a - b);
+  const deltas = [];
+  for (let i = 1; i < sortedPts.length; i += 1) {
+    const d = sortedPts[i] - sortedPts[i - 1];
+    if (d >= 720 && d <= 9000) deltas.push(d);
+  }
+  if (deltas.length < 3) return { fps: null, sampleCount: maxSamples };
+
+  deltas.sort((a, b) => a - b);
+  const median = deltas[Math.floor(deltas.length / 2)];
+  return { fps: snapBroadcastFps(90000 / median), sampleCount: maxSamples };
+}
+
+async function readStreamSliceForFps(body, maxBytes) {
+  if (!body || typeof body.getReader !== 'function') return null;
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  let detectedFps = null;
+  let lastCheck = 0;
+
+  try {
+    while (total < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      total += value.byteLength;
+
+      if (total >= 180 * 1024 && total - lastCheck >= 96 * 1024) {
+        lastCheck = total;
+        const merged = Buffer.concat(chunks, total);
+        const check = extractMpegTsFpsFromBytes(merged);
+        if (check.fps !== null && check.sampleCount >= PROBE_TARGET_PTS_SAMPLES) {
+          detectedFps = check.fps;
+          break;
+        }
+      }
+    }
+  } catch {
+    // Evaluate partial chunks below
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (detectedFps !== null) return detectedFps;
+  if (total < 564) return null;
+  return extractMpegTsFpsFromBytes(Buffer.concat(chunks, total)).fps;
+}
+
+async function probeStreamOnNode(streamUrl, refHeaders) {
+  if (!isPublicFetchableUrl(streamUrl)) {
+    return { ok: false, error: 'Gecersiz URL' };
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 6000);
+
+  const baseHeaders = {
+    Accept: '*/*',
+    'User-Agent': USER_AGENT,
+    ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
+    ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
+  };
+
+  try {
+    const firstRes = await fetch(streamUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: baseHeaders,
+      signal: controller.signal,
+    });
+    if (!firstRes.ok) return { ok: false, error: `HTTP ${firstRes.status}` };
+
+    const cType = (firstRes.headers.get('content-type') || '').toLowerCase();
+    if (cType.includes('video/mp2t')) {
+      const fps = await readStreamSliceForFps(firstRes.body, PROBE_MAX_TS_BYTES);
+      return { ok: true, fps, resolution: '' };
+    }
+
+    const text = await firstRes.text();
+    const finalUrl = firstRes.url || streamUrl;
+    if (!text.includes('#EXTM3U')) return { ok: false, error: 'Gecerli HLS listesi degil' };
+
+    let mediaText = text;
+    let mediaUrl = finalUrl;
+    let resolution = '';
+
+    if (text.includes('#EXT-X-STREAM-INF:')) {
+      const lines = text.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const l = lines[i].trim();
+        if (l.startsWith('#EXT-X-STREAM-INF:')) {
+          const resM = l.match(/RESOLUTION=(\d+x\d+)/i);
+          const fpsM = l.match(/FRAME-RATE=([\d.]+)/i);
+          if (resM) resolution = resM[1];
+          if (fpsM) {
+            const f = snapBroadcastFps(Number.parseFloat(fpsM[1]));
+            if (f !== null) return { ok: true, fps: f, resolution };
+          }
+          const nextUri = (lines[i + 1] || '').trim();
+          if (nextUri && !nextUri.startsWith('#')) {
+            const subUrl = new URL(nextUri, finalUrl).href;
+            const subRes = await fetch(subUrl, {
+              method: 'GET',
+              redirect: 'follow',
+              headers: baseHeaders,
+              signal: controller.signal,
+            });
+            if (subRes.ok) {
+              mediaText = await subRes.text();
+              mediaUrl = subRes.url || subUrl;
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    const segs = [];
+    for (const rawLine of mediaText.split(/\r?\n/)) {
+      const t = rawLine.trim();
+      if (!t || t.startsWith('#')) continue;
+      try {
+        segs.push(new URL(t, mediaUrl).href);
+      } catch {
+        // Ignore
+      }
+    }
+    if (segs.length === 0) return { ok: true, fps: null, resolution };
+
+    const chosenSeg = segs.length >= 2 ? segs[segs.length - 2] : segs[segs.length - 1];
+    const segRes = await fetch(chosenSeg, {
+      method: 'GET',
+      redirect: 'follow',
+      headers: { ...baseHeaders, Range: `bytes=0-${PROBE_MAX_TS_BYTES - 1}` },
+      signal: controller.signal,
+    });
+    if (!segRes.ok) return { ok: true, fps: null, resolution };
+
+    const fps = await readStreamSliceForFps(segRes.body, PROBE_MAX_TS_BYTES);
+    return { ok: true, fps, resolution };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Probe hatasi' };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export default async function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Length, Content-Range, Content-Type');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
+  }
+
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return res.status(405).json({ ok: false, error: 'Method Not Allowed' });
+  }
+
+  const mode = firstQueryParam(req.query?.mode).toLowerCase() || 'm3u8';
+  const selfOrigin = getSelfOrigin(req);
+
+  // 1. Saglik Kontrolu
+  if (mode === 'health') {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      service: 'izle-vercel-stream-tunnel',
+      version: '1.0.0',
+      supportsAllPorts: true,
+      cachedChannels: tokenCache.size,
+      ts: Date.now(),
+    });
+  }
+
+  // 2. Arka Plan 50/60 FPS Olcum Ucu (?mode=probe&url=...)
+  if (mode === 'probe') {
+    const rawTarget = firstQueryParam(req.query?.url) || firstQueryParam(req.query?.id);
+    const bypassCache = firstQueryParam(req.query?.fresh) === '1';
+    if (!rawTarget) {
+      return res.status(400).json({ ok: false, error: 'url parametresi gerekli.' });
+    }
+
+    const huhuTarget = parseHuhuTargetInput(rawTarget);
+    const cacheKey = huhuTarget
+      ? `huhu:${huhuTarget.baseDomain}:${huhuTarget.channelId}`
+      : `url:${rawTarget}`;
+
+    if (!bypassCache) {
+      const cached = probeCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return res.status(200).json({ ...cached.payload, cached: true });
+      }
+    }
+
+    let targetStreamUrl = rawTarget;
+    let refHeaders = resolveRefHeaders(req.query, rawTarget);
+
+    if (huhuTarget) {
+      const state = await getOrResolveHuhuToken(
+        huhuTarget.baseDomain,
+        huhuTarget.channelId,
+        bypassCache,
+      );
+      if (!state.ok) {
+        return res.status(200).json({
+          ok: false,
+          reachable: false,
+          fps: null,
+          isHighFps: false,
+          resolution: '',
+          error: state.error,
+        });
+      }
+      targetStreamUrl = state.entry.streamUrl;
+      refHeaders = {
+        origin: `https://www.${huhuTarget.baseDomain}`,
+        referer: `https://www.${huhuTarget.baseDomain}/`,
+        customRefUrl: '',
+        huhuDomain: huhuTarget.baseDomain,
+      };
+    } else if (rawTarget.includes('/api/stream')) {
+      try {
+        const parsedSelf = new URL(rawTarget, selfOrigin || 'https://localhost');
+        const uParam = parsedSelf.searchParams.get('u');
+        if (uParam) {
+          targetStreamUrl = fromB64Url(uParam);
+        }
+      } catch {
+        // Keep rawTarget
+      }
+    }
+
+    const probe = await probeStreamOnNode(targetStreamUrl, refHeaders);
+    if (!probe.ok) {
+      return res.status(200).json({
+        ok: false,
+        reachable: false,
+        fps: null,
+        isHighFps: false,
+        resolution: '',
+        error: probe.error,
+      });
+    }
+
+    const payload = {
+      ok: true,
+      reachable: true,
+      fps: probe.fps,
+      isHighFps: typeof probe.fps === 'number' && probe.fps >= 45,
+      resolution: probe.resolution || '',
+      checkedAt: Date.now(),
+    };
+    probeCache.set(cacheKey, { payload, expiresAt: Date.now() + PROBE_CACHE_TTL_MS });
+    return res.status(200).json(payload);
+  }
+
+  // 3. Kalici Huhu / Kool / Oha / Vavoo Kanal Tuneli (?mode=play&domain=huhu.to&id=3295699287&type=m3u8)
+  if (mode === 'play') {
+    const baseDomain = sanitizeHuhuDomain(
+      firstQueryParam(req.query?.domain) || firstQueryParam(req.query?.d) || 'huhu.to',
+    );
+    const rawId = firstQueryParam(req.query?.id) || firstQueryParam(req.query?.url);
+    const parsedTarget = parseHuhuTargetInput(rawId);
+    const channelId = parsedTarget ? parsedTarget.channelId : rawId.replace(/\.m3u8$/i, '');
+    const forceFresh = firstQueryParam(req.query?.fresh) === '1';
+
+    if (!channelId) {
+      return res.status(400).json({ ok: false, error: 'Gecerli kanal id gerekli.' });
+    }
+
+    let state = await getOrResolveHuhuToken(baseDomain, channelId, forceFresh);
+    if (!state.ok) {
+      return res.status(502).json({ ok: false, error: state.error });
+    }
+
+    const refHeaders = {
+      origin: `https://www.${baseDomain}`,
+      referer: `https://www.${baseDomain}/`,
+      customRefUrl: '',
+      huhuDomain: baseDomain,
+    };
+
+    let playlistRes = await fetchUpstreamTextPlaylist(state.entry.streamUrl, refHeaders);
+
+    for (let retry = 0; !playlistRes.ok && retry < 2; retry += 1) {
+      const failedUrl = state.entry.streamUrl;
+      await sleep(retry === 0 ? 320 : 650);
+      state = await getOrResolveHuhuToken(baseDomain, channelId, true, failedUrl);
+      if (!state.ok) {
+        return res.status(502).json({ ok: false, error: state.error });
+      }
+      playlistRes = await fetchUpstreamTextPlaylist(state.entry.streamUrl, refHeaders);
+    }
+
+    if (!playlistRes.ok) {
+      tokenCache.delete(`${baseDomain}:${channelId}`);
+      return res.status(502).json({
+        ok: false,
+        error: `Yayin sunucusu yanit vermedi (HTTP ${playlistRes.status}).`,
+      });
+    }
+
+    const body = rewritePlaylistForVercelTunnel(
+      playlistRes.text,
+      playlistRes.finalUrl,
+      selfOrigin,
+      refHeaders,
+    );
+
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.status(200).send(body);
+  }
+
+  // Hedef URL ayiklama (mode=m3u8 ve mode=seg icin)
+  const b64Param = firstQueryParam(req.query?.u);
+  const directParam = firstQueryParam(req.query?.url);
+  let targetUrl = '';
+  try {
+    if (b64Param) {
+      targetUrl = fromB64Url(b64Param).trim();
+    } else if (directParam) {
+      targetUrl = directParam;
+    }
+  } catch {
+    return res.status(400).json({ ok: false, error: 'Gecersiz kodlanmis URL parametresi.' });
+  }
+
+  if (!isPublicFetchableUrl(targetUrl)) {
+    return res.status(400).json({ ok: false, error: 'Gecersiz veya izin verilmeyen hedef URL.' });
+  }
+
+  const refHeaders = resolveRefHeaders(req.query, targetUrl);
+
+  // 4. Evrensel HTTP / :8008 / Referer HLS (.m3u8) Oynatma Listesi Tuneli (?mode=m3u8&u=...)
+  if (mode === 'm3u8') {
+    const playlistRes = await fetchUpstreamTextPlaylist(targetUrl, refHeaders);
+    if (!playlistRes.ok) {
+      return res.status(playlistRes.status || 502).json({
+        ok: false,
+        error: `HLS m3u8 listesi okunamadi (HTTP ${playlistRes.status}).`,
+      });
+    }
+
+    const body = rewritePlaylistForVercelTunnel(
+      playlistRes.text,
+      playlistRes.finalUrl,
+      selfOrigin,
+      refHeaders,
+    );
+
+    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    return res.status(200).send(body);
+  }
+
+  // 5. Video Parcasi (.ts / .m4s / key / .mp4) Sifir-Tampon Akis Borusu (?mode=seg&u=...)
+  if (mode === 'seg') {
+    const controller = new AbortController();
+    const connectTimer = setTimeout(() => controller.abort(), 14000);
+
+    const upstreamHeaders = {
+      Accept: '*/*',
+      'User-Agent': USER_AGENT,
+      ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
+      ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
+    };
+
+    const rangeHeader = req.headers.range || req.headers.Range;
+    if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+      upstreamHeaders.Range = rangeHeader.trim();
+    }
+
+    let aborted = false;
+    req.on('close', () => {
+      aborted = true;
+      controller.abort();
+    });
+
+    try {
+      const upstreamRes = await fetch(targetUrl, {
+        method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+        redirect: 'follow',
+        headers: upstreamHeaders,
+        signal: controller.signal,
+      });
+      clearTimeout(connectTimer);
+
+      const contentType = upstreamRes.headers.get('content-type') || 'video/mp2t';
+      if (contentType.toLowerCase().includes('text/html')) {
+        return res.status(403).send('Blocked HTML response from upstream');
+      }
+
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=25');
+      const contentLength = upstreamRes.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upstreamRes.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const acceptRanges = upstreamRes.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+
+      if (req.method === 'HEAD' || !upstreamRes.body) {
+        return res.status(upstreamRes.status).end();
+      }
+
+      res.status(upstreamRes.status);
+      const reader = upstreamRes.body.getReader();
+
+      try {
+        while (!aborted) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            const ok = res.write(
+              Buffer.from(value.buffer, value.byteOffset, value.byteLength),
+            );
+            if (!ok && !aborted) {
+              await new Promise((resolve) => res.once('drain', resolve));
+            }
+          }
+        }
+      } finally {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore
+        }
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+      return;
+    } catch {
+      clearTimeout(connectTimer);
+      if (!res.headersSent) {
+        return res.status(502).send('Upstream segment connection failed');
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return;
+    }
+  }
+
+  return res.status(400).json({ ok: false, error: 'Bilinmeyen stream modu.' });
+}

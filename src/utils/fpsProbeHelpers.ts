@@ -1,6 +1,7 @@
 import {
   getHuhuWorkerBaseUrl,
   isHuhuPlayUrl,
+  parseVercelTunnelHuhuUrl,
   parseWorkerBackedHuhuUrl,
   registerStreamHostWithChromeBridge,
   resolveHuhuPlayUrl,
@@ -636,7 +637,15 @@ export async function probeSingleStreamUrlTelemetry(
   const effectiveMode =
     modeOverride === 'auto' ? detectAutoPlaybackMode(trimmed) : modeOverride;
 
-  if (effectiveMode === 'iframe' && !isHuhuPlayUrl(trimmed) && !parseWorkerBackedHuhuUrl(trimmed)) {
+  const isVercelTunnel =
+    Boolean(parseVercelTunnelHuhuUrl(trimmed)) || trimmed.includes('/api/stream?');
+
+  if (
+    effectiveMode === 'iframe' &&
+    !isHuhuPlayUrl(trimmed) &&
+    !parseWorkerBackedHuhuUrl(trimmed) &&
+    !isVercelTunnel
+  ) {
     return {
       ok: true,
       isIframe: true,
@@ -649,19 +658,60 @@ export async function probeSingleStreamUrlTelemetry(
   const parsedWorkerUrl = parseWorkerBackedHuhuUrl(trimmed);
   const workerOrigin = parsedWorkerUrl?.workerOrigin || getHuhuWorkerBaseUrl();
 
-  // 1. Katman: Cloudflare Worker /probe (TV ve telefon dahil tum cihazlarda sifir yukle bulutta FPS olcer)
-  if (workerOrigin) {
+  // 1. Katman: Cloudflare Worker /probe (Standart portlarda bulutta sifir yukle FPS olcer)
+  if (workerOrigin && !isVercelTunnel) {
     const workerAttempt = await probeViaWorkerEndpoint(
       workerOrigin,
       trimmed,
       Boolean(options.bypassCache),
     );
-    if (workerAttempt.handled) {
+    if (workerAttempt.handled && workerAttempt.result.ok) {
       return workerAttempt.result;
     }
   }
 
-  // Smart TV tarayicisinda ikili (.ts) paket ayristirma calistirma; yalnizca hafif erisim kontrolu yap
+  // 2. Katman: Dahili Vercel Node.js /api/stream?mode=probe (:8008 portlu ve sifresiz HTTP kanallari da olcer!)
+  try {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 7200);
+    try {
+      const vercelProbeRes = await fetch(
+        `/api/stream?mode=probe&url=${encodeURIComponent(trimmed)}${
+          options.bypassCache ? '&fresh=1' : ''
+        }`,
+        { method: 'GET', cache: 'no-store', signal: controller.signal },
+      );
+      const cType = vercelProbeRes.headers.get('content-type') || '';
+      if (vercelProbeRes.ok && cType.includes('application/json')) {
+        const pData = (await vercelProbeRes.json()) as {
+          ok?: boolean;
+          reachable?: boolean;
+          fps?: number | null;
+          resolution?: string;
+          error?: string;
+        };
+        if (pData?.ok && pData?.reachable) {
+          const fps = snapBroadcastFps(typeof pData.fps === 'number' ? pData.fps : null);
+          const resolution = typeof pData.resolution === 'string' ? pData.resolution : '';
+          return {
+            ok: true,
+            isIframe: false,
+            fps,
+            resolution,
+            detail:
+              [fps !== null ? `${fps} FPS` : 'HTTPS Tuneli Aktif', resolution]
+                .filter(Boolean)
+                .join(' • ') || 'Aktif',
+          };
+        }
+      }
+    } finally {
+      window.clearTimeout(timer);
+    }
+  } catch {
+    // Fall through to client direct probe below
+  }
+
   if (!options.allowBinaryClientParse) {
     if (isHuhuPlayUrl(trimmed)) {
       const resolved = await resolveHuhuPlayUrl(trimmed);
@@ -673,19 +723,10 @@ export async function probeSingleStreamUrlTelemetry(
         detail: resolved.ok ? 'Huhu aktif' : resolved.errorMessage || 'Huhu cozulemedi',
       };
     }
-    if (typeof window !== 'undefined' && window.location.protocol === 'https:' && trimmed.startsWith('http://')) {
-      return {
-        ok: false,
-        isIframe: false,
-        fps: null,
-        resolution: '',
-        detail: 'HTTPS sayfada HTTP kaynak acilmaz',
-      };
-    }
     return probeBasicReachability(trimmed);
   }
 
-  // 2. Katman (PC / Telefon): Tarayici uzerinden dogrudan HLS + ~384KB MPEG-TS PTS okuma
+  // 3. Katman (PC / Telefon Yedek): Tarayici uzerinden dogrudan HLS + ~384KB MPEG-TS PTS okuma
   let streamUrlToProbe = trimmed;
   if (isHuhuPlayUrl(trimmed)) {
     const resolved = await resolveHuhuPlayUrl(trimmed, {
@@ -701,20 +742,6 @@ export async function probeSingleStreamUrlTelemetry(
       };
     }
     streamUrlToProbe = resolved.streamUrl;
-  }
-
-  if (
-    typeof window !== 'undefined' &&
-    window.location.protocol === 'https:' &&
-    streamUrlToProbe.startsWith('http://')
-  ) {
-    return {
-      ok: false,
-      isIframe: false,
-      fps: null,
-      resolution: '',
-      detail: 'HTTPS sayfada HTTP kaynak acilmaz',
-    };
   }
 
   const directProbe = await probeClientStreamDirect(streamUrlToProbe);

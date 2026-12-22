@@ -9,7 +9,27 @@ export type ParsedHuhuTarget = {
   canonicalPlayUrl: string;
 };
 
-export type HuhuResolveVia = 'cloudflare-worker' | 'chrome-bridge' | 'vercel-api';
+const CF_SAFE_PORTS = new Set([
+  '',
+  '80',
+  '443',
+  '8080',
+  '8443',
+  '2052',
+  '2053',
+  '2082',
+  '2083',
+  '2086',
+  '2087',
+  '2095',
+  '2096',
+]);
+
+export type HuhuResolveVia =
+  | 'cloudflare-worker'
+  | 'vercel-tunnel'
+  | 'chrome-bridge'
+  | 'vercel-api';
 
 export type HuhuResolveResult = {
   ok: boolean;
@@ -72,6 +92,198 @@ export function setHuhuWorkerBaseUrl(rawInput: string): string {
     }
   }
   return normalized;
+}
+
+export function toBase64UrlUtf8(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export function isCloudflareSafeStreamPort(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return CF_SAFE_PORTS.has(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+export function getPanelSelfOrigin(): string {
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return '';
+}
+
+export function buildVercelTunnelPlayUrl(
+  target: ParsedHuhuTarget,
+  fresh = false,
+): string {
+  const origin = getPanelSelfOrigin();
+  const prefix = origin ? `${origin}/api/stream` : '/api/stream';
+  return `${prefix}?mode=play&domain=${encodeURIComponent(
+    target.baseDomain,
+  )}&id=${encodeURIComponent(target.channelId)}&type=m3u8${
+    fresh ? `&fresh=1&_t=${Date.now()}` : ''
+  }`;
+}
+
+export function parseVercelTunnelHuhuUrl(rawInput: string): ParsedHuhuTarget | null {
+  if (typeof rawInput !== 'string') return null;
+  const trimmed = rawInput.trim();
+  if (!trimmed || !trimmed.includes('/api/stream')) return null;
+
+  try {
+    const base =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://izle-panel.local';
+    const parsed = new URL(trimmed, base);
+    if (parsed.pathname !== '/api/stream') return null;
+    if ((parsed.searchParams.get('mode') || '').toLowerCase() !== 'play') return null;
+
+    const rawId = (parsed.searchParams.get('id') || '').trim().replace(/\.m3u8$/i, '');
+    if (!rawId) return null;
+    const domRaw = (parsed.searchParams.get('domain') || parsed.searchParams.get('d') || 'huhu.to')
+      .trim()
+      .toLowerCase()
+      .replace(/^www\d*\./, '');
+    const baseDomain = HUHU_DOMAINS.has(domRaw) ? domRaw : 'huhu.to';
+    return {
+      baseDomain,
+      channelId: rawId,
+      canonicalPlayUrl: `https://${baseDomain}/live/play/${rawId}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function isAlreadyProxiedStreamUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
+  return (
+    rawUrl.includes('/api/stream?') ||
+    rawUrl.includes('/proxy.m3u8?') ||
+    rawUrl.includes('/direct.mp4?') ||
+    Boolean(parseWorkerBackedHuhuUrl(rawUrl))
+  );
+}
+
+export function upgradeRawStreamUrlForHttpsPlayback(
+  rawInput: string,
+  options?: { forceVercelTunnel?: boolean; defaultRefDomain?: string },
+): { finalUrl: string; via: HuhuResolveVia | null } {
+  let text = rawInput.trim();
+  if (!text) return { finalUrl: '', via: null };
+
+  // <iframe src="..."> ayiklama
+  if (text.toLowerCase().includes('<iframe')) {
+    const m = text.match(/\bsrc=["']([^"']+)["']/i);
+    if (m?.[1]) text = m[1].trim();
+  }
+
+  let inlineReferer = '';
+  const pipeIdx = text.indexOf('|');
+  if (pipeIdx > 0) {
+    const meta = text.slice(pipeIdx + 1).trim();
+    text = text.slice(0, pipeIdx).trim();
+    const refM = meta.match(/(?:referer|origin)\s*=\s*([^\s|]+)/i);
+    if (refM?.[1]) inlineReferer = refM[1].trim();
+  }
+
+  if (isAlreadyProxiedStreamUrl(text)) {
+    const via: HuhuResolveVia | null = text.includes('/api/stream?')
+      ? 'vercel-tunnel'
+      : 'cloudflare-worker';
+    return { finalUrl: text, via };
+  }
+
+  const isHttpsPage =
+    typeof window !== 'undefined' && window.location?.protocol === 'https:';
+  const isPlainHttp = /^http:\/\//i.test(text);
+  const isSunshine = isSunshineStreamUrl(text);
+  const isIpLocked = /[?&](asn|ip|client_ip|uip)=[^&]+/i.test(text);
+
+  // Eger PC Chrome eklentisi varsa ve kaynak https:// /sunshine/ veya IP-kilitli https:// ise dogrudan koprule
+  if (
+    !options?.forceVercelTunnel &&
+    !isPlainHttp &&
+    isChromeHuhuBridgeAvailable() &&
+    (isSunshine || (inlineReferer && isIpLocked))
+  ) {
+    registerStreamHostWithChromeBridge(text, options?.defaultRefDomain || 'huhu.to');
+    return { finalUrl: text, via: 'chrome-bridge' };
+  }
+
+  const needsProxy =
+    Boolean(options?.forceVercelTunnel) ||
+    (isHttpsPage && isPlainHttp) ||
+    isSunshine ||
+    Boolean(inlineReferer);
+
+  if (!needsProxy) {
+    return { finalUrl: text, via: null };
+  }
+
+  const cleanPath = text.split('?')[0].toLowerCase();
+  const looksStaticOrTs =
+    cleanPath.endsWith('.mp4') ||
+    cleanPath.endsWith('.mkv') ||
+    cleanPath.endsWith('.webm') ||
+    cleanPath.endsWith('.ts') ||
+    /[?&](output|extension|type)=(ts|mpegts|mp4)(?:&|$)/i.test(text);
+
+  const workerBase = !options?.forceVercelTunnel ? getHuhuWorkerBaseUrl() : '';
+  const cfPortOk = isCloudflareSafeStreamPort(text);
+
+  // Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker varsa once onu kullan (sifir Vercel trafigi)
+  if (workerBase && cfPortOk && !isIpLocked) {
+    if (inlineReferer) {
+      const route = looksStaticOrTs ? 'direct.mp4' : 'proxy.m3u8';
+      return {
+        finalUrl: `${workerBase}/${route}?url=${encodeURIComponent(
+          text,
+        )}&ref=${encodeURIComponent(inlineReferer)}`,
+        via: 'cloudflare-worker',
+      };
+    }
+    if (!looksStaticOrTs) {
+      return {
+        finalUrl: buildWorkerStreamProxyUrl(
+          workerBase,
+          text,
+          options?.defaultRefDomain || (isSunshine ? 'huhu.to' : ''),
+        ),
+        via: 'cloudflare-worker',
+      };
+    }
+  }
+
+  // :8008 / :8000 / :25461 gibi ozel portlar ve Worker olmayan tum HTTP akislar icin Dahili Vercel HTTPS Tuneli (/api/stream)
+  const origin = getPanelSelfOrigin();
+  const prefix = origin ? `${origin}/api/stream` : '/api/stream';
+  const encoded = toBase64UrlUtf8(text);
+  const refQuery = inlineReferer
+    ? `&r=${toBase64UrlUtf8(inlineReferer)}`
+    : isSunshine || options?.defaultRefDomain
+    ? `&d=${encodeURIComponent(options?.defaultRefDomain || 'huhu.to')}`
+    : '';
+
+  if (looksStaticOrTs) {
+    return {
+      finalUrl: `${prefix}?mode=seg&u=${encoded}${refQuery}`,
+      via: 'vercel-tunnel',
+    };
+  }
+
+  return {
+    finalUrl: `${prefix}?mode=m3u8&u=${encoded}${refQuery}&type=m3u8`,
+    via: 'vercel-tunnel',
+  };
 }
 
 export function buildWorkerPlayUrl(workerBaseUrl: string, target: ParsedHuhuTarget): string {
@@ -273,6 +485,10 @@ export function parseAnyHuhuTarget(rawInput: string): ParsedHuhuTarget | null {
       canonicalPlayUrl: workerBacked.canonicalPlayUrl,
     };
   }
+  const tunnelBacked = parseVercelTunnelHuhuUrl(rawInput);
+  if (tunnelBacked) {
+    return tunnelBacked;
+  }
   return null;
 }
 
@@ -308,9 +524,10 @@ export function sourceHasHuhuFixedUrl(source: StreamSource): boolean {
 
 export function sourceUsesWorkerPlayUrl(source: StreamSource, workerOrigin: string): boolean {
   const cleanWorker = normalizeHuhuWorkerBaseUrl(workerOrigin);
-  if (!cleanWorker) return false;
   const candidates = source.urls && source.urls.length > 0 ? source.urls : [source.url];
   return candidates.some((u) => {
+    if (parseVercelTunnelHuhuUrl(u)) return true;
+    if (!cleanWorker) return false;
     const parsed = parseWorkerBackedHuhuUrl(u);
     return parsed?.workerOrigin.toLowerCase() === cleanWorker.toLowerCase();
   });
@@ -336,6 +553,7 @@ export function buildZeroInterruptionRefreshedUrls(
         Boolean(u) &&
         !isHuhuPlayUrl(u) &&
         !parseWorkerBackedHuhuUrl(u) &&
+        !parseVercelTunnelHuhuUrl(u) &&
         !freshLowerSet.has(u.toLowerCase()) &&
         !fixedLowerSet.has(u.toLowerCase()),
     );
@@ -435,16 +653,24 @@ async function resolveViaCloudflareWorker(
 
     const payload = (await response.json()) as {
       ok?: boolean;
+      via?: string;
+      portMode?: string;
       url?: string;
+      rawUpstreamUrl?: string;
       name?: string;
       live?: boolean;
       format?: string;
       error?: string;
     };
 
-    const workerPlayUrl =
-      (typeof payload?.url === 'string' && payload.url.trim()) ||
-      buildWorkerPlayUrl(workerOrigin, target);
+    const rawUpstream = typeof payload?.rawUpstreamUrl === 'string' ? payload.rawUpstreamUrl.trim() : '';
+    const upstreamNeedsPortTunnel =
+      Boolean(rawUpstream) && !isCloudflareSafeStreamPort(rawUpstream);
+
+    const workerPlayUrl = upstreamNeedsPortTunnel
+      ? buildVercelTunnelPlayUrl(target)
+      : (typeof payload?.url === 'string' && payload.url.trim()) ||
+        buildWorkerPlayUrl(workerOrigin, target);
 
     if (!response.ok || !payload?.ok) {
       return {
@@ -468,7 +694,10 @@ async function resolveViaCloudflareWorker(
       live: payload.live !== false,
       format: typeof payload.format === 'string' ? payload.format.trim().toLowerCase() : 'hls',
       isHttps: true,
-      via: 'cloudflare-worker',
+      via:
+        upstreamNeedsPortTunnel || payload?.via === 'vercel-tunnel'
+          ? 'vercel-tunnel'
+          : 'cloudflare-worker',
       errorMessage: null,
     };
   } catch (err) {
@@ -559,6 +788,25 @@ function resolveViaChromeBridge(
         return;
       }
 
+      const isHttpsPage =
+        typeof window !== 'undefined' && window.location?.protocol === 'https:';
+      const rawIsHttps = /^https:\/\//i.test(streamUrl);
+
+      if (isHttpsPage && (!rawIsHttps || !isCloudflareSafeStreamPort(streamUrl))) {
+        resolve({
+          ok: true,
+          playUrl: target.canonicalPlayUrl,
+          streamUrl: buildVercelTunnelPlayUrl(target),
+          name: typeof data.name === 'string' ? data.name.trim() : '',
+          live: data.live !== false,
+          format: typeof data.format === 'string' ? data.format.trim().toLowerCase() : 'hls',
+          isHttps: true,
+          via: 'vercel-tunnel',
+          errorMessage: null,
+        });
+        return;
+      }
+
       registerStreamHostWithChromeBridge(streamUrl, target.baseDomain);
 
       resolve({
@@ -568,7 +816,7 @@ function resolveViaChromeBridge(
         name: typeof data.name === 'string' ? data.name.trim() : '',
         live: data.live !== false,
         format: typeof data.format === 'string' ? data.format.trim().toLowerCase() : 'hls',
-        isHttps: /^https:\/\//i.test(streamUrl),
+        isHttps: rawIsHttps,
         via: 'chrome-bridge',
         errorMessage: null,
       });
@@ -627,14 +875,17 @@ async function resolveViaVercelApi(
     const payload = (await response.json()) as {
       ok?: boolean;
       url?: string;
+      tunnelPlayUrl?: string;
+      isCloudflareSafePort?: boolean;
+      rawIsHttps?: boolean;
       name?: string;
       live?: boolean;
       format?: string;
       error?: string;
     };
 
-    const streamUrl = typeof payload?.url === 'string' ? payload.url.trim() : '';
-    if (!response.ok || !payload?.ok || !streamUrl) {
+    const rawStreamUrl = typeof payload?.url === 'string' ? payload.url.trim() : '';
+    if (!response.ok || !payload?.ok || !rawStreamUrl) {
       return {
         ok: false,
         playUrl: target.canonicalPlayUrl,
@@ -648,17 +899,30 @@ async function resolveViaVercelApi(
       };
     }
 
-    registerStreamHostWithChromeBridge(streamUrl, target.baseDomain);
+    const workerBase = getHuhuWorkerBaseUrl();
+    const cfPortSafe =
+      typeof payload.isCloudflareSafePort === 'boolean'
+        ? payload.isCloudflareSafePort
+        : isCloudflareSafeStreamPort(rawStreamUrl);
+
+    const permanentStreamUrl =
+      workerBase && cfPortSafe
+        ? buildWorkerPlayUrl(workerBase, target)
+        : (typeof payload.tunnelPlayUrl === 'string' && payload.tunnelPlayUrl.trim()) ||
+          buildVercelTunnelPlayUrl(target);
+
+    const chosenVia: HuhuResolveVia =
+      workerBase && cfPortSafe ? 'cloudflare-worker' : 'vercel-tunnel';
 
     return {
       ok: true,
       playUrl: target.canonicalPlayUrl,
-      streamUrl,
+      streamUrl: permanentStreamUrl,
       name: typeof payload.name === 'string' ? payload.name.trim() : '',
       live: payload.live !== false,
       format: typeof payload.format === 'string' ? payload.format.trim().toLowerCase() : 'hls',
-      isHttps: /^https:\/\//i.test(streamUrl),
-      via: 'vercel-api',
+      isHttps: true,
+      via: chosenVia,
       errorMessage: null,
     };
   } catch (err) {

@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { hasCloudConfigured, insertCloudSource } from '../lib/supabase';
 import type { PlayerState, SourceCategory, StorageMode, StreamSource } from '../types/stream';
 import {
+  buildVercelTunnelPlayUrl,
   buildWorkerPlayUrl,
   buildZeroInterruptionRefreshedUrls,
   getHuhuWorkerBaseUrl,
@@ -159,25 +160,46 @@ export function HuhuAutoRefresherPanel({
     setWorkerFeedback('Worker koprusu temizlendi.');
   }
 
-  async function handleMigrateAllToWorker() {
-    if (!workerBaseUrl || !requireAdmin() || huhuSources.length === 0) return;
+  async function handleMigrateAllToPermanentHttps() {
+    if (!requireAdmin() || huhuSources.length === 0) return;
 
     setIsMigratingWorker(true);
     const updates: HuhuBatchUpdateItem[] = [];
+    let portTunnelCount = 0;
 
     for (const channel of huhuSources) {
       const fixedUrls = getSourceHuhuFixedUrls(channel);
-      const workerUrls: string[] = [];
+      const primaryPermanent: string[] = [];
+      const secondaryPermanent: string[] = [];
+
       for (const fixed of fixedUrls) {
         const parsed = parseAnyHuhuTarget(fixed);
-        if (parsed) {
-          workerUrls.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
+        if (!parsed) continue;
+
+        const tunnelUrl = buildVercelTunnelPlayUrl(parsed);
+        const resolved = await resolveHuhuPlayUrl(parsed.canonicalPlayUrl, {
+          bypassCache: true,
+        });
+
+        if (resolved.ok && resolved.via === 'vercel-tunnel') {
+          portTunnelCount += 1;
+          primaryPermanent.push(tunnelUrl);
+          if (workerBaseUrl) {
+            secondaryPermanent.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
+          }
+        } else if (workerBaseUrl) {
+          primaryPermanent.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
+          secondaryPermanent.push(tunnelUrl);
+        } else {
+          primaryPermanent.push(tunnelUrl);
         }
+        await wait(120);
       }
-      if (workerUrls.length > 0) {
+
+      if (primaryPermanent.length > 0) {
         updates.push({
           id: channel.id,
-          urls: [...workerUrls, ...fixedUrls],
+          urls: [...primaryPermanent, ...secondaryPermanent, ...fixedUrls],
         });
       }
     }
@@ -186,7 +208,7 @@ export function HuhuAutoRefresherPanel({
     setIsMigratingWorker(false);
     setWorkerFeedback(
       updatedCount > 0
-        ? `✓ ${updatedCount} Huhu kanali kalici TV Worker (.m3u8) adresine gecirildi! LG TV ve tum cihazlarda kool.to engeli olmadan acilir.`
+        ? `✓ ${updatedCount} Huhu kanali kalici HTTPS koprusune gecirildi (${portTunnelCount} adet sifresiz HTTP/:8008 kanali Dahili Port Tuneline baglandi)!`
         : 'Guncellenecek Huhu kanali bulunamadi.',
     );
   }
@@ -356,15 +378,17 @@ export function HuhuAutoRefresherPanel({
 
     setResolvedPreviewUrl(res.streamUrl);
     const modeLabel =
-      res.via === 'cloudflare-worker'
+      res.via === 'vercel-tunnel'
+        ? 'Dahili HTTPS & Port (:8008) Koprusu'
+        : res.via === 'cloudflare-worker'
         ? 'TV Worker Koprusu (Suresiz + kool.to Engelsiz)'
         : res.via === 'chrome-bridge'
         ? 'Ev IP Chrome Koprusu'
-        : 'Bulut';
+        : 'Bulut HTTPS Koprusu';
     setQuickFeedback(
-      res.isHttps
-        ? `✓ ${modeLabel} ile cozuldu${res.name ? ` (${res.name})` : ''}. Kaydedebilir veya anlik test edebilirsiniz.`
-        : `⚠ Cozuldu fakat Huhu sifresiz HTTP sunucu dondurdu (${res.name || 'HTTP'}). Worker koprusu kurarak HTTP kanallari da HTTPS uzerinden acabilirsiniz.`,
+      `✓ ${modeLabel} ile cozuldu${
+        res.name ? ` (${res.name})` : ''
+      }. Sifresiz HTTP / :8008 engeli olmadan kalici kaydedebilir veya test edebilirsiniz.`,
     );
   }
 
@@ -385,14 +409,16 @@ export function HuhuAutoRefresherPanel({
     setIsSavingQuick(true);
     let finalName = quickChannelName.trim();
     let freshStream = resolvedPreviewUrl.trim();
+    let resolvedVia: string | null = null;
 
     if (!freshStream || !finalName) {
       const res = await resolveHuhuPlayUrl(canonical, { bypassCache: true });
       if (res.ok) {
+        resolvedVia = res.via;
         if (!finalName && res.name) {
           finalName = res.name;
         }
-        if (res.isHttps && res.streamUrl) {
+        if (res.streamUrl) {
           freshStream = res.streamUrl;
         }
       }
@@ -402,14 +428,17 @@ export function HuhuAutoRefresherPanel({
       finalName = `Huhu Kanal (${target.channelId || 'Canli'})`;
     }
 
-    const primaryPlayUrl = workerBaseUrl
-      ? buildWorkerPlayUrl(workerBaseUrl, target)
-      : freshStream && /^https:\/\//i.test(freshStream)
-      ? freshStream
-      : canonical;
+    const tunnelPlayUrl = buildVercelTunnelPlayUrl(target);
+    const workerPlayUrl = workerBaseUrl ? buildWorkerPlayUrl(workerBaseUrl, target) : '';
 
-    const urlsToSave =
-      primaryPlayUrl !== canonical ? [primaryPlayUrl, canonical] : [canonical];
+    const prefersTunnelFirst =
+      resolvedVia === 'vercel-tunnel' ||
+      freshStream.includes('/api/stream?') ||
+      !workerPlayUrl;
+
+    const urlsToSave = prefersTunnelFirst
+      ? [tunnelPlayUrl, ...(workerPlayUrl ? [workerPlayUrl] : []), canonical]
+      : [workerPlayUrl, tunnelPlayUrl, canonical];
 
     const existingDup = sources.find((s) =>
       getSourceHuhuFixedUrls(s).some((u) => u.toLowerCase() === canonical.toLowerCase()),
@@ -557,16 +586,18 @@ export function HuhuAutoRefresherPanel({
               )}
             </div>
 
-            {workerBaseUrl && nonWorkerHuhuCount > 0 && (
+            {huhuSources.length > 0 && (
               <button
                 type="button"
                 disabled={isMigratingWorker}
-                onClick={() => void handleMigrateAllToWorker()}
-                className="w-full rounded border border-purple-400/60 bg-purple-500/15 px-2.5 py-1.5 text-xs font-semibold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25 disabled:opacity-50"
+                onClick={() => void handleMigrateAllToPermanentHttps()}
+                className="w-full rounded border border-emerald-400/65 bg-emerald-500/15 px-2.5 py-1.5 text-xs font-semibold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
               >
                 {isMigratingWorker
-                  ? 'Kanallar Geciriliyor...'
-                  : `⚡ Kayitli ${nonWorkerHuhuCount} Huhu Kanalini TV Worker Koprusune Gecir`}
+                  ? `Kanallar Kontrol Edilip HTTPS Tuneline Baglaniyor (${huhuSources.length})...`
+                  : `⚡ Kayitli ${huhuSources.length} Huhu Kanalini HTTP / :8008 Korumali HTTPS Koprusune Guncelle${
+                      nonWorkerHuhuCount > 0 ? ` (${nonWorkerHuhuCount} yeni)` : ''
+                    }`}
               </button>
             )}
 

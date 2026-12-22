@@ -1,4 +1,43 @@
 const ALLOWED_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
+const CF_SAFE_PORTS = new Set([
+  '',
+  '80',
+  '443',
+  '8080',
+  '8443',
+  '2052',
+  '2053',
+  '2082',
+  '2083',
+  '2086',
+  '2087',
+  '2095',
+  '2096',
+]);
+
+function isCloudflareSafePort(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return CF_SAFE_PORTS.has(parsed.port);
+  } catch {
+    return false;
+  }
+}
+
+function getRequestOrigin(req) {
+  const protoHeader = String(req.headers['x-forwarded-proto'] || 'https')
+    .split(',')[0]
+    .trim();
+  const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .trim();
+  if (!hostHeader) return '';
+  const proto =
+    hostHeader.startsWith('localhost') || hostHeader.startsWith('127.0.0.1')
+      ? 'http'
+      : protoHeader || 'https';
+  return `${proto}://${hostHeader}`;
+}
 
 function parseCanonicalHuhuTarget(rawInput) {
   if (typeof rawInput !== 'string') return null;
@@ -172,16 +211,26 @@ export default async function handler(req, res) {
     });
   }
 
+  const selfOrigin = getRequestOrigin(req);
+  const cfSafePort = isCloudflareSafePort(bestResult.url);
+  const tunnelPlayUrl = `${selfOrigin}/api/stream?mode=play&domain=${encodeURIComponent(
+    target.baseDomain,
+  )}&id=${encodeURIComponent(target.channelId)}&type=m3u8`;
+
   return res.status(200).json({
     ok: true,
     via: 'vercel-api',
     playUrl: target.canonicalPlayUrl,
     channelId: target.channelId,
     url: bestResult.url,
+    rawUpstreamUrl: bestResult.url,
+    tunnelPlayUrl,
     name: bestResult.name,
     live: bestResult.live,
     format: bestResult.format,
-    isHttps: bestResult.isHttps,
+    isHttps: true,
+    rawIsHttps: bestResult.isHttps,
+    isCloudflareSafePort: cfSafePort,
     resolvedAt: Date.now(),
   });
 }

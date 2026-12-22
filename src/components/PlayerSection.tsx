@@ -1282,14 +1282,6 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video) return;
 
-    if (window.location.protocol === 'https:' && activeSource.url.startsWith('http://')) {
-      onStatusChange(
-        'failed',
-        'HTTPS sitede HTTP medya (.ts/.m3u8) tarayici tarafindan engellenir. HTTPS link deneyin veya Yeni Sekmede Ac butonunu kullanin.',
-      );
-      return;
-    }
-
     const controller = attachStreamToVideo(
       video,
       activeSource.url,
