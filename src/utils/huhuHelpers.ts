@@ -274,8 +274,12 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     : '';
 
   if (looksStaticOrTs) {
+    const extHint =
+      cleanPath.endsWith('.ts') || /[?&](output|extension|type)=(ts|mpegts)(?:&|$)/i.test(text)
+        ? 'ts'
+        : 'mp4';
     return {
-      finalUrl: `${prefix}?mode=seg&u=${encoded}${refQuery}`,
+      finalUrl: `${prefix}?mode=seg&ext=${extHint}&u=${encoded}${refQuery}`,
       via: 'vercel-tunnel',
     };
   }

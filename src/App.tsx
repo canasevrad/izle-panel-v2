@@ -8,6 +8,10 @@ import {
 } from './components/CinemaHubSection';
 import type { BulkCinemaImportItem } from './components/CinemaVodImportModal';
 import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
+import {
+  IptvHubSection,
+  type IptvPlaybackLaunchRequest,
+} from './components/IptvHubSection';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
 import { SourceManagementPanels } from './components/SourceManagementPanels';
@@ -82,6 +86,10 @@ import {
   EPHEMERAL_SOURCE_ID_PREFIX,
   isEphemeralSourceId,
 } from './utils/instantLinkHelpers';
+import {
+  IPTV_VIRTUAL_SOURCE_PREFIX,
+  isIptvVirtualSourceId,
+} from './utils/iptvHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
   areCinemaMetaListsEqual,
@@ -113,6 +121,8 @@ export default function App() {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('live');
   const [isCinemaPlaying, setIsCinemaPlaying] = useState(false);
   const [cinemaVirtualSource, setCinemaVirtualSource] = useState<StreamSource | null>(null);
+  const [isIptvPlaying, setIsIptvPlaying] = useState(false);
+  const [iptvVirtualSource, setIptvVirtualSource] = useState<StreamSource | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
   const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
@@ -290,6 +300,9 @@ export default function App() {
   );
 
   const rawActiveSource = useMemo(() => {
+    if (iptvVirtualSource && activeSourceId === iptvVirtualSource.id) {
+      return iptvVirtualSource;
+    }
     if (cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id) {
       return cinemaVirtualSource;
     }
@@ -297,7 +310,7 @@ export default function App() {
       return ephemeralSource;
     }
     return accessibleSources.find((source) => source.id === activeSourceId) ?? null;
-  }, [cinemaVirtualSource, ephemeralSource, accessibleSources, activeSourceId]);
+  }, [iptvVirtualSource, cinemaVirtualSource, ephemeralSource, accessibleSources, activeSourceId]);
 
   const activeVariantUrls = useMemo(
     () =>
@@ -496,7 +509,7 @@ export default function App() {
 
   // Tam ekran, OLED Sahne veya sol kanal listesi gizliyken arka plan otomatik taramayi durdur (TV'de sifir yuk)
   const pauseBackgroundFpsScan =
-    workspaceMode === 'cinema' ||
+    workspaceMode !== 'live' ||
     isOledStageMode ||
     isFullscreen ||
     (!isLeftPanelOpen && sidebarTab === 'channels');
@@ -1649,7 +1662,8 @@ export default function App() {
   useEffect(() => {
     if (
       (ephemeralSource && activeSourceId === ephemeralSource.id) ||
-      (cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id)
+      (cinemaVirtualSource && activeSourceId === cinemaVirtualSource.id) ||
+      (iptvVirtualSource && activeSourceId === iptvVirtualSource.id)
     ) {
       return;
     }
@@ -1675,6 +1689,7 @@ export default function App() {
     triedVariantsInSourceRef.current = new Set([0]);
     triedInCycleRef.current = new Set(fallback ? [fallback.id] : []);
   }, [
+    iptvVirtualSource,
     cinemaVirtualSource,
     ephemeralSource,
     visibleSources,
@@ -1920,6 +1935,8 @@ export default function App() {
     await signOutCloudSession();
     setEphemeralSource(null);
     setCinemaVirtualSource(null);
+    setIptvVirtualSource(null);
+    setIsIptvPlaying(false);
     setActiveCinemaItemKey('');
     setViewerEmails([]);
   }
@@ -2425,10 +2442,15 @@ export default function App() {
   const handleSwitchToLiveTv = useCallback(() => {
     setIsOledStageMode(false);
     setIsCinemaPlaying(false);
+    setIsIptvPlaying(false);
     setCinemaResumeSec(0);
     setWorkspaceMode('live');
 
-    if (!activeSourceId || isCinemaVirtualSourceId(activeSourceId)) {
+    if (
+      !activeSourceId ||
+      isCinemaVirtualSourceId(activeSourceId) ||
+      isIptvVirtualSourceId(activeSourceId)
+    ) {
       const rememberedId = committedSourceIdRef.current || previousWatchedSourceIdRef.current;
       const targetLive =
         (rememberedId
@@ -2450,9 +2472,64 @@ export default function App() {
 
   const handleOpenCinemaShowcase = useCallback(() => {
     setIsOledStageMode(false);
+    setIsIptvPlaying(false);
     setWorkspaceMode('cinema');
     setIsCinemaPlaying(false);
   }, []);
+
+  const handleOpenIptvHub = useCallback(() => {
+    setIsOledStageMode(false);
+    setIsCinemaPlaying(false);
+    setWorkspaceMode('iptv');
+    setIsIptvPlaying(false);
+  }, []);
+
+  const handleLaunchIptvPlayback = useCallback(
+    (request: IptvPlaybackLaunchRequest) => {
+      const cleanUrls = parseSourceUrlList('', request.urls);
+      if (cleanUrls.length === 0) return;
+
+      if (isMultiView) {
+        setMultiViewMode('single');
+      }
+
+      for (const u of cleanUrls) {
+        setPlayerModeOverride(u, 'video');
+      }
+
+      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
+      const virtualSource: StreamSource = {
+        id: virtualId,
+        name: request.title,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: request.isVod ? 'cinema_vod' : 'tv',
+        enabled: true,
+        ...(request.poster
+          ? {
+              cinemaMeta: {
+                poster: request.poster,
+                variantLabels:
+                  cleanUrls.length > 1 ? ['HLS (.m3u8)', 'MPEG-TS Yedek'] : ['Ana Akis'],
+              },
+            }
+          : {}),
+      };
+
+      setIptvVirtualSource(virtualSource);
+      prevActiveSourceIdRef.current = virtualId;
+      triedInCycleRef.current = new Set([virtualId]);
+      triedVariantsInSourceRef.current = new Set([0]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+      setActiveVariantIndex(0);
+      setActiveSourceId(virtualId);
+      setReloadNonce((prev) => prev + 1);
+      setWorkspaceMode('iptv');
+      setIsIptvPlaying(true);
+    },
+    [isMultiView],
+  );
 
   async function handleSaveCinemaItem(payload: CinemaEditorSubmitPayload): Promise<boolean> {
     if (!requireAdmin()) return false;
@@ -2623,6 +2700,7 @@ export default function App() {
             : undefined
         }
         onSwitchToLiveTv={handleSwitchToLiveTv}
+        onSwitchToIptv={handleOpenIptvHub}
         onSaveCinemaItem={handleSaveCinemaItem}
         onBulkImportCinemaItems={handleBulkImportCinemaItems}
         onDeleteCustomCinemaItem={handleRemoveSource}
@@ -2630,12 +2708,42 @@ export default function App() {
     );
   }
 
+  if (canViewContent && isAdmin && workspaceMode === 'iptv' && !isIptvPlaying) {
+    return (
+      <IptvHubSection
+        hasActiveIptvSession={Boolean(
+          iptvVirtualSource && activeSourceId === iptvVirtualSource.id,
+        )}
+        canCastToTv={canCastToTv}
+        onCastIptvStreamToTv={({ urls, title }) => {
+          castInstantUrlsToTv({
+            urls,
+            title,
+            playerMode: 'video',
+            variantIndex: 0,
+          });
+        }}
+        onLaunchIptvPlayback={handleLaunchIptvPlayback}
+        onResumeActivePlayer={
+          iptvVirtualSource && activeSourceId === iptvVirtualSource.id
+            ? () => setIsIptvPlaying(true)
+            : undefined
+        }
+        onSwitchToLiveTv={handleSwitchToLiveTv}
+        onSwitchToCinema={handleOpenCinemaShowcase}
+      />
+    );
+  }
+
   const isCinemaTheaterActive =
     canViewContent && isAdmin && workspaceMode === 'cinema' && isCinemaPlaying;
+  const isIptvTheaterActive =
+    canViewContent && isAdmin && workspaceMode === 'iptv' && isIptvPlaying;
+  const isDetachedTheaterActive = isCinemaTheaterActive || isIptvTheaterActive;
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
-      {!isCinemaTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
+      {!isDetachedTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
           onMouseEnter={scheduleLeftPanelOpenFromEdge}
@@ -2647,14 +2755,14 @@ export default function App() {
         className="mx-auto w-full max-w-[1600px] space-y-4 px-3 py-3 lg:grid lg:h-full lg:min-h-0 lg:grid-rows-[minmax(0,1fr)] lg:gap-4 lg:space-y-0 lg:px-4 lg:py-3 lg:transition-[grid-template-columns] lg:duration-300"
         style={{
           gridTemplateColumns:
-            !isCinemaTheaterActive && isLeftPanelOpen
+            !isDetachedTheaterActive && isLeftPanelOpen
               ? 'minmax(320px,390px) minmax(0,1fr)'
               : '0px minmax(0,1fr)',
         }}
       >
         <aside
           className={`relative lg:h-full lg:min-h-0 lg:overflow-hidden ${
-            isCinemaTheaterActive
+            isDetachedTheaterActive
               ? 'hidden lg:block lg:pointer-events-none'
               : isLeftPanelOpen
               ? ''
@@ -2708,14 +2816,24 @@ export default function App() {
 
                 <div className="flex shrink-0 items-center gap-1.5">
                   {canViewContent && isAdmin && (
-                    <button
-                      type="button"
-                      onClick={handleOpenCinemaShowcase}
-                      className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2.5 py-0.5 text-[11px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
-                      title="Stremio tarzi Film & Dizi Sinema Vitrinini ac"
-                    >
-                      🎬 Sinema
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleOpenCinemaShowcase}
+                        className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2 py-0.5 text-[11px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
+                        title="Sana ozel Film & Dizi Sinema Arsivini ac"
+                      >
+                        🎬 Sinema
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenIptvHub}
+                        className="rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
+                        title="Bagimsiz IPTV Klasor Gezgini & Telegram/Forum Kaynak Avcisini ac"
+                      >
+                        📡 IPTV
+                      </button>
+                    </>
                   )}
                   {authUserEmail && (
                     <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[10px] text-zinc-400">
@@ -2996,8 +3114,11 @@ export default function App() {
         )}
 
         <PlayerSection
-          workspaceMode={isCinemaTheaterActive ? 'cinema' : 'live'}
+          workspaceMode={
+            isIptvTheaterActive ? 'iptv' : isCinemaTheaterActive ? 'cinema' : 'live'
+          }
           onReturnToCinemaCatalog={handleOpenCinemaShowcase}
+          onReturnToIptvCatalog={handleOpenIptvHub}
           initialResumePositionSec={isCinemaTheaterActive ? cinemaResumeSec : 0}
           onCinemaProgressUpdate={handleCinemaProgressUpdate}
           activeSource={activeSource}
@@ -3048,7 +3169,11 @@ export default function App() {
           canCastToTv={canCastToTv}
           onCastActiveSourceToTv={() => {
             if (!activeSource) return;
-            if (isEphemeralSourceId(activeSource.id) || isCinemaVirtualSourceId(activeSource.id)) {
+            if (
+              isEphemeralSourceId(activeSource.id) ||
+              isCinemaVirtualSourceId(activeSource.id) ||
+              isIptvVirtualSourceId(activeSource.id)
+            ) {
               const urls =
                 activeSource.urls && activeSource.urls.length > 0
                   ? activeSource.urls

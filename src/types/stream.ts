@@ -6,7 +6,7 @@ export type CategoryFilter = 'all' | 'favorites' | SourceCategory;
 
 export type SourceStatusFilter = 'all' | 'enabled' | 'disabled';
 
-export type WorkspaceMode = 'live' | 'cinema';
+export type WorkspaceMode = 'live' | 'cinema' | 'iptv';
 
 export type CinemaMediaType = 'movie' | 'series';
 

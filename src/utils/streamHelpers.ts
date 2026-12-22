@@ -350,7 +350,14 @@ export function isKnownEmbedHost(url: string): boolean {
 
 export function isStaticDirectMediaUrl(url: string): boolean {
   const ext = getUrlPathExtension(url);
-  return ['mp4', 'webm', 'ogg', 'mp3', 'aac'].includes(ext);
+  if (['mp4', 'mkv', 'm4v', 'mov', 'webm', 'ogg', 'mp3', 'aac'].includes(ext)) {
+    return true;
+  }
+  if (/\/direct\.mp4(\?|$)/i.test(url)) return true;
+  if (/\/api\/stream\?[^#]*\bmode=seg\b/i.test(url) && /\bext=(mp4|mkv|m4v|mov|webm)\b/i.test(url)) {
+    return true;
+  }
+  return false;
 }
 
 export function isHlsUrl(url: string): boolean {
@@ -377,7 +384,7 @@ export function isMpegTsUrl(url: string): boolean {
 
     if (
       /\.ts($|[?&])/i.test(search) ||
-      /(?:^|[?&])(output|type|format|extension)=(ts|mpegts)(?:&|$)/i.test(search)
+      /(?:^|[?&])(output|type|format|extension|ext)=(ts|mpegts)(?:&|$)/i.test(search)
     ) {
       return true;
     }
@@ -467,6 +474,9 @@ export function setPlayerModeOverride(url: string, mode: PlayerModeOverride): vo
 
 export function detectAutoPlaybackMode(url: string): 'video' | 'iframe' {
   if (
+    url.includes('/api/stream?') ||
+    url.includes('/proxy.m3u8?') ||
+    url.includes('/direct.mp4?') ||
     isHuhuPlayUrl(url) ||
     isHlsUrl(url) ||
     isStaticDirectMediaUrl(url) ||

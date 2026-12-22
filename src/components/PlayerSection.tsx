@@ -29,6 +29,7 @@ import {
   parseSeasonEpisodeTag,
 } from '../utils/cinemaHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
+import { isIptvVirtualSourceId } from '../utils/iptvHelpers';
 import {
   exitVideoPipIfActive,
   isPipSupported,
@@ -69,6 +70,7 @@ import { TvCodeReceiverCard } from './TvCodeReceiverCard';
 type PlayerSectionProps = {
   workspaceMode?: WorkspaceMode;
   onReturnToCinemaCatalog?: () => void;
+  onReturnToIptvCatalog?: () => void;
   initialResumePositionSec?: number;
   onCinemaProgressUpdate?: (report: {
     sourceId: string;
@@ -143,6 +145,7 @@ type PlayerSectionProps = {
 export function PlayerSection({
   workspaceMode = 'live',
   onReturnToCinemaCatalog,
+  onReturnToIptvCatalog,
   initialResumePositionSec = 0,
   onCinemaProgressUpdate,
   activeSource,
@@ -250,6 +253,7 @@ export function PlayerSection({
   cinemaProgressCallbackRef.current = onCinemaProgressUpdate;
 
   const isCinemaWorkspace = workspaceMode === 'cinema';
+  const isIptvWorkspace = workspaceMode === 'iptv';
   const customVariantLabels = activeSource?.cinemaMeta?.variantLabels;
   const [autoOpenSubtitles, setAutoOpenSubtitles] = useState<CinemaSubtitleTrack[]>([]);
   const savedCinemaSubtitles = activeSource?.cinemaMeta?.subtitles ?? [];
@@ -1399,6 +1403,7 @@ export function PlayerSection({
         nextRes !== '-' &&
         !isEphemeralSourceId(activeSource.id) &&
         !isCinemaVirtualSourceId(activeSource.id) &&
+        !isIptvVirtualSourceId(activeSource.id) &&
         activeSource.category !== 'cinema_vod'
       ) {
         reportTelemetryRef.current?.({
@@ -1518,6 +1523,7 @@ export function PlayerSection({
               activeSource &&
               !isEphemeralSourceId(activeSource.id) &&
               !isCinemaVirtualSourceId(activeSource.id) &&
+        !isIptvVirtualSourceId(activeSource.id) &&
               activeSource.category !== 'cinema_vod' &&
               fps >= 15 &&
               fps <= 125
@@ -1752,7 +1758,16 @@ export function PlayerSection({
         >
           {/* Sol Grup: Kanal Paneli Tetikleyici + Aktif Kanal Adi + Canliya Sar + Yedek Secici */}
           <div className="flex min-w-0 flex-wrap items-center gap-2">
-            {isCinemaWorkspace && onReturnToCinemaCatalog ? (
+            {isIptvWorkspace && onReturnToIptvCatalog ? (
+              <button
+                type="button"
+                onClick={onReturnToIptvCatalog}
+                className="shrink-0 rounded-lg border border-emerald-400/70 bg-emerald-500/20 px-3 py-1.5 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/30"
+                title="IPTV klasor ve sunucu gezginine geri don"
+              >
+                ← 📡 IPTV Gezgini
+              </button>
+            ) : isCinemaWorkspace && onReturnToCinemaCatalog ? (
               <button
                 type="button"
                 onClick={onReturnToCinemaCatalog}
@@ -2186,6 +2201,7 @@ export function PlayerSection({
               activeSource?.enabled &&
               effectivePlaybackMode === 'video' &&
               (isCinemaWorkspace ||
+                isIptvWorkspace ||
                 activeSource.category === 'cinema_vod' ||
                 activeSource.category === 'film' ||
                 allAvailableSubtitles.length > 0 ||
