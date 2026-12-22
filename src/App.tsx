@@ -2505,15 +2505,11 @@ export default function App() {
         urls: cleanUrls,
         category: request.isVod ? 'cinema_vod' : 'tv',
         enabled: true,
-        ...(request.poster
-          ? {
-              cinemaMeta: {
-                poster: request.poster,
-                variantLabels:
-                  cleanUrls.length > 1 ? ['HLS (.m3u8)', 'MPEG-TS Yedek'] : ['Ana Akis'],
-              },
-            }
-          : {}),
+        cinemaMeta: {
+          ...(request.poster ? { poster: request.poster } : {}),
+          variantLabels:
+            cleanUrls.length > 1 ? ['HLS (.m3u8)', 'Direkt TS'] : ['Ana Akis'],
+        },
       };
 
       setIptvVirtualSource(virtualSource);

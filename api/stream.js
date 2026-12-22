@@ -29,8 +29,13 @@ const CF_SAFE_PORTS = new Set([
   '2096',
 ]);
 
+export const config = {
+  maxDuration: 60,
+};
+
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const VLC_USER_AGENT = 'VLC/3.0.20 LibVLC/3.0.20';
 
 const tokenCache = new Map();
 const probeCache = new Map();
@@ -144,10 +149,54 @@ function getSelfOrigin(req) {
   return `${proto}://${hostHeader}`;
 }
 
+function extractCookiePairsFromFetchHeaders(headers, existingCookie = '') {
+  const cookieMap = new Map();
+  if (existingCookie) {
+    for (const part of existingCookie.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        cookieMap.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+      }
+    }
+  }
+
+  let rawList = [];
+  if (headers && typeof headers.getSetCookie === 'function') {
+    rawList = headers.getSetCookie();
+  } else if (headers) {
+    const single = headers.get('set-cookie');
+    if (single) rawList = [single];
+  }
+
+  for (const sc of rawList) {
+    const firstPart = String(sc || '').split(';')[0].trim();
+    const eq = firstPart.indexOf('=');
+    if (eq > 0) {
+      cookieMap.set(firstPart.slice(0, eq).trim(), firstPart.slice(eq + 1).trim());
+    }
+  }
+
+  if (cookieMap.size === 0) return '';
+  return Array.from(cookieMap.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
 function resolveRefHeaders(query, targetUrl = '') {
   const b64Ref = firstQueryParam(query?.r);
   const rawRef = firstQueryParam(query?.ref);
+  const b64Cookie = firstQueryParam(query?.c);
+  const uaMode = firstQueryParam(query?.ua).toLowerCase();
   let customRef = '';
+  let cookie = '';
+
+  if (b64Cookie) {
+    try {
+      cookie = fromB64Url(b64Cookie).trim();
+    } catch {
+      cookie = '';
+    }
+  }
 
   if (b64Ref) {
     try {
@@ -172,6 +221,8 @@ function resolveRefHeaders(query, targetUrl = '') {
               : `${parsed.origin}/`,
           customRefUrl: parsed.href,
           huhuDomain: '',
+          cookie,
+          userAgent: uaMode === 'vlc' ? VLC_USER_AGENT : USER_AGENT,
         };
       }
     } catch {
@@ -187,15 +238,41 @@ function resolveRefHeaders(query, targetUrl = '') {
       referer: `https://www.${dom}/`,
       customRefUrl: '',
       huhuDomain: dom,
+      cookie,
+      userAgent: USER_AGENT,
     };
   }
+
+  const looksIptvPath =
+    uaMode === 'vlc' ||
+    /\/(live|movie|series|hlsr|play)\//i.test(targetUrl) ||
+    /:(8080|8000|8880|25461|25462|2095|2086|2082|2052)\b/.test(targetUrl);
 
   return {
     origin: '',
     referer: '',
     customRefUrl: '',
     huhuDomain: '',
+    cookie,
+    userAgent: looksIptvPath ? VLC_USER_AGENT : USER_AGENT,
   };
+}
+
+function buildTunnelRefSuffix(refHeaders, overrideCookie = '') {
+  const parts = [];
+  if (refHeaders.customRefUrl) {
+    parts.push(`r=${toB64Url(refHeaders.customRefUrl)}`);
+  } else if (refHeaders.huhuDomain) {
+    parts.push(`d=${encodeURIComponent(refHeaders.huhuDomain)}`);
+  }
+  if (refHeaders.userAgent === VLC_USER_AGENT) {
+    parts.push('ua=vlc');
+  }
+  const activeCookie = overrideCookie || refHeaders.cookie || '';
+  if (activeCookie) {
+    parts.push(`c=${toB64Url(activeCookie)}`);
+  }
+  return parts.length > 0 ? `&${parts.join('&')}` : '';
 }
 
 function parseHuhuTargetInput(rawInput) {
@@ -435,15 +512,16 @@ async function fetchUpstreamTextPlaylist(targetUrl, refHeaders) {
   }
 }
 
-function rewritePlaylistForVercelTunnel(playlistText, baseUrl, selfOrigin, refHeaders) {
+function rewritePlaylistForVercelTunnel(
+  playlistText,
+  baseUrl,
+  selfOrigin,
+  refHeaders,
+  overrideCookie = '',
+) {
   const lines = playlistText.split(/\r?\n/);
   let expectVariantPlaylist = false;
-
-  const refSuffix = refHeaders.customRefUrl
-    ? `&r=${toB64Url(refHeaders.customRefUrl)}`
-    : refHeaders.huhuDomain
-    ? `&d=${encodeURIComponent(refHeaders.huhuDomain)}`
-    : '';
+  const refSuffix = buildTunnelRefSuffix(refHeaders, overrideCookie);
 
   const prefix = selfOrigin ? `${selfOrigin}/api/stream` : '/api/stream';
 
@@ -1136,7 +1214,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.1.0',
+      version: '1.2.0',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
@@ -1303,26 +1381,118 @@ export default async function handler(req, res) {
 
   const refHeaders = resolveRefHeaders(req.query, targetUrl);
 
-  // 4. Evrensel HTTP / :8008 / Referer HLS (.m3u8) Oynatma Listesi Tuneli (?mode=m3u8&u=...)
+  // 4. Evrensel HTTP / :8008 / IPTV 302 Oturum Koruyucu HLS (.m3u8) Tuneli (?mode=m3u8&u=...)
   if (mode === 'm3u8') {
-    const playlistRes = await fetchUpstreamTextPlaylist(targetUrl, refHeaders);
-    if (!playlistRes.ok) {
-      return res.status(playlistRes.status || 502).json({
-        ok: false,
-        error: `HLS m3u8 listesi okunamadi (HTTP ${playlistRes.status}).`,
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7500);
+    const prefix = selfOrigin ? `${selfOrigin}/api/stream` : '/api/stream';
+
+    const reqHeaders = {
+      Accept: '*/*',
+      'User-Agent': refHeaders.userAgent || USER_AGENT,
+      ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
+      ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
+      ...(refHeaders.cookie ? { Cookie: refHeaders.cookie } : {}),
+    };
+
+    try {
+      let upRes = await fetch(targetUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: reqHeaders,
+        signal: controller.signal,
       });
+
+      // Xtream Codes / Load Balancer 302 Oturum Token Yonlendirmesini dogrudan hls.js'e ilet!
+      if (upRes.status >= 300 && upRes.status < 400 && upRes.headers.get('location')) {
+        let nextAbs = '';
+        try {
+          nextAbs = new URL(upRes.headers.get('location').trim(), targetUrl).href;
+        } catch {
+          nextAbs = '';
+        }
+
+        if (nextAbs && nextAbs !== targetUrl && isPublicFetchableUrl(nextAbs)) {
+          const mergedCookie = extractCookiePairsFromFetchHeaders(
+            upRes.headers,
+            refHeaders.cookie,
+          );
+          const suffix = buildTunnelRefSuffix(refHeaders, mergedCookie);
+          res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+          res.setHeader(
+            'Location',
+            `${prefix}?mode=m3u8&u=${toB64Url(nextAbs)}${suffix}&type=m3u8`,
+          );
+          return res.status(302).end();
+        }
+      }
+
+      if (upRes.status >= 300 && upRes.status < 400) {
+        upRes = await fetch(targetUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: reqHeaders,
+          signal: controller.signal,
+        });
+      } else if ((upRes.status === 401 || upRes.status === 403) && !refHeaders.origin) {
+        const targetOrigin = new URL(targetUrl).origin;
+        upRes = await fetch(targetUrl, {
+          method: 'GET',
+          redirect: 'follow',
+          headers: {
+            ...reqHeaders,
+            Origin: targetOrigin,
+            Referer: `${targetOrigin}/`,
+            'User-Agent': USER_AGENT,
+          },
+          signal: controller.signal,
+        });
+      }
+
+      if (!upRes.ok) {
+        return res.status(upRes.status || 502).json({
+          ok: false,
+          error: `HLS m3u8 listesi okunamadi (HTTP ${upRes.status}).`,
+        });
+      }
+
+      const cType = (upRes.headers.get('content-type') || '').toLowerCase();
+      if (cType.includes('video/mp2t')) {
+        return res.status(415).json({
+          ok: false,
+          isRawTs: true,
+          error: 'Kaynak HLS degil dogrudan MPEG-TS akisi.',
+        });
+      }
+
+      const text = await upRes.text();
+      if (!text.includes('#EXTM3U')) {
+        return res.status(502).json({
+          ok: false,
+          error: 'Gecerli #EXTM3U listesi alinamadi.',
+        });
+      }
+
+      const mergedCookie = extractCookiePairsFromFetchHeaders(upRes.headers, refHeaders.cookie);
+      const body = rewritePlaylistForVercelTunnel(
+        text,
+        upRes.url || targetUrl,
+        selfOrigin,
+        refHeaders,
+        mergedCookie,
+      );
+
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.status(200).send(body);
+    } catch {
+      return res.status(504).json({
+        ok: false,
+        error: 'HLS m3u8 sunucusu zaman asimina ugradi.',
+      });
+    } finally {
+      clearTimeout(timer);
     }
-
-    const body = rewritePlaylistForVercelTunnel(
-      playlistRes.text,
-      playlistRes.finalUrl,
-      selfOrigin,
-      refHeaders,
-    );
-
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    return res.status(200).send(body);
   }
 
   // 5. Video Parcasi (.ts / .m4s / key / .mp4) Sifir-Tampon Akis Borusu (?mode=seg&u=...)
@@ -1332,13 +1502,15 @@ export default async function handler(req, res) {
 
     const upstreamHeaders = {
       Accept: '*/*',
-      'User-Agent': USER_AGENT,
+      'User-Agent': refHeaders.userAgent || USER_AGENT,
       ...(refHeaders.origin ? { Origin: refHeaders.origin } : {}),
       ...(refHeaders.referer ? { Referer: refHeaders.referer } : {}),
+      ...(refHeaders.cookie ? { Cookie: refHeaders.cookie } : {}),
     };
 
     const rangeHeader = req.headers.range || req.headers.Range;
-    if (typeof rangeHeader === 'string' && rangeHeader.trim()) {
+    const hasRange = typeof rangeHeader === 'string' && Boolean(rangeHeader.trim());
+    if (hasRange) {
       upstreamHeaders.Range = rangeHeader.trim();
     }
 
@@ -1363,7 +1535,10 @@ export default async function handler(req, res) {
       }
 
       res.setHeader('Content-Type', contentType);
-      res.setHeader('Cache-Control', 'public, max-age=25');
+      res.setHeader(
+        'Cache-Control',
+        hasRange ? 'public, max-age=30' : 'no-store, no-cache, must-revalidate',
+      );
       const contentLength = upstreamRes.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
       const contentRange = upstreamRes.headers.get('content-range');

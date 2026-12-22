@@ -507,9 +507,16 @@ export function attachStreamToVideo(
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
     if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
     if (
+      /\/direct\.ts(\?|$)/i.test(targetUrl) ||
+      (/\/api\/stream\?[^#]*\bmode=seg\b/i.test(targetUrl) && /\bext=ts\b/i.test(targetUrl))
+    ) {
+      return ['mpegts', 'hls'];
+    }
+    if (
       Boolean(parseWorkerBackedHuhuUrl(targetUrl)) ||
       Boolean(parseVercelTunnelHuhuUrl(targetUrl)) ||
-      targetUrl.includes('/api/stream?mode=m3u8')
+      targetUrl.includes('/api/stream?mode=m3u8') ||
+      targetUrl.includes('/proxy.m3u8?')
     ) {
       return ['hls'];
     }
@@ -862,16 +869,20 @@ export function attachStreamToVideo(
         callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
         const hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: !isTv,
-          liveSyncDurationCount: isTv ? 2.5 : 2.2,
-          liveMaxLatencyDurationCount: 8,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 10,
+          maxLiveSyncPlaybackRate: 1,
           backBufferLength: isTv ? 25 : 60,
-          maxBufferLength: isTv ? 30 : 45,
-          maxMaxBufferLength: isTv ? 60 : 90,
+          maxBufferLength: isTv ? 35 : 50,
+          maxMaxBufferLength: isTv ? 65 : 95,
           capLevelToPlayerSize: false,
-          manifestLoadingMaxRetry: 2,
-          levelLoadingMaxRetry: 2,
-          fragLoadingMaxRetry: 3,
+          manifestLoadingMaxRetry: 4,
+          levelLoadingMaxRetry: 4,
+          fragLoadingMaxRetry: 5,
+          manifestLoadingRetryDelay: 750,
+          levelLoadingRetryDelay: 750,
+          fragLoadingRetryDelay: 750,
         });
         hlsInstance = hls;
         hls.loadSource(activeStreamUrl);
@@ -897,11 +908,30 @@ export function attachStreamToVideo(
           syncTracks();
           syncLevelsAndApply();
         });
+        let lastLiveEndSn = -1;
+        let unchangedLiveSnCount = 0;
+
         hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
           if (disposed || hlsInstance !== hls) return;
-          hlsDetailsLive = Boolean(data.details?.live);
+          const isLiveDetails = Boolean(data.details?.live);
+          hlsDetailsLive = isLiveDetails;
           if (data.details?.targetduration && data.details.targetduration > 0) {
             hlsTargetDuration = data.details.targetduration;
+          }
+          if (isLiveDetails && typeof data.details?.endSN === 'number') {
+            if (data.details.endSN === lastLiveEndSn) {
+              unchangedLiveSnCount += 1;
+              if (unchangedLiveSnCount >= 5) {
+                unchangedLiveSnCount = 0;
+                scheduleAutoReconnect(
+                  'HLS listesi ilerlemiyor, akis yenileniyor',
+                  'HLS canli oynatma listesi sunucuda dondu. Direkt TS yedegine geciliyor.',
+                );
+              }
+            } else {
+              lastLiveEndSn = data.details.endSN;
+              unchangedLiveSnCount = 0;
+            }
           }
         });
         hls.on(Hls.Events.LEVEL_UPDATED, (_event, data) => {
@@ -1030,6 +1060,15 @@ export function attachStreamToVideo(
             ? 'TS yayini kesildi, otomatik yeniden baglaniliyor'
             : 'TS baglantisi tekrar deneniyor',
           'MPEG-TS (.ts) yayini acilamadi. Kaynak aktif olmayabilir veya CORS engeli var.',
+        );
+      });
+
+      player.on(mpegts.Events.LOADING_COMPLETE, () => {
+        if (disposed || mpegtsInstance !== player) return;
+        reconnectAttempt = 0;
+        scheduleAutoReconnect(
+          'Canli TS akisi surduruluyor',
+          'MPEG-TS (.ts) canli akisi sonlandi.',
         );
       });
 

@@ -1871,7 +1871,27 @@ export function PlayerSection({
                 className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
                 title="Alternatif sunucular arasinda tek tikla gecis yap (Kisayol: Y)"
               >
-                {isCinemaWorkspace && activeVariantCount <= 8 ? (
+                {isIptvWorkspace && activeVariantCount <= 4 ? (
+                  Array.from({ length: activeVariantCount }).map((_, vIdx) => {
+                    const selected = activeVariantIndex === vIdx;
+                    const fullLabel = getSourceVariantLabel(vIdx, customVariantLabels);
+                    return (
+                      <button
+                        key={`top-iptv-var-${vIdx}`}
+                        type="button"
+                        onClick={() => onSelectVariant(vIdx)}
+                        title={fullLabel}
+                        className={`rounded-md px-2 py-0.5 text-[11px] font-bold transition ${
+                          selected
+                            ? 'bg-emerald-400 text-zinc-950'
+                            : 'text-zinc-200 hover:bg-zinc-800 hover:text-white'
+                        }`}
+                      >
+                        {fullLabel}
+                      </button>
+                    );
+                  })
+                ) : isCinemaWorkspace && activeVariantCount <= 8 ? (
                   Array.from({ length: activeVariantCount }).map((_, vIdx) => {
                     const selected = activeVariantIndex === vIdx;
                     const fullLabel = getSourceVariantLabel(vIdx, customVariantLabels);

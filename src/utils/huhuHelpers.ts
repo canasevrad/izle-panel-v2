@@ -230,20 +230,49 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   }
 
   const cleanPath = text.split('?')[0].toLowerCase();
-  const looksStaticOrTs =
+  const looksStaticVod =
     cleanPath.endsWith('.mp4') ||
     cleanPath.endsWith('.mkv') ||
+    cleanPath.endsWith('.m4v') ||
+    cleanPath.endsWith('.mov') ||
     cleanPath.endsWith('.webm') ||
+    /[?&](output|extension|type)=mp4(?:&|$)/i.test(text);
+
+  let looksExtensionlessXtreamTs = false;
+  if (!looksStaticVod && !cleanPath.endsWith('.m3u8') && !cleanPath.endsWith('.m3u')) {
+    try {
+      const p = new URL(text);
+      if (
+        /^\/live\/[^/]+\/[^/]+\/[^/.]+$/i.test(p.pathname) ||
+        /^\/[^/]+\/[^/]+\/\d+$/.test(p.pathname) ||
+        (/\/live\.php$/i.test(p.pathname) && /(?:^|[?&])stream=\d+/i.test(p.search))
+      ) {
+        looksExtensionlessXtreamTs = true;
+      }
+    } catch {
+      looksExtensionlessXtreamTs = false;
+    }
+  }
+
+  const looksLiveTs =
     cleanPath.endsWith('.ts') ||
-    /[?&](output|extension|type)=(ts|mpegts|mp4)(?:&|$)/i.test(text);
+    /[?&](output|extension|type)=(ts|mpegts)(?:&|$)/i.test(text) ||
+    looksExtensionlessXtreamTs;
+
+  const looksIptvServer =
+    !isSunshine &&
+    !inlineReferer &&
+    (/\/(live|movie|series|hlsr)\//i.test(cleanPath) ||
+      looksLiveTs ||
+      /:(8080|8000|8880|25461|25462|2095|2086|2082|2052)\b/.test(text));
 
   const workerBase = !options?.forceVercelTunnel ? getHuhuWorkerBaseUrl() : '';
   const cfPortOk = isCloudflareSafeStreamPort(text);
 
-  // Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker varsa once onu kullan (sifir Vercel trafigi)
+  // Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker varsa once onu kullan (10 sn Lambda siniri yok!)
   if (workerBase && cfPortOk && !isIpLocked) {
     if (inlineReferer) {
-      const route = looksStaticOrTs ? 'direct.mp4' : 'proxy.m3u8';
+      const route = looksLiveTs ? 'direct.ts' : looksStaticVod ? 'direct.mp4' : 'proxy.m3u8';
       return {
         finalUrl: `${workerBase}/${route}?url=${encodeURIComponent(
           text,
@@ -251,16 +280,32 @@ export function upgradeRawStreamUrlForHttpsPlayback(
         via: 'cloudflare-worker',
       };
     }
-    if (!looksStaticOrTs) {
+
+    if (looksLiveTs) {
       return {
-        finalUrl: buildWorkerStreamProxyUrl(
-          workerBase,
-          text,
-          options?.defaultRefDomain || (isSunshine ? 'huhu.to' : ''),
-        ),
+        finalUrl: `${workerBase}/direct.ts?url=${encodeURIComponent(text)}&ua=vlc`,
         via: 'cloudflare-worker',
       };
     }
+
+    if (looksStaticVod) {
+      return {
+        finalUrl: `${workerBase}/direct.mp4?url=${encodeURIComponent(text)}${
+          looksIptvServer ? '&ua=vlc' : ''
+        }`,
+        via: 'cloudflare-worker',
+      };
+    }
+
+    return {
+      finalUrl: buildWorkerStreamProxyUrl(
+        workerBase,
+        text,
+        options?.defaultRefDomain || (isSunshine ? 'huhu.to' : ''),
+        looksIptvServer,
+      ),
+      via: 'cloudflare-worker',
+    };
   }
 
   // :8008 / :8000 / :25461 gibi ozel portlar ve Worker olmayan tum HTTP akislar icin Dahili Vercel HTTPS Tuneli (/api/stream)
@@ -271,13 +316,12 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     ? `&r=${toBase64UrlUtf8(inlineReferer)}`
     : isSunshine || options?.defaultRefDomain
     ? `&d=${encodeURIComponent(options?.defaultRefDomain || 'huhu.to')}`
+    : looksIptvServer
+    ? '&ua=vlc'
     : '';
 
-  if (looksStaticOrTs) {
-    const extHint =
-      cleanPath.endsWith('.ts') || /[?&](output|extension|type)=(ts|mpegts)(?:&|$)/i.test(text)
-        ? 'ts'
-        : 'mp4';
+  if (looksLiveTs || looksStaticVod) {
+    const extHint = looksLiveTs ? 'ts' : 'mp4';
     return {
       finalUrl: `${prefix}?mode=seg&ext=${extHint}&u=${encoded}${refQuery}`,
       via: 'vercel-tunnel',
@@ -313,13 +357,14 @@ export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
 export function buildWorkerStreamProxyUrl(
   workerBaseUrl: string,
   rawStreamUrl: string,
-  refDomain = 'huhu.to',
+  refDomain = '',
+  useVlcUserAgent = false,
 ): string {
   const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
   if (!cleanBase) return rawStreamUrl;
-  return `${cleanBase}/proxy.m3u8?url=${encodeURIComponent(rawStreamUrl)}&d=${encodeURIComponent(
-    refDomain,
-  )}`;
+  const domSuffix = refDomain.trim() ? `&d=${encodeURIComponent(refDomain.trim())}` : '';
+  const uaSuffix = useVlcUserAgent ? '&ua=vlc' : '';
+  return `${cleanBase}/proxy.m3u8?url=${encodeURIComponent(rawStreamUrl)}${domSuffix}${uaSuffix}`;
 }
 
 export function isSunshineStreamUrl(rawUrl: string): boolean {
