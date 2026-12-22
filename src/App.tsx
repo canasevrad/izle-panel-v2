@@ -101,6 +101,7 @@ import {
   getSourceVariantLabel,
   getSourceVariantShortLabel,
   isDirectMediaUrl,
+  isHlsUrl,
   isValidUrl,
   LEFT_PANEL_CLOSE_DELAY_MS,
   LEFT_PANEL_OPEN_DELAY_MS,
@@ -2498,6 +2499,11 @@ export default function App() {
       }
 
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
+      const computedLabels = cleanUrls.map((u, idx) => {
+        if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+        return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
+      });
+
       const virtualSource: StreamSource = {
         id: virtualId,
         name: request.title,
@@ -2507,8 +2513,7 @@ export default function App() {
         enabled: true,
         cinemaMeta: {
           ...(request.poster ? { poster: request.poster } : {}),
-          variantLabels:
-            cleanUrls.length > 1 ? ['HLS (.m3u8)', 'Direkt TS'] : ['Ana Akis'],
+          variantLabels: computedLabels,
         },
       };
 

@@ -581,31 +581,27 @@ export function parseRawM3uToFoldersAndItems(rawM3u: string): {
     const title = pending?.name || `Kayit #${allItems.length + 1}`;
     const yearMatch = title.match(/\((\d{4})\)/);
 
-    let primaryStreamUrl = normalized;
-    let fallbackTsUrl: string | undefined;
-
+    // Orijinal URL'yi ASLA degistirme! Sadece Xtream deseni varsa diger formati 2. siraya yedek ekle:
+    let fallbackSiblingUrl: string | undefined;
     if (!isVod) {
       try {
         const p = new URL(normalized);
-        const xtreamLiveTsMatch = p.pathname.match(/^\/live\/([^/]+)\/([^/]+)\/(\d+)\.ts$/i);
-        const xtreamBareMatch = p.pathname.match(/^\/([^/]+)\/([^/]+)\/(\d+)$/);
-        const xtreamHlsMatch = p.pathname.match(/^\/live\/([^/]+)\/([^/]+)\/(\d+)\.m3u8$/i);
+        const xtreamLiveTs = p.pathname.match(/^\/live\/([^/]+)\/([^/]+)\/(\d+)\.ts$/i);
+        const xtreamBare = p.pathname.match(/^\/([^/]+)\/([^/]+)\/(\d+)$/);
+        const xtreamHls = p.pathname.match(/^\/live\/([^/]+)\/([^/]+)\/(\d+)\.m3u8$/i);
 
-        if (xtreamLiveTsMatch) {
-          const [, u, pw, sid] = xtreamLiveTsMatch;
-          primaryStreamUrl = `${p.origin}/live/${u}/${pw}/${sid}.m3u8`;
-          fallbackTsUrl = normalized;
-        } else if (xtreamBareMatch) {
-          const [, u, pw, sid] = xtreamBareMatch;
-          primaryStreamUrl = `${p.origin}/live/${u}/${pw}/${sid}.m3u8`;
-          fallbackTsUrl = `${p.origin}/live/${u}/${pw}/${sid}.ts`;
-        } else if (xtreamHlsMatch) {
-          const [, u, pw, sid] = xtreamHlsMatch;
-          primaryStreamUrl = normalized;
-          fallbackTsUrl = `${p.origin}/live/${u}/${pw}/${sid}.ts`;
+        if (xtreamLiveTs) {
+          const [, u, pw, sid] = xtreamLiveTs;
+          fallbackSiblingUrl = `${p.origin}/live/${u}/${pw}/${sid}.m3u8`;
+        } else if (xtreamBare) {
+          const [, u, pw, sid] = xtreamBare;
+          fallbackSiblingUrl = `${p.origin}/live/${u}/${pw}/${sid}.m3u8`;
+        } else if (xtreamHls) {
+          const [, u, pw, sid] = xtreamHls;
+          fallbackSiblingUrl = `${p.origin}/live/${u}/${pw}/${sid}.ts`;
         }
       } catch {
-        // Keep normalized as-is
+        fallbackSiblingUrl = undefined;
       }
     }
 
@@ -617,8 +613,8 @@ export function parseRawM3uToFoldersAndItems(rawM3u: string): {
       rating: '',
       year: yearMatch ? yearMatch[1] : '',
       ext,
-      streamUrl: primaryStreamUrl,
-      ...(fallbackTsUrl ? { fallbackTsUrl } : {}),
+      streamUrl: normalized,
+      ...(fallbackSiblingUrl ? { fallbackTsUrl: fallbackSiblingUrl } : {}),
       group: groupName,
     };
 

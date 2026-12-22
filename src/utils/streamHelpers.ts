@@ -362,6 +362,9 @@ export function isStaticDirectMediaUrl(url: string): boolean {
 
 export function isHlsUrl(url: string): boolean {
   if (getUrlPathExtension(url) === 'm3u8') return true;
+  if (url.includes('/proxy.m3u8?') || url.includes('/m3u8?u=') || url.includes('mode=m3u8')) {
+    return true;
+  }
   try {
     const parsed = new URL(url);
     return (
@@ -375,7 +378,13 @@ export function isHlsUrl(url: string): boolean {
 
 export function isMpegTsUrl(url: string): boolean {
   if (isKnownEmbedHost(url)) return false;
-  if (getUrlPathExtension(url) === 'ts' || /\/direct\.ts(\?|$)/i.test(url)) return true;
+  if (getUrlPathExtension(url) === 'ts') return true;
+  if (
+    /\/direct\.ts(\?|$)/i.test(url) ||
+    (/\/(?:seg|api\/stream)\?/i.test(url) && /(?:^|[?&])ext=(ts|mpegts)(?:&|$)/i.test(url))
+  ) {
+    return true;
+  }
 
   try {
     const parsed = new URL(url);
@@ -476,6 +485,8 @@ export function detectAutoPlaybackMode(url: string): 'video' | 'iframe' {
   if (
     url.includes('/api/stream?') ||
     url.includes('/proxy.m3u8?') ||
+    url.includes('/m3u8?u=') ||
+    url.includes('/seg?u=') ||
     url.includes('/direct.mp4?') ||
     url.includes('/direct.ts?') ||
     isHuhuPlayUrl(url) ||

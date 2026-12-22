@@ -163,24 +163,80 @@ export function parseVercelTunnelHuhuUrl(rawInput: string): ParsedHuhuTarget | n
   }
 }
 
+export function fromBase64UrlUtf8(b64url: string): string {
+  const padded = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const binary = atob(padded + '='.repeat(padLen));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
 export function isAlreadyProxiedStreamUrl(rawUrl: string): boolean {
   if (!rawUrl) return false;
   return (
     rawUrl.includes('/api/stream?') ||
     rawUrl.includes('/proxy.m3u8?') ||
+    rawUrl.includes('/m3u8?u=') ||
+    rawUrl.includes('/seg?u=') ||
     rawUrl.includes('/direct.mp4?') ||
-    Boolean(parseWorkerBackedHuhuUrl(rawUrl))
+    rawUrl.includes('/direct.ts?') ||
+    rawUrl.includes('/direct?') ||
+    Boolean(parseWorkerBackedHuhuUrl(rawUrl)) ||
+    Boolean(parseVercelTunnelHuhuUrl(rawUrl))
   );
+}
+
+export function unwrapWorkerProxiedStreamUrl(
+  rawUrl: string,
+): { rawStreamUrl: string; inlineReferer: string; refDomain: string } | null {
+  if (!rawUrl || rawUrl.includes('/api/stream?') || parseWorkerBackedHuhuUrl(rawUrl)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.pathname !== '/proxy.m3u8' &&
+      parsed.pathname !== '/m3u8' &&
+      parsed.pathname !== '/seg' &&
+      parsed.pathname !== '/direct.mp4' &&
+      parsed.pathname !== '/direct.ts' &&
+      parsed.pathname !== '/direct'
+    ) {
+      return null;
+    }
+
+    const uB64 = parsed.searchParams.get('u');
+    const uRaw = parsed.searchParams.get('url');
+    const rawStreamUrl = uB64 ? fromBase64UrlUtf8(uB64).trim() : (uRaw || '').trim();
+    if (!rawStreamUrl || !/^https?:\/\//i.test(rawStreamUrl)) {
+      return null;
+    }
+
+    const rB64 = parsed.searchParams.get('r');
+    const rRaw = parsed.searchParams.get('ref');
+    const inlineReferer = rB64 ? fromBase64UrlUtf8(rB64).trim() : (rRaw || '').trim();
+    const refDomain = (parsed.searchParams.get('d') || '').trim();
+
+    return { rawStreamUrl, inlineReferer, refDomain };
+  } catch {
+    return null;
+  }
 }
 
 export function upgradeRawStreamUrlForHttpsPlayback(
   rawInput: string,
-  options?: { forceVercelTunnel?: boolean; defaultRefDomain?: string },
+  options?: {
+    forceProxy?: boolean;
+    forceVercelTunnel?: boolean;
+    defaultRefDomain?: string;
+  },
 ): { finalUrl: string; via: HuhuResolveVia | null } {
   let text = rawInput.trim();
   if (!text) return { finalUrl: '', via: null };
 
-  // <iframe src="..."> ayiklama
   if (text.toLowerCase().includes('<iframe')) {
     const m = text.match(/\bsrc=["']([^"']+)["']/i);
     if (m?.[1]) text = m[1].trim();
@@ -195,11 +251,29 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     if (refM?.[1]) inlineReferer = refM[1].trim();
   }
 
+  let defaultRefDom = options?.defaultRefDomain || '';
+
   if (isAlreadyProxiedStreamUrl(text)) {
-    const via: HuhuResolveVia | null = text.includes('/api/stream?')
-      ? 'vercel-tunnel'
-      : 'cloudflare-worker';
-    return { finalUrl: text, via };
+    // Eger Worker proxy adresi basarisiz olduysa ve forceVercelTunnel istendiyse icindeki ham URL'yi cikarip Vercel Tuneline sar!
+    if (options?.forceVercelTunnel && !text.includes('/api/stream?')) {
+      const unwrapped = unwrapWorkerProxiedStreamUrl(text);
+      if (unwrapped) {
+        text = unwrapped.rawStreamUrl;
+        if (unwrapped.inlineReferer && !inlineReferer) {
+          inlineReferer = unwrapped.inlineReferer;
+        }
+        if (unwrapped.refDomain && !defaultRefDom) {
+          defaultRefDom = unwrapped.refDomain;
+        }
+      } else {
+        return { finalUrl: text, via: 'cloudflare-worker' };
+      }
+    } else {
+      const via: HuhuResolveVia | null = text.includes('/api/stream?')
+        ? 'vercel-tunnel'
+        : 'cloudflare-worker';
+      return { finalUrl: text, via };
+    }
   }
 
   const isHttpsPage =
@@ -208,18 +282,19 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   const isSunshine = isSunshineStreamUrl(text);
   const isIpLocked = /[?&](asn|ip|client_ip|uip)=[^&]+/i.test(text);
 
-  // Eger PC Chrome eklentisi varsa ve kaynak https:// /sunshine/ veya IP-kilitli https:// ise dogrudan koprule
   if (
+    !options?.forceProxy &&
     !options?.forceVercelTunnel &&
     !isPlainHttp &&
     isChromeHuhuBridgeAvailable() &&
     (isSunshine || (inlineReferer && isIpLocked))
   ) {
-    registerStreamHostWithChromeBridge(text, options?.defaultRefDomain || 'huhu.to');
+    registerStreamHostWithChromeBridge(text, defaultRefDom || 'huhu.to');
     return { finalUrl: text, via: 'chrome-bridge' };
   }
 
   const needsProxy =
+    Boolean(options?.forceProxy) ||
     Boolean(options?.forceVercelTunnel) ||
     (isHttpsPage && isPlainHttp) ||
     isSunshine ||
@@ -259,40 +334,38 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     /[?&](output|extension|type)=(ts|mpegts)(?:&|$)/i.test(text) ||
     looksExtensionlessXtreamTs;
 
-  const looksIptvServer =
-    !isSunshine &&
-    !inlineReferer &&
-    (/\/(live|movie|series|hlsr)\//i.test(cleanPath) ||
-      looksLiveTs ||
-      /:(8080|8000|8880|25461|25462|2095|2086|2082|2052)\b/.test(text));
-
   const workerBase = !options?.forceVercelTunnel ? getHuhuWorkerBaseUrl() : '';
   const cfPortOk = isCloudflareSafeStreamPort(text);
+  const encoded = toBase64UrlUtf8(text);
 
-  // Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker varsa once onu kullan (10 sn Lambda siniri yok!)
+  // 1. Katman: Standart portlarda (80, 443, 8080, 8443) Cloudflare Worker Koprusu (Worker v5/v6/v7/v8 tam uyumlu!)
   if (workerBase && cfPortOk && !isIpLocked) {
-    if (inlineReferer) {
-      const route = looksLiveTs ? 'direct.ts' : looksStaticVod ? 'direct.mp4' : 'proxy.m3u8';
-      return {
-        finalUrl: `${workerBase}/${route}?url=${encodeURIComponent(
-          text,
-        )}&ref=${encodeURIComponent(inlineReferer)}`,
-        via: 'cloudflare-worker',
-      };
-    }
+    const workerRefSuffix = inlineReferer
+      ? `&r=${toBase64UrlUtf8(inlineReferer)}`
+      : isSunshine || defaultRefDom
+      ? `&d=${encodeURIComponent(defaultRefDom || 'huhu.to')}`
+      : '';
 
     if (looksLiveTs) {
       return {
-        finalUrl: `${workerBase}/direct.ts?url=${encodeURIComponent(text)}&ua=vlc`,
+        finalUrl: `${workerBase}/seg?u=${encoded}&ext=ts${workerRefSuffix}`,
         via: 'cloudflare-worker',
       };
     }
 
     if (looksStaticVod) {
+      const vodRef = inlineReferer ? `&ref=${encodeURIComponent(inlineReferer)}` : '';
       return {
-        finalUrl: `${workerBase}/direct.mp4?url=${encodeURIComponent(text)}${
-          looksIptvServer ? '&ua=vlc' : ''
-        }`,
+        finalUrl: `${workerBase}/direct.mp4?url=${encodeURIComponent(text)}${vodRef}`,
+        via: 'cloudflare-worker',
+      };
+    }
+
+    if (inlineReferer) {
+      return {
+        finalUrl: `${workerBase}/proxy.m3u8?url=${encodeURIComponent(
+          text,
+        )}&ref=${encodeURIComponent(inlineReferer)}`,
         via: 'cloudflare-worker',
       };
     }
@@ -301,23 +374,19 @@ export function upgradeRawStreamUrlForHttpsPlayback(
       finalUrl: buildWorkerStreamProxyUrl(
         workerBase,
         text,
-        options?.defaultRefDomain || (isSunshine ? 'huhu.to' : ''),
-        looksIptvServer,
+        defaultRefDom || (isSunshine ? 'huhu.to' : ''),
       ),
       via: 'cloudflare-worker',
     };
   }
 
-  // :8008 / :8000 / :25461 gibi ozel portlar ve Worker olmayan tum HTTP akislar icin Dahili Vercel HTTPS Tuneli (/api/stream)
+  // 2. Katman: :8008 / :8000 / :25461 ozel portlar ve Worker yedegi olarak Dahili Vercel HTTPS Tuneli (/api/stream)
   const origin = getPanelSelfOrigin();
   const prefix = origin ? `${origin}/api/stream` : '/api/stream';
-  const encoded = toBase64UrlUtf8(text);
   const refQuery = inlineReferer
     ? `&r=${toBase64UrlUtf8(inlineReferer)}`
-    : isSunshine || options?.defaultRefDomain
-    ? `&d=${encodeURIComponent(options?.defaultRefDomain || 'huhu.to')}`
-    : looksIptvServer
-    ? '&ua=vlc'
+    : isSunshine || defaultRefDom
+    ? `&d=${encodeURIComponent(defaultRefDom || 'huhu.to')}`
     : '';
 
   if (looksLiveTs || looksStaticVod) {
@@ -358,13 +427,11 @@ export function buildWorkerStreamProxyUrl(
   workerBaseUrl: string,
   rawStreamUrl: string,
   refDomain = '',
-  useVlcUserAgent = false,
 ): string {
   const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
   if (!cleanBase) return rawStreamUrl;
   const domSuffix = refDomain.trim() ? `&d=${encodeURIComponent(refDomain.trim())}` : '';
-  const uaSuffix = useVlcUserAgent ? '&ua=vlc' : '';
-  return `${cleanBase}/proxy.m3u8?url=${encodeURIComponent(rawStreamUrl)}${domSuffix}${uaSuffix}`;
+  return `${cleanBase}/proxy.m3u8?url=${encodeURIComponent(rawStreamUrl)}${domSuffix}`;
 }
 
 export function isSunshineStreamUrl(rawUrl: string): boolean {
