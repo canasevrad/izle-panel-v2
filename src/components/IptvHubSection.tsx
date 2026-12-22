@@ -1,4 +1,12 @@
-import { ChangeEvent, FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  ChangeEvent,
+  FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import {
@@ -13,14 +21,21 @@ import {
   getIptvAutoHuntEnabled,
   getLastAutoHuntTimestamp,
   getServerCapacityBadge,
+  getServerStreamProbeBadge,
+  iptvRuntimeCache,
+  isFakeSeparatorItemTitle,
+  isServerConfirmedLocked,
+  isServerStreamVerifiedPlayable,
   loadIptvFavorites,
   loadIptvHunterSources,
+  loadIptvUiSession,
   loadSavedIptvServers,
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
   prepareIptvStreamUrlsForPlayer,
   saveIptvHunterSources,
   saveIptvServers,
+  saveIptvUiSession,
   scrapeIptvHunterSource,
   setIptvAutoHuntEnabled,
   setLastAutoHuntTimestamp,
@@ -32,6 +47,7 @@ import {
   type IptvCategoryFolder,
   type IptvFavoriteItem,
   type IptvHunterSource,
+  type IptvLeftDeckTab,
   type IptvSeriesEpisode,
   type IptvServerEntry,
 } from '../utils/iptvHelpers';
@@ -43,8 +59,6 @@ export type IptvPlaybackLaunchRequest = {
   poster?: string;
 };
 
-type LeftDeckTab = 'pool' | 'hunter' | 'favorites';
-
 type IptvHubSectionProps = {
   hasActiveIptvSession: boolean;
   canCastToTv: boolean;
@@ -55,6 +69,74 @@ type IptvHubSectionProps = {
   onSwitchToCinema: () => void;
 };
 
+function resolveInitialSnapshot() {
+  const initialServers = sortIptvServersByQuality(loadSavedIptvServers());
+  const session = loadIptvUiSession();
+
+  const matchedServer =
+    (session.selectedServerId
+      ? initialServers.find((s) => s.id === session.selectedServerId)
+      : undefined) ??
+    (session.selectedServerKey
+      ? initialServers.find((s) => buildIptvServerKey(s) === session.selectedServerKey)
+      : undefined) ??
+    initialServers[0] ??
+    null;
+
+  const serverKey = matchedServer ? buildIptvServerKey(matchedServer) : '';
+  const ctxKey = serverKey ? `${serverKey}::${session.browseKind}` : '';
+
+  let initialFolders: IptvCategoryFolder[] = [];
+  let initialFolderId = '';
+  let initialItems: IptvCatalogItem[] = [];
+  let initialM3uByFolder: Record<string, IptvCatalogItem[]> = {};
+  let initialM3uAll: IptvCatalogItem[] = [];
+
+  if (matchedServer && matchedServer.kind === 'xtream') {
+    const cachedFolders = iptvRuntimeCache.foldersByContext.get(ctxKey);
+    if (cachedFolders && cachedFolders.length > 0) {
+      initialFolders = cachedFolders;
+      const rememberedFolder = session.selectedFolderByContext[ctxKey];
+      const validRemembered =
+        rememberedFolder && cachedFolders.some((f) => f.id === rememberedFolder)
+          ? rememberedFolder
+          : cachedFolders[0].id;
+      initialFolderId = validRemembered;
+      initialItems =
+        iptvRuntimeCache.itemsByContextFolder.get(`${ctxKey}::${validRemembered}`) ?? [];
+    }
+  } else if (matchedServer) {
+    const cachedM3u = iptvRuntimeCache.parsedM3uByServerKey.get(serverKey);
+    if (cachedM3u) {
+      initialFolders = cachedM3u.folders;
+      initialM3uByFolder = cachedM3u.itemsByFolder;
+      initialM3uAll = cachedM3u.allItems;
+      const rememberedFolder = session.selectedFolderByContext[ctxKey];
+      const validRemembered =
+        rememberedFolder === '__all__' ||
+        (rememberedFolder && cachedM3u.folders.some((f) => f.id === rememberedFolder))
+          ? rememberedFolder
+          : cachedM3u.folders[0]?.id ?? '';
+      initialFolderId = validRemembered;
+      initialItems =
+        validRemembered === '__all__'
+          ? cachedM3u.allItems.slice(0, 500)
+          : cachedM3u.itemsByFolder[validRemembered] ?? [];
+    }
+  }
+
+  return {
+    initialServers,
+    session,
+    initialServerId: matchedServer?.id ?? '',
+    initialFolders,
+    initialFolderId,
+    initialItems,
+    initialM3uByFolder,
+    initialM3uAll,
+  };
+}
+
 export function IptvHubSection({
   hasActiveIptvSession,
   canCastToTv,
@@ -64,16 +146,18 @@ export function IptvHubSection({
   onSwitchToLiveTv,
   onSwitchToCinema,
 }: IptvHubSectionProps) {
-  const [leftTab, setLeftTab] = useState<LeftDeckTab>('pool');
+  const initSnapRef = useRef<ReturnType<typeof resolveInitialSnapshot> | null>(null);
+  if (initSnapRef.current === null) {
+    initSnapRef.current = resolveInitialSnapshot();
+  }
+  const snap = initSnapRef.current;
 
-  const [servers, setServers] = useState<IptvServerEntry[]>(() =>
-    sortIptvServersByQuality(loadSavedIptvServers()),
+  const [leftTab, setLeftTabState] = useState<IptvLeftDeckTab>(snap.session.leftTab);
+  const [servers, setServers] = useState<IptvServerEntry[]>(snap.initialServers);
+  const [selectedServerId, setSelectedServerIdState] = useState<string>(snap.initialServerId);
+  const [hideDeadServers, setHideDeadServersState] = useState<boolean>(
+    snap.session.hideDeadServers,
   );
-  const [selectedServerId, setSelectedServerId] = useState<string>(() => {
-    const initial = sortIptvServersByQuality(loadSavedIptvServers());
-    return initial[0]?.id ?? '';
-  });
-  const [hideDeadServers, setHideDeadServers] = useState(false);
 
   const [pasteInput, setPasteInput] = useState('');
   const [isAnalyzingPaste, setIsAnalyzingPaste] = useState(false);
@@ -89,28 +173,36 @@ export function IptvHubSection({
   );
   const [isHunting, setIsHunting] = useState(false);
   const [isTestingPool, setIsTestingPool] = useState(false);
+  const [testingSingleServerId, setTestingSingleServerId] = useState('');
+  const [poolStatusText, setPoolStatusText] = useState('');
   const [hunterFeedback, setHunterFeedback] = useState('');
 
   const [iptvFavorites, setIptvFavorites] = useState<IptvFavoriteItem[]>(() =>
     loadIptvFavorites(),
   );
 
-  // Sag Katalog Gezgini Durumlari
-  const [browseKind, setBrowseKind] = useState<IptvBrowseKind>('vod');
-  const [prioritizeTrFolders, setPrioritizeTrFolders] = useState(true);
-  const [folderSearch, setFolderSearch] = useState('');
-  const [itemSearch, setItemSearch] = useState('');
+  // Sag Katalog Gezgini Durumlari (Kalici Oturum + Bellek Onbellegi Destekli)
+  const [browseKind, setBrowseKindState] = useState<IptvBrowseKind>(snap.session.browseKind);
+  const [prioritizeTrFolders, setPrioritizeTrFoldersState] = useState<boolean>(
+    snap.session.prioritizeTrFolders,
+  );
+  const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
+  const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
+  const [lastPlayedItemId, setLastPlayedItemId] = useState<string>(
+    iptvRuntimeCache.lastPlayedItemId,
+  );
+  const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
 
-  const [folders, setFolders] = useState<IptvCategoryFolder[]>([]);
-  const [selectedFolderId, setSelectedFolderId] = useState<string>('');
+  const [folders, setFolders] = useState<IptvCategoryFolder[]>(snap.initialFolders);
+  const [selectedFolderId, setSelectedFolderIdState] = useState<string>(snap.initialFolderId);
   const [isLoadingFolders, setIsLoadingFolders] = useState(false);
   const [catalogError, setCatalogError] = useState('');
 
-  const [items, setItems] = useState<IptvCatalogItem[]>([]);
+  const [items, setItems] = useState<IptvCatalogItem[]>(snap.initialItems);
   const [rawM3uItemsByFolder, setRawM3uItemsByFolder] = useState<
     Record<string, IptvCatalogItem[]>
-  >({});
-  const [rawM3uAllItems, setRawM3uAllItems] = useState<IptvCatalogItem[]>([]);
+  >(snap.initialM3uByFolder);
+  const [rawM3uAllItems, setRawM3uAllItems] = useState<IptvCatalogItem[]>(snap.initialM3uAll);
   const [isLoadingItems, setIsLoadingItems] = useState(false);
 
   // Dizi Sezon & Bolum Secim Modali
@@ -120,9 +212,24 @@ export function IptvHubSection({
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
 
+  const poolScrollRef = useRef<HTMLDivElement | null>(null);
+  const activeServerCardRef = useRef<HTMLDivElement | null>(null);
+
   const selectedServer = useMemo(
     () => servers.find((s) => s.id === selectedServerId) ?? null,
     [selectedServerId, servers],
+  );
+  const selectedServerRef = useRef<IptvServerEntry | null>(selectedServer);
+  selectedServerRef.current = selectedServer;
+
+  const selectedServerKey = useMemo(
+    () => (selectedServer ? buildIptvServerKey(selectedServer) : ''),
+    [selectedServer],
+  );
+
+  const contextKey = useMemo(
+    () => (selectedServerKey ? `${selectedServerKey}::${browseKind}` : ''),
+    [browseKind, selectedServerKey],
   );
 
   const favoriteKeySet = useMemo(
@@ -130,29 +237,140 @@ export function IptvHubSection({
     [iptvFavorites],
   );
 
-  const persistAndSetServers = useCallback((updater: (prev: IptvServerEntry[]) => IptvServerEntry[]) => {
-    setServers((prev) => {
-      const next = sortIptvServersByQuality(updater(prev));
-      saveIptvServers(next);
+  // Oynaticidan "← IPTV Gezgini" ile donuldugunde hem sol sunucu havuzu hem de sayfa kaydirma konumunu geri yukle
+  useEffect(() => {
+    if (poolScrollRef.current && iptvRuntimeCache.poolScrollTop > 0) {
+      poolScrollRef.current.scrollTop = iptvRuntimeCache.poolScrollTop;
+    } else if (activeServerCardRef.current) {
+      activeServerCardRef.current.scrollIntoView({ block: 'nearest' });
+    }
+
+    if (iptvRuntimeCache.windowScrollY > 0) {
+      const targetY = iptvRuntimeCache.windowScrollY;
+      const rafId = window.requestAnimationFrame(() => {
+        window.scrollTo({ top: targetY, behavior: 'auto' });
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+    return undefined;
+  }, []);
+
+  const setLeftTab = useCallback((tab: IptvLeftDeckTab) => {
+    setLeftTabState(tab);
+    saveIptvUiSession({ leftTab: tab });
+  }, []);
+
+  const setHideDeadServers = useCallback((updater: (prev: boolean) => boolean) => {
+    setHideDeadServersState((prev) => {
+      const next = updater(prev);
+      saveIptvUiSession({ hideDeadServers: next });
       return next;
     });
   }, []);
 
-  // Paralel (4'lu gruplar halinde) Xtream sunucu saglik & kapasite testi
+  const setPrioritizeTrFolders = useCallback((updater: (prev: boolean) => boolean) => {
+    setPrioritizeTrFoldersState((prev) => {
+      const next = updater(prev);
+      saveIptvUiSession({ prioritizeTrFolders: next });
+      return next;
+    });
+  }, []);
+
+  const setFolderSearch = useCallback((val: string) => {
+    iptvRuntimeCache.folderSearch = val;
+    setFolderSearchState(val);
+  }, []);
+
+  const setItemSearch = useCallback((val: string) => {
+    iptvRuntimeCache.itemSearch = val;
+    setItemSearchState(val);
+  }, []);
+
+  const selectServerAndPersist = useCallback(
+    (srv: IptvServerEntry | null, resetSearches = false) => {
+      const nextId = srv?.id ?? '';
+      const nextKey = srv ? buildIptvServerKey(srv) : '';
+      setSelectedServerIdState(nextId);
+      saveIptvUiSession({
+        selectedServerId: nextId,
+        selectedServerKey: nextKey,
+      });
+
+      if (resetSearches) {
+        iptvRuntimeCache.folderSearch = '';
+        iptvRuntimeCache.itemSearch = '';
+        iptvRuntimeCache.lastPlayedItemId = '';
+        iptvRuntimeCache.windowScrollY = 0;
+        setFolderSearchState('');
+        setItemSearchState('');
+        setLastPlayedItemId('');
+      }
+    },
+    [],
+  );
+
+  const handleChangeBrowseKind = useCallback((nextKind: IptvBrowseKind) => {
+    setBrowseKindState(nextKind);
+    saveIptvUiSession({ browseKind: nextKind });
+    iptvRuntimeCache.itemSearch = '';
+    iptvRuntimeCache.windowScrollY = 0;
+    setItemSearchState('');
+  }, []);
+
+  const handleSelectFolder = useCallback(
+    (folderId: string) => {
+      setSelectedFolderIdState(folderId);
+      iptvRuntimeCache.windowScrollY = 0;
+      if (contextKey) {
+        saveIptvUiSession({
+          selectedFolderByContext: { [contextKey]: folderId },
+        });
+      }
+    },
+    [contextKey],
+  );
+
+  const persistAndSetServers = useCallback(
+    (updater: (prev: IptvServerEntry[]) => IptvServerEntry[]) => {
+      setServers((prev) => {
+        const next = sortIptvServersByQuality(updater(prev));
+        saveIptvServers(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  // Hizli API kontrolu (probeStreams=false) veya 5-Adayli Daginik Gercek Yayin Dogrulamasi (probeStreams=true)
   const batchVerifyServers = useCallback(
-    async (candidates: IptvServerEntry[]): Promise<IptvServerEntry[]> => {
+    async (
+      candidates: IptvServerEntry[],
+      options?: {
+        probeStreams?: boolean;
+        concurrency?: number;
+        onProgress?: (done: number, total: number) => void;
+      },
+    ): Promise<IptvServerEntry[]> => {
+      const shouldProbe = Boolean(options?.probeStreams);
+      const concurrency = options?.concurrency ?? (shouldProbe ? 3 : 4);
       const results = [...candidates];
-      const xtreamIndices = results
-        .map((s, idx) => (s.kind === 'xtream' ? idx : -1))
+      const targetIndices = results
+        .map((s, idx) =>
+          s.kind === 'xtream' || (shouldProbe && s.kind === 'm3u') ? idx : -1,
+        )
         .filter((idx) => idx >= 0);
 
-      const CONCURRENCY = 4;
-      for (let i = 0; i < xtreamIndices.length; i += CONCURRENCY) {
-        const chunk = xtreamIndices.slice(i, i + CONCURRENCY);
+      let completed = 0;
+      for (let i = 0; i < targetIndices.length; i += concurrency) {
+        const chunk = targetIndices.slice(i, i + concurrency);
         await Promise.all(
           chunk.map(async (targetIdx) => {
-            const health = await checkXtreamServerHealth(results[targetIdx]);
+            const health = await checkXtreamServerHealth(results[targetIdx], {
+              probeStreams: shouldProbe,
+            });
             results[targetIdx] = { ...results[targetIdx], health };
+            completed += 1;
+            options?.onProgress?.(completed, targetIndices.length);
           }),
         );
       }
@@ -162,8 +380,8 @@ export function IptvHubSection({
   );
 
   const mergeDiscoveredServers = useCallback(
-    (incoming: IptvServerEntry[], autoSelectFirstActive = false) => {
-      let chosenIdToSelect = '';
+    (incoming: IptvServerEntry[], autoSelectFirstPlayable = false) => {
+      let chosenServerToSelect: IptvServerEntry | null = null;
 
       persistAndSetServers((prev) => {
         const byKey = new Map<string, IptvServerEntry>();
@@ -186,26 +404,37 @@ export function IptvHubSection({
         }
 
         const merged = sortIptvServersByQuality(Array.from(byKey.values()));
-        if (autoSelectFirstActive) {
-          const firstGood =
+        if (autoSelectFirstPlayable) {
+          const incomingKeys = new Set(incoming.map((inc) => buildIptvServerKey(inc)));
+          const firstVerified =
             merged.find(
               (s) =>
-                incoming.some((inc) => buildIptvServerKey(inc) === buildIptvServerKey(s)) &&
-                (s.kind !== 'xtream' || s.health?.active),
-            ) ?? merged[0];
-          if (firstGood) chosenIdToSelect = firstGood.id;
+                incomingKeys.has(buildIptvServerKey(s)) &&
+                (s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health)),
+            ) ??
+            merged.find(
+              (s) =>
+                incomingKeys.has(buildIptvServerKey(s)) &&
+                (s.kind !== 'xtream' || Boolean(s.health?.active)),
+            ) ??
+            merged[0] ??
+            null;
+
+          if (firstVerified) {
+            chosenServerToSelect = firstVerified;
+          }
         }
         return merged;
       });
 
-      if (chosenIdToSelect) {
-        setSelectedServerId(chosenIdToSelect);
+      if (chosenServerToSelect) {
+        selectServerAndPersist(chosenServerToSelect, true);
       }
     },
-    [persistAndSetServers],
+    [persistAndSetServers, selectServerAndPersist],
   );
 
-  // 1. Denk Gelinen M3U / Xtream / Telegram Mesajini Analiz Et & Ac
+  // 1. Denk Gelinen M3U / Xtream / Telegram Mesajini Analiz Et + 5 Adayli Gercek Yayin Testinden Gecir
   async function handleAnalyzePaste(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!pasteInput.trim() || isAnalyzingPaste) return;
@@ -220,17 +449,27 @@ export function IptvHubSection({
     }
 
     setIsAnalyzingPaste(true);
-    const verified = await batchVerifyServers(extracted);
+    setPasteFeedback(
+      `${extracted.length} kaynak cozuldu; farkli kategorilerden 5 canli + 5 VOD yayin dogrulamasi yapiliyor...`,
+    );
+
+    const verified = await batchVerifyServers(extracted, {
+      probeStreams: true,
+      concurrency: 3,
+    });
     setIsAnalyzingPaste(false);
 
-    const activeCount = verified.filter(
-      (s) => s.kind !== 'xtream' || Boolean(s.health?.active),
+    const playableCount = verified.filter(
+      (s) => s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health),
     ).length;
+    const lockedCount = verified.filter((s) => isServerConfirmedLocked(s.health)).length;
 
     mergeDiscoveredServers(verified, true);
     setPasteInput('');
     setPasteFeedback(
-      `✓ ${verified.length} kaynak cozuldu (${activeCount} aktif) ve IPTV havuzuna eklendi.`,
+      lockedCount > 0
+        ? `✓ ${verified.length} kaynak eklendi: ${playableCount} tanesi gercek video oynatiyor, ${lockedCount} tanesinde katalog acik fakat yayinlar kilitli (🔒).`
+        : `✓ ${verified.length} kaynak dogrulandi (${playableCount} tanesi gercek yayin veriyor) ve acildi.`,
     );
   }
 
@@ -259,7 +498,7 @@ export function IptvHubSection({
     }
   }
 
-  // 2. Telegram & Forum Otomatik Kaynak Avcisi
+  // 2. Telegram & Forum Otomatik Kaynak Avcisi (Sadece Gercekten Yayin Acanlari Havuza Ekler!)
   function handleAddHunterSource(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const raw = newSourceTarget.trim();
@@ -300,7 +539,9 @@ export function IptvHubSection({
       const activeSources = hunterSources.filter((s) => s.enabled);
       if (activeSources.length === 0) {
         if (origin === 'manual') {
-          setHunterFeedback('Once taranacak bir Telegram kanali (@kanal) veya forum/raw linki ekleyin.');
+          setHunterFeedback(
+            'Once taranacak bir Telegram kanali (@kanal) veya forum/raw linki ekleyin.',
+          );
         }
         return;
       }
@@ -352,7 +593,6 @@ export function IptvHubSection({
         return;
       }
 
-      // Tekillestir ve en yeni 28 adayi canli kapasite testinden gecir
       const uniqueCandidates: IptvServerEntry[] = [];
       const seen = new Set<string>();
       for (const c of allDiscovered) {
@@ -366,28 +606,64 @@ export function IptvHubSection({
 
       if (origin === 'manual') {
         setHunterFeedback(
-          `${uniqueCandidates.length} hesap yakalandi, canlilik ve doluluk testi yapiliyor...`,
+          `1/2: ${uniqueCandidates.length} aday hesabin uyelik ve kapasite durumu kontrol ediliyor...`,
         );
       }
 
-      const verified = await batchVerifyServers(uniqueCandidates);
-      const activeOnes = verified.filter(
-        (s) => s.kind !== 'xtream' || Boolean(s.health?.active),
-      );
+      // Asama 1: Hizli API uyelik kontrolu (kapali/suresi bitmis olanlari 2 saniyede eler)
+      const quickChecked = await batchVerifyServers(uniqueCandidates, {
+        probeStreams: false,
+        concurrency: 4,
+      });
 
-      if (activeOnes.length > 0) {
-        mergeDiscoveredServers(activeOnes, !selectedServerId);
+      const apiActiveCandidates = quickChecked
+        .filter((s) => s.kind === 'm3u' || Boolean(s.health?.active))
+        .slice(0, 14);
+
+      if (apiActiveCandidates.length === 0) {
+        setIsHunting(false);
+        setHunterFeedback(
+          `Tarama tamamlandi: ${uniqueCandidates.length} adayin tamami suresi dolmus veya kapali cikti.`,
+        );
+        return;
+      }
+
+      // Asama 2: API'si acik gorunen sunucularda 5 Canli + 5 VOD daginik gercek yayin dogrulamasi!
+      const streamVerified = await batchVerifyServers(apiActiveCandidates, {
+        probeStreams: true,
+        concurrency: 3,
+        onProgress: (done, total) => {
+          if (origin === 'manual') {
+            setHunterFeedback(
+              `2/2: Gercek video akisi dogrulaniyor (${done}/${total} sunucu • 5 Canli + 5 VOD ornek)...`,
+            );
+          }
+        },
+      });
+
+      const trulyPlayable = streamVerified.filter((s) =>
+        isServerStreamVerifiedPlayable(s.health),
+      );
+      const lockedSkippedCount = apiActiveCandidates.length - trulyPlayable.length;
+
+      if (trulyPlayable.length > 0) {
+        mergeDiscoveredServers(trulyPlayable, !selectedServerId);
       }
 
       setIsHunting(false);
       setHunterFeedback(
-        `✓ Tarama tamamlandi: ${uniqueCandidates.length} aday test edildi, calisan ${activeOnes.length} sunucu havuza eklendi!`,
+        trulyPlayable.length > 0
+          ? `✓ ${uniqueCandidates.length} aday incelendi: Gercekten yayin acan ${trulyPlayable.length} sunucu havuza eklendi${
+              lockedSkippedCount > 0
+                ? ` (katalogu acilip yayini acilmayan ${lockedSkippedCount} kilitli sunucu elendi)`
+                : ''
+            }!`
+          : `Tarama bitti: API'si acik ${apiActiveCandidates.length} sunucu bulundu fakat denenen canli/VOD yayinlarinin hicbiri video verisi vermedi (🔒 kilitli).`,
       );
     },
     [batchVerifyServers, hunterSources, mergeDiscoveredServers, selectedServerId],
   );
 
-  // Oto-Avci aciksa ve son taramadan >30 dk gectiyse IPTV ekrani acildiginda arka planda tara
   useEffect(() => {
     if (!autoHuntEnabled) return;
     const enabledCount = hunterSources.filter((s) => s.enabled).length;
@@ -398,18 +674,52 @@ export function IptvHubSection({
     }
   }, [autoHuntEnabled, hunterSources, runHunterScanAll]);
 
+  async function handleRetestSingleServer(srv: IptvServerEntry) {
+    if (testingSingleServerId || isTestingPool) return;
+    setTestingSingleServerId(srv.id);
+    const health = await checkXtreamServerHealth(srv, { probeStreams: true });
+    persistAndSetServers((prev) =>
+      prev.map((item) => (item.id === srv.id ? { ...item, health } : item)),
+    );
+    setTestingSingleServerId('');
+  }
+
   async function handleRetestAllPool() {
     if (servers.length === 0 || isTestingPool) return;
     setIsTestingPool(true);
-    const retested = await batchVerifyServers(servers);
+    setPoolStatusText(`Havuz yayin testi basladi (0/${servers.length})...`);
+    const retested = await batchVerifyServers(servers, {
+      probeStreams: true,
+      concurrency: 3,
+      onProgress: (done, total) => {
+        setPoolStatusText(`Gercek yayin testi: ${done}/${total} sunucu...`);
+      },
+    });
     persistAndSetServers(() => retested);
     setIsTestingPool(false);
+    const playable = retested.filter(
+      (s) => s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health),
+    ).length;
+    const locked = retested.filter((s) => isServerConfirmedLocked(s.health)).length;
+    setPoolStatusText(
+      `✓ Test bitti: ${playable} sunucu yayin aciyor${
+        locked > 0 ? ` • ${locked} sunucu yayin-kilitli (🔒 alta alindi)` : ''
+      }.`,
+    );
   }
 
-  function handleCleanDeadServers() {
-    persistAndSetServers((prev) =>
-      prev.filter((s) => s.pinned || s.kind !== 'xtream' || s.health?.active !== false),
+  function handleCleanDeadAndLockedServers() {
+    const remaining = servers.filter(
+      (s) =>
+        s.pinned ||
+        s.kind === 'local-m3u' ||
+        (s.health?.active !== false && !isServerConfirmedLocked(s.health)),
     );
+    persistAndSetServers(() => remaining);
+    if (selectedServerId && !remaining.some((s) => s.id === selectedServerId)) {
+      selectServerAndPersist(remaining[0] ?? null, true);
+    }
+    setPoolStatusText('Kapali ve yayin-kilitli (🔒) sunucular havuzdan temizlendi.');
   }
 
   function handleTogglePinServer(serverId: string) {
@@ -419,83 +729,164 @@ export function IptvHubSection({
   }
 
   function handleDeleteServer(serverId: string) {
-    persistAndSetServers((prev) => prev.filter((s) => s.id !== serverId));
+    const remaining = servers.filter((s) => s.id !== serverId);
+    persistAndSetServers(() => remaining);
     if (selectedServerId === serverId) {
-      const remaining = servers.filter((s) => s.id !== serverId);
-      setSelectedServerId(remaining[0]?.id ?? '');
+      selectServerAndPersist(remaining[0] ?? null, true);
     }
   }
 
   // 3. Secili Sunucu veya M3U Listesinin Klasorlerini Yukle
+  //    (selectedServer nesne referansi yerine selectedServerKey kullanilir; boylece saglik testi
+  //    veya oynaticidan geri donus sirasinda klasor/sunucu secimi ASLA sifirlanmaz!)
   useEffect(() => {
-    setFolders([]);
-    setSelectedFolderId('');
-    setItems([]);
-    setRawM3uItemsByFolder({});
-    setRawM3uAllItems([]);
+    const srv = selectedServerRef.current;
+    if (!srv || !selectedServerKey || !contextKey) {
+      setFolders([]);
+      setSelectedFolderIdState('');
+      setItems([]);
+      setRawM3uItemsByFolder({});
+      setRawM3uAllItems([]);
+      setCatalogError('');
+      return;
+    }
+
     setCatalogError('');
-    setFolderSearch('');
-    setItemSearch('');
+    const forceNetwork = catalogRefreshNonce > 0;
+    const savedFolderMap = loadIptvUiSession().selectedFolderByContext;
 
-    if (!selectedServer) return;
+    if (srv.kind === 'xtream') {
+      const cachedFolders = !forceNetwork
+        ? iptvRuntimeCache.foldersByContext.get(contextKey)
+        : undefined;
 
-    let cancelled = false;
+      if (cachedFolders && cachedFolders.length > 0) {
+        setFolders(cachedFolders);
+        setSelectedFolderIdState((prevId) => {
+          if (prevId && cachedFolders.some((f) => f.id === prevId)) return prevId;
+          const remembered = savedFolderMap[contextKey];
+          if (remembered && cachedFolders.some((f) => f.id === remembered)) return remembered;
+          return cachedFolders[0].id;
+        });
+        return;
+      }
 
-    if (selectedServer.kind === 'xtream') {
+      let cancelled = false;
       setIsLoadingFolders(true);
+      setFolders([]);
+      setItems([]);
+
       void (async () => {
-        const res = await fetchXtreamCategories(selectedServer, browseKind);
+        const res = await fetchXtreamCategories(srv, browseKind);
         if (cancelled) return;
         setIsLoadingFolders(false);
         if (!res.ok) {
           setCatalogError(res.error || 'Sunucu klasorleri alinamadi.');
           return;
         }
-        const sorted = sortIptvFoldersWithTrPriority(res.categories, true);
-        setFolders(sorted);
-        if (sorted[0]) {
-          setSelectedFolderId(sorted[0].id);
+        const tagged = sortIptvFoldersWithTrPriority(res.categories, false);
+        iptvRuntimeCache.foldersByContext.set(contextKey, tagged);
+        setFolders(tagged);
+
+        const remembered = loadIptvUiSession().selectedFolderByContext[contextKey];
+        const targetFolder =
+          remembered && tagged.some((f) => f.id === remembered)
+            ? remembered
+            : tagged[0]?.id ?? '';
+        setSelectedFolderIdState(targetFolder);
+        if (targetFolder) {
+          saveIptvUiSession({
+            selectedFolderByContext: { [contextKey]: targetFolder },
+          });
         }
       })();
-    } else {
-      setIsLoadingFolders(true);
-      void (async () => {
-        let rawContent = selectedServer.localM3uContent || '';
-        if (!rawContent && selectedServer.m3uUrl) {
-          const remote = await fetchRemoteRawM3uText(selectedServer.m3uUrl);
-          if (cancelled) return;
-          if (!remote.ok) {
-            setIsLoadingFolders(false);
-            setCatalogError(remote.error || 'M3U listesi indirilemedi.');
-            return;
-          }
-          rawContent = remote.content;
-        }
-        if (cancelled) return;
-        const parsed = parseRawM3uToFoldersAndItems(rawContent);
-        setIsLoadingFolders(false);
-        setFolders(parsed.folders);
-        setRawM3uItemsByFolder(parsed.itemsByFolder);
-        setRawM3uAllItems(parsed.allItems);
-        if (parsed.folders[0]) {
-          setSelectedFolderId(parsed.folders[0].id);
-        }
-      })();
+
+      return () => {
+        cancelled = true;
+      };
     }
+
+    // Ham / Uzak M3U Sunucusu
+    const cachedM3u = !forceNetwork
+      ? iptvRuntimeCache.parsedM3uByServerKey.get(selectedServerKey)
+      : undefined;
+
+    if (cachedM3u) {
+      setFolders(cachedM3u.folders);
+      setRawM3uItemsByFolder(cachedM3u.itemsByFolder);
+      setRawM3uAllItems(cachedM3u.allItems);
+      setSelectedFolderIdState((prevId) => {
+        if (
+          prevId === '__all__' ||
+          (prevId && cachedM3u.folders.some((f) => f.id === prevId))
+        ) {
+          return prevId;
+        }
+        const remembered = savedFolderMap[contextKey];
+        if (
+          remembered === '__all__' ||
+          (remembered && cachedM3u.folders.some((f) => f.id === remembered))
+        ) {
+          return remembered;
+        }
+        return cachedM3u.folders[0]?.id ?? '';
+      });
+      return;
+    }
+
+    let cancelled = false;
+    setIsLoadingFolders(true);
+    setFolders([]);
+    setItems([]);
+
+    void (async () => {
+      let rawContent = srv.localM3uContent || '';
+      if (!rawContent && srv.m3uUrl) {
+        const remote = await fetchRemoteRawM3uText(srv.m3uUrl);
+        if (cancelled) return;
+        if (!remote.ok) {
+          setIsLoadingFolders(false);
+          setCatalogError(remote.error || 'M3U listesi indirilemedi.');
+          return;
+        }
+        rawContent = remote.content;
+      }
+      if (cancelled) return;
+      const parsed = parseRawM3uToFoldersAndItems(rawContent);
+      iptvRuntimeCache.parsedM3uByServerKey.set(selectedServerKey, parsed);
+      setIsLoadingFolders(false);
+      setFolders(parsed.folders);
+      setRawM3uItemsByFolder(parsed.itemsByFolder);
+      setRawM3uAllItems(parsed.allItems);
+
+      const remembered = loadIptvUiSession().selectedFolderByContext[contextKey];
+      const targetFolder =
+        remembered === '__all__' ||
+        (remembered && parsed.folders.some((f) => f.id === remembered))
+          ? remembered
+          : parsed.folders[0]?.id ?? '';
+      setSelectedFolderIdState(targetFolder);
+      if (targetFolder) {
+        saveIptvUiSession({
+          selectedFolderByContext: { [contextKey]: targetFolder },
+        });
+      }
+    })();
 
     return () => {
       cancelled = true;
     };
-  }, [selectedServer, browseKind]);
+  }, [browseKind, catalogRefreshNonce, contextKey, selectedServerKey]);
 
-  // 4. Secili Klasordeki Icerikleri Yukle (Xtream veya Ham M3U)
+  // 4. Secili Klasordeki Icerikleri Yukle (Bellek Onbellegi Destekli -> Geri Donuste 0ms!)
   useEffect(() => {
-    if (!selectedServer || !selectedFolderId) {
+    const srv = selectedServerRef.current;
+    if (!srv || !selectedServerKey || !selectedFolderId || !contextKey) {
       setItems([]);
       return;
     }
 
-    if (selectedServer.kind !== 'xtream') {
+    if (srv.kind !== 'xtream') {
       if (selectedFolderId === '__all__') {
         setItems(rawM3uAllItems.slice(0, 500));
       } else {
@@ -504,12 +895,23 @@ export function IptvHubSection({
       return;
     }
 
+    const itemCacheKey = `${contextKey}::${selectedFolderId}`;
+    const forceNetwork = catalogRefreshNonce > 0;
+    const cachedItems = !forceNetwork
+      ? iptvRuntimeCache.itemsByContextFolder.get(itemCacheKey)
+      : undefined;
+
+    if (cachedItems) {
+      setItems(cachedItems);
+      return;
+    }
+
     let cancelled = false;
     setIsLoadingItems(true);
     setCatalogError('');
 
     void (async () => {
-      const res = await fetchXtreamCategoryItems(selectedServer, browseKind, selectedFolderId);
+      const res = await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId);
       if (cancelled) return;
       setIsLoadingItems(false);
       if (!res.ok) {
@@ -517,20 +919,50 @@ export function IptvHubSection({
         setItems([]);
         return;
       }
+      if (iptvRuntimeCache.itemsByContextFolder.size > 45) {
+        const oldestKey = iptvRuntimeCache.itemsByContextFolder.keys().next().value;
+        if (oldestKey) iptvRuntimeCache.itemsByContextFolder.delete(oldestKey);
+      }
+      iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, res.items);
       setItems(res.items);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [browseKind, rawM3uAllItems, rawM3uItemsByFolder, selectedFolderId, selectedServer]);
+  }, [
+    browseKind,
+    catalogRefreshNonce,
+    contextKey,
+    rawM3uAllItems,
+    rawM3uItemsByFolder,
+    selectedFolderId,
+    selectedServerKey,
+  ]);
 
   const visibleServersInPool = useMemo(
     () =>
       hideDeadServers
-        ? servers.filter((s) => s.pinned || s.kind !== 'xtream' || s.health?.active !== false)
+        ? servers.filter(
+            (s) =>
+              s.id === selectedServerId ||
+              s.pinned ||
+              s.kind === 'local-m3u' ||
+              (s.health?.active !== false && !isServerConfirmedLocked(s.health)),
+          )
         : servers,
-    [hideDeadServers, servers],
+    [hideDeadServers, selectedServerId, servers],
+  );
+
+  const hasDeadOrLockedInPool = useMemo(
+    () =>
+      servers.some(
+        (s) =>
+          !s.pinned &&
+          s.kind !== 'local-m3u' &&
+          (s.health?.active === false || isServerConfirmedLocked(s.health)),
+      ),
+    [servers],
   );
 
   const visibleFolders = useMemo(() => {
@@ -545,7 +977,6 @@ export function IptvHubSection({
     if (!q) {
       return items;
     }
-    // Ham M3U listesinde arama yapiliyorsa tum klasorlerde birden ara!
     const pool =
       selectedServer && selectedServer.kind !== 'xtream' && rawM3uAllItems.length > 0
         ? rawM3uAllItems
@@ -563,8 +994,26 @@ export function IptvHubSection({
     return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
   }, [seriesEpisodes]);
 
+  function snapshotScrollAndItemBeforePlay(itemId: string) {
+    iptvRuntimeCache.windowScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
+    iptvRuntimeCache.poolScrollTop = poolScrollRef.current?.scrollTop ?? 0;
+    iptvRuntimeCache.lastPlayedItemId = itemId;
+    setLastPlayedItemId(itemId);
+    if (selectedServer) {
+      saveIptvUiSession({
+        selectedServerId: selectedServer.id,
+        selectedServerKey: buildIptvServerKey(selectedServer),
+        browseKind,
+        ...(contextKey && selectedFolderId
+          ? { selectedFolderByContext: { [contextKey]: selectedFolderId } }
+          : {}),
+      });
+    }
+  }
+
   function handleOpenItem(item: IptvCatalogItem) {
     if (item.kind === 'series' && item.seriesId && selectedServer?.kind === 'xtream') {
+      snapshotScrollAndItemBeforePlay(item.id);
       setActiveSeriesCard(item);
       setSeriesEpisodes([]);
       setSeriesPlot(item.plot || '');
@@ -585,12 +1034,27 @@ export function IptvHubSection({
     const playableUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
     if (playableUrls.length === 0) return;
 
+    snapshotScrollAndItemBeforePlay(item.id);
     onLaunchIptvPlayback({
       title: item.name,
       urls: playableUrls,
       isVod: item.kind === 'vod',
       poster: item.poster || undefined,
     });
+  }
+
+  function handleForceReloadActiveCatalog() {
+    if (!selectedServerKey) return;
+    if (contextKey) {
+      iptvRuntimeCache.foldersByContext.delete(contextKey);
+      for (const k of Array.from(iptvRuntimeCache.itemsByContextFolder.keys())) {
+        if (k.startsWith(`${contextKey}::`)) {
+          iptvRuntimeCache.itemsByContextFolder.delete(k);
+        }
+      }
+    }
+    iptvRuntimeCache.parsedM3uByServerKey.delete(selectedServerKey);
+    setCatalogRefreshNonce((n) => n + 1);
   }
 
   return (
@@ -634,13 +1098,13 @@ export function IptvHubSection({
           </div>
 
           <p className="hidden text-xs text-zinc-400 lg:block">
-            Canli TV ve Sinema arsivinden %100 bagimsiz M3U / Xtream Klasor Gezgini &amp; Kaynak Avcisi
+            5-Adayli Daginik Yayin Dogrulamali &amp; Konum Hafizali Bagimsiz M3U / Xtream Gezgini
           </p>
         </div>
       </header>
 
       {/* Ana Govde: Sol Sunucu & Avci Paneli + Sag Klasor/Katalog Gezgini */}
-      <div className="mx-auto grid max-w-[1650px] grid-cols-1 gap-4 px-3 py-4 sm:px-6 lg:grid-cols-[370px_minmax(0,1fr)]">
+      <div className="mx-auto grid max-w-[1650px] grid-cols-1 gap-4 px-3 py-4 sm:px-6 lg:grid-cols-[380px_minmax(0,1fr)]">
         {/* SOL SUTUN: Hizli M3U Ac + Sunucu Havuzu + Telegram/Forum Oto-Avcisi */}
         <aside className="space-y-3">
           <div className="grid grid-cols-3 gap-1 rounded-xl border border-zinc-800 bg-black p-1 text-xs">
@@ -716,7 +1180,9 @@ export function IptvHubSection({
                   disabled={isAnalyzingPaste || !pasteInput.trim()}
                   className="w-full rounded-lg bg-emerald-400 py-2 text-xs font-bold text-zinc-950 transition hover:bg-emerald-300 disabled:opacity-50"
                 >
-                  {isAnalyzingPaste ? 'Sunucu Test Ediliyor...' : '🔍 Analiz Et, Test Et & Klasorleri Ac'}
+                  {isAnalyzingPaste
+                    ? '5 Canli + 5 VOD Yayin Dogrulaniyor...'
+                    : '🔍 Analiz Et, Yayinlari Dogrula & Ac'}
                 </button>
 
                 {pasteFeedback && (
@@ -728,14 +1194,15 @@ export function IptvHubSection({
               <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="font-bold text-zinc-200">Sunucu &amp; Liste Havuzum</span>
-                  <div className="flex items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
                       disabled={isTestingPool || servers.length === 0}
                       onClick={() => void handleRetestAllPool()}
-                      className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] text-cyan-200 hover:border-cyan-400 disabled:opacity-50"
+                      className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] font-semibold text-cyan-200 hover:border-cyan-400 disabled:opacity-50"
+                      title="Tum sunucularda farkli kategorilerden 5 Canli + 5 VOD gercek video testi yapar"
                     >
-                      {isTestingPool ? 'Test...' : '↻ Test Et'}
+                      {isTestingPool ? 'Yayin Testi...' : '↻ Yayin Testi'}
                     </button>
                     <button
                       type="button"
@@ -745,15 +1212,16 @@ export function IptvHubSection({
                           ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
                           : 'border-zinc-700 bg-black text-zinc-400'
                       }`}
+                      title="Kapali ve yayin-kilitli (🔒) sunuculari listede gizle"
                     >
-                      {hideDeadServers ? 'Sadece Aktif' : 'Tumu'}
+                      {hideDeadServers ? 'Sadece Acilanlar' : 'Tumu'}
                     </button>
-                    {servers.some((s) => s.kind === 'xtream' && s.health?.active === false) && (
+                    {hasDeadOrLockedInPool && (
                       <button
                         type="button"
-                        onClick={handleCleanDeadServers}
+                        onClick={handleCleanDeadAndLockedServers}
                         className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] text-rose-300 hover:border-rose-400"
-                        title="Sabitlenmemis kapali sunuculari temizle"
+                        title="Sabitlenmemis kapali ve yayin-kilitli (🔒) sunuculari havuzdan sil"
                       >
                         🧹 Temizle
                       </button>
@@ -761,30 +1229,48 @@ export function IptvHubSection({
                   </div>
                 </div>
 
+                {poolStatusText && (
+                  <p className="rounded-lg border border-cyan-500/25 bg-black/75 px-2 py-1 text-[10.5px] text-cyan-200">
+                    {poolStatusText}
+                  </p>
+                )}
+
                 {visibleServersInPool.length === 0 ? (
                   <p className="py-5 text-center text-[11px] text-zinc-500">
                     Henuz IPTV sunucusu veya M3U listesi eklenmedi. Yukariya link yapistirabilir veya
                     &quot;🤖 Oto-Avci&quot; sekmesinden Telegram/Forum kaynagi tarayabilirsiniz.
                   </p>
                 ) : (
-                  <div className="max-h-[56vh] space-y-1.5 overflow-y-auto pr-1">
+                  <div
+                    ref={poolScrollRef}
+                    onScroll={(e) => {
+                      iptvRuntimeCache.poolScrollTop = e.currentTarget.scrollTop;
+                    }}
+                    className="max-h-[56vh] space-y-1.5 overflow-y-auto pr-1"
+                  >
                     {visibleServersInPool.map((srv) => {
                       const isSelected = srv.id === selectedServerId;
-                      const badge =
-                        srv.kind === 'xtream'
-                          ? getServerCapacityBadge(srv.health)
-                          : {
-                              label: srv.kind === 'local-m3u' ? '📂 Yerel M3U' : '🔗 Uzak M3U',
-                              tone: 'cyan' as const,
-                            };
+                      const isSingleTesting = testingSingleServerId === srv.id;
+                      const capBadge =
+                        srv.kind === 'local-m3u'
+                          ? { label: '📂 Yerel M3U', tone: 'cyan' as const }
+                          : getServerCapacityBadge(srv.health);
+                      const probeBadge = getServerStreamProbeBadge(srv.health);
 
                       return (
                         <div
                           key={srv.id}
-                          onClick={() => setSelectedServerId(srv.id)}
+                          ref={isSelected ? activeServerCardRef : undefined}
+                          onClick={() => {
+                            if (srv.id !== selectedServerId) {
+                              selectServerAndPersist(srv, true);
+                            }
+                          }}
                           className={`cursor-pointer rounded-xl border p-2.5 transition ${
                             isSelected
-                              ? 'border-emerald-400 bg-emerald-950/25'
+                              ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400/50'
+                              : isServerConfirmedLocked(srv.health)
+                              ? 'border-rose-900/50 bg-black/55 opacity-75 hover:opacity-100'
                               : 'border-zinc-800 bg-black/80 hover:border-zinc-600'
                           }`}
                         >
@@ -794,9 +1280,20 @@ export function IptvHubSection({
                               {srv.name}
                             </p>
                             <div
-                              className="flex shrink-0 items-center gap-1"
+                              className="flex shrink-0 items-center gap-0.5"
                               onClick={(e) => e.stopPropagation()}
                             >
+                              {srv.kind !== 'local-m3u' && (
+                                <button
+                                  type="button"
+                                  disabled={isSingleTesting || isTestingPool}
+                                  onClick={() => void handleRetestSingleServer(srv)}
+                                  className="rounded px-1.5 py-0.5 text-[11px] text-cyan-300 hover:bg-zinc-900 disabled:opacity-40"
+                                  title="Bu sunucuda 5 Canli + 5 VOD gercek yayin testi yap"
+                                >
+                                  {isSingleTesting ? '⏳' : '🎯'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleTogglePinServer(srv.id)}
@@ -805,7 +1302,9 @@ export function IptvHubSection({
                                     ? 'text-amber-300'
                                     : 'text-zinc-500 hover:text-zinc-200'
                                 }`}
-                                title={srv.pinned ? 'Sabitlemeyi kaldir' : 'Bu sunucuyu ustte sabitle'}
+                                title={
+                                  srv.pinned ? 'Sabitlemeyi kaldir' : 'Bu sunucuyu ustte sabitle'
+                                }
                               >
                                 📌
                               </button>
@@ -835,20 +1334,37 @@ export function IptvHubSection({
                           </div>
 
                           <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {probeBadge && (
+                              <span
+                                title={probeBadge.tooltip}
+                                className={`rounded border px-1.5 py-0.5 font-extrabold ${
+                                  probeBadge.tone === 'emerald'
+                                    ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                                    : probeBadge.tone === 'cyan'
+                                    ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
+                                    : probeBadge.tone === 'purple'
+                                    ? 'border-purple-400/60 bg-purple-500/20 text-purple-100'
+                                    : 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                                }`}
+                              >
+                                {probeBadge.label}
+                              </span>
+                            )}
+
                             <span
                               className={`rounded border px-1.5 py-0.5 font-bold ${
-                                badge.tone === 'emerald'
-                                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                                  : badge.tone === 'cyan'
-                                  ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200'
-                                  : badge.tone === 'amber'
-                                  ? 'border-amber-500/50 bg-amber-500/15 text-amber-200'
-                                  : badge.tone === 'rose'
-                                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-200'
+                                capBadge.tone === 'emerald'
+                                  ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                                  : capBadge.tone === 'cyan'
+                                  ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200'
+                                  : capBadge.tone === 'amber'
+                                  ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                                  : capBadge.tone === 'rose'
+                                  ? 'border-rose-500/45 bg-rose-500/10 text-rose-200'
                                   : 'border-zinc-700 bg-zinc-900 text-zinc-400'
                               }`}
                             >
-                              {badge.label}
+                              {capBadge.label}
                             </span>
 
                             {srv.kind === 'xtream' && srv.health?.expAtMs && (
@@ -880,10 +1396,10 @@ export function IptvHubSection({
                   🤖 Telegram &amp; Forum / Raw Kaynak Takibi
                 </p>
                 <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                  Acik Telegram kanallarini (<code className="text-cyan-200">@kanaladi</code> veya{' '}
-                  <code className="text-cyan-200">t.me/kanaladi</code>), Pastebin/Rentry/GitHub veya
-                  acik forum sayfalarini ekleyin. Sistem paylasilan M3U ve Xtream hesaplarini otomatik
-                  ayiklayip bos/calisanlari Sunucu Havuzunuza ceker.
+                  Dil, ulke veya kategori ayrimi yapmaksizin (yabanci, spor, adult, film fark etmez)
+                  her sunucunun farkli bolgelerinden <strong>5 canli + 5 VOD yayini</strong> gercek
+                  video verisiyle test eder; katalogu acilip yayini acilmayan kilitli sunuculari
+                  otomatik eler.
                 </p>
               </div>
 
@@ -920,7 +1436,7 @@ export function IptvHubSection({
                   onClick={() => void runHunterScanAll('manual')}
                   className="flex-1 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-300 disabled:opacity-50"
                 >
-                  {isHunting ? 'Kaynaklar Taraniyor...' : '🔄 Kaynaklari Simdi Tara & Test Et'}
+                  {isHunting ? 'Yayinlar Dogrulaniyor...' : '🔄 Tara & Calisan Yayinlari Bul'}
                 </button>
 
                 <button
@@ -942,7 +1458,7 @@ export function IptvHubSection({
               </div>
 
               {hunterFeedback && (
-                <p className="rounded-lg border border-cyan-500/30 bg-black/80 px-2.5 py-1.5 text-[11px] text-cyan-200">
+                <p className="rounded-lg border border-cyan-500/30 bg-black/80 px-2.5 py-1.5 text-[11px] leading-snug text-cyan-200">
                   {hunterFeedback}
                 </p>
               )}
@@ -1023,6 +1539,7 @@ export function IptvHubSection({
                     >
                       <div
                         onClick={() => {
+                          snapshotScrollAndItemBeforePlay(fav.favKey);
                           const urls = prepareIptvStreamUrlsForPlayer(
                             fav.streamUrl,
                             fav.fallbackTsUrl,
@@ -1078,13 +1595,25 @@ export function IptvHubSection({
               {/* Secili Sunucu Ust Bar & Tur Secimi (Filmler | Diziler | Canli Kanallar) */}
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
                 <div className="min-w-0">
-                  <h2 className="truncate text-sm font-extrabold text-white sm:text-base">
-                    📡 {selectedServer.name}
-                  </h2>
-                  <p className="text-[11px] text-zinc-400">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="truncate text-sm font-extrabold text-white sm:text-base">
+                      📡 {selectedServer.name}
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={handleForceReloadActiveCatalog}
+                      className="rounded-lg border border-zinc-700 bg-black px-2 py-0.5 text-[11px] font-semibold text-zinc-300 hover:border-cyan-400 hover:text-cyan-200"
+                      title="Bu sunucunun klasor ve icerik listesini sunucudan yeniden cek"
+                    >
+                      ↻ Listeyi Yenile
+                    </button>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
                     {selectedServer.kind === 'xtream'
-                      ? 'Hizli Xtream API Klasor Modu (Veritabani sisirmez)'
-                      : `M3U Klasor Modu (${rawM3uAllItems.length} kayit)`}
+                      ? selectedServer.health?.workingSampleName
+                        ? `Dogrulanan ornek yayin: ${selectedServer.health.workingSampleName}`
+                        : 'Hizli Xtream API Klasor Modu (Konum hafizali)'
+                      : `M3U Klasor Modu (${rawM3uAllItems.length} kayit • Konum hafizali)`}
                   </p>
                 </div>
 
@@ -1100,7 +1629,7 @@ export function IptvHubSection({
                       <button
                         key={mode.key}
                         type="button"
-                        onClick={() => setBrowseKind(mode.key)}
+                        onClick={() => handleChangeBrowseKind(mode.key)}
                         className={`rounded-lg px-3 py-1.5 font-bold transition ${
                           browseKind === mode.key
                             ? 'bg-emerald-400 text-zinc-950'
@@ -1114,14 +1643,14 @@ export function IptvHubSection({
                 )}
               </div>
 
-              {/* Klasor Arama + TR Oncelik + Icerik Arama Satiri */}
+              {/* Klasor Arama + Opsiyonel TR Siralama + Icerik Arama Satiri */}
               <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="search"
                   value={folderSearch}
                   onChange={(e) => setFolderSearch(e.target.value)}
-                  placeholder="Klasor filtrele (orn: Dublaj, 2026, Spor)..."
-                  className="w-52 rounded-xl border border-zinc-800 bg-black px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-400"
+                  placeholder="Klasor filtrele (orn: Sports, Adult, DE, UK, TR)..."
+                  className="w-56 rounded-xl border border-zinc-800 bg-black px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-400"
                 />
 
                 <button
@@ -1130,10 +1659,11 @@ export function IptvHubSection({
                   className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
                     prioritizeTrFolders
                       ? 'border-emerald-400/70 bg-emerald-500/15 text-emerald-100'
-                      : 'border-zinc-800 bg-black text-zinc-400'
+                      : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
                   }`}
+                  title="Isterseniz TR klasorlerini uste alir; kapaliyken sunucunun orijinal siralama duzeni korunur"
                 >
-                  🇹🇷 TR Klasorler Ustte
+                  🇹🇷 TR Ustte: {prioritizeTrFolders ? 'Acik' : 'Orijinal Sira'}
                 </button>
 
                 <input
@@ -1154,11 +1684,11 @@ export function IptvHubSection({
                 <p className="py-4 text-xs text-emerald-300">Sunucu klasorleri okunuyor...</p>
               ) : (
                 folders.length > 0 && (
-                  <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2">
+                  <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2">
                     {selectedServer.kind !== 'xtream' && (
                       <button
                         type="button"
-                        onClick={() => setSelectedFolderId('__all__')}
+                        onClick={() => handleSelectFolder('__all__')}
                         className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                           selectedFolderId === '__all__'
                             ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100'
@@ -1175,11 +1705,11 @@ export function IptvHubSection({
                         <button
                           key={folder.id}
                           type="button"
-                          onClick={() => setSelectedFolderId(folder.id)}
+                          onClick={() => handleSelectFolder(folder.id)}
                           className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
                             active
                               ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
-                              : folder.isTurkishPriority
+                              : folder.isTurkishPriority && prioritizeTrFolders
                               ? 'border-cyan-500/35 bg-cyan-950/30 text-cyan-100 hover:border-cyan-400'
                               : 'border-zinc-800 bg-zinc-900/80 text-zinc-300 hover:border-zinc-600 hover:text-white'
                           }`}
@@ -1198,7 +1728,7 @@ export function IptvHubSection({
                 </p>
               )}
 
-              {/* Tiklanabilir Icerik Izgarasi */}
+              {/* Tiklanabilir Icerik Izgarasi (Sahte Ayraclar Oldugu Yerde Korunur!) */}
               {isLoadingItems ? (
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
                   {Array.from({ length: 10 }).map((_, idx) => (
@@ -1224,18 +1754,32 @@ export function IptvHubSection({
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const isFav = favoriteKeySet.has(favKey);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
+                    const isSeparatorRow = isFakeSeparatorItemTitle(item.name);
+                    const isLastPlayed = lastPlayedItemId === item.id;
 
-                    // Canli Kanal Kompakt Satir Karti
+                    // Canli Kanal Kompakt Satir Karti (Sahte Ayraclar Belirgin Baslik Gibi Korunur!)
                     if (item.kind === 'live') {
                       return (
                         <div
                           key={item.id}
                           onClick={() => handleOpenItem(item)}
-                          className="flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border border-zinc-800 bg-black/80 p-2.5 transition hover:border-emerald-400/80"
+                          className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
+                            isLastPlayed
+                              ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
+                              : isSeparatorRow
+                              ? 'border-amber-500/45 bg-amber-950/20 hover:border-amber-400'
+                              : 'border-zinc-800 bg-black/80 hover:border-emerald-400/80'
+                          }`}
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-2.5">
-                            <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900">
-                              {item.poster ? (
+                            <div
+                              className={`flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border ${
+                                isSeparatorRow
+                                  ? 'border-amber-500/40 bg-amber-500/10'
+                                  : 'border-zinc-800 bg-zinc-900'
+                              }`}
+                            >
+                              {item.poster && !isSeparatorRow ? (
                                 <img
                                   src={item.poster}
                                   alt=""
@@ -1246,16 +1790,30 @@ export function IptvHubSection({
                                   }}
                                 />
                               ) : (
-                                <span className="text-sm">📺</span>
+                                <span className="text-sm">{isSeparatorRow ? '🏷️' : '📺'}</span>
                               )}
                             </div>
                             <div className="min-w-0 flex-1">
-                              <p className="line-clamp-2 text-xs font-bold text-white">
+                              <p
+                                className={`line-clamp-2 text-xs font-bold ${
+                                  isSeparatorRow ? 'text-amber-200' : 'text-white'
+                                }`}
+                              >
                                 {item.name}
                               </p>
-                              {item.group && (
-                                <p className="truncate text-[10px] text-zinc-500">{item.group}</p>
-                              )}
+                              <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                {isSeparatorRow && (
+                                  <span className="font-semibold text-amber-300/90">
+                                    Kategori / Bolum Ayraci
+                                  </span>
+                                )}
+                                {isLastPlayed && (
+                                  <span className="font-bold text-cyan-300">▶ Son Acilan</span>
+                                )}
+                                {item.group && (
+                                  <span className="truncate text-zinc-500">{item.group}</span>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -1306,19 +1864,25 @@ export function IptvHubSection({
                       );
                     }
 
-                    // VOD Film veya Dizi Poster Karti
+                    // VOD Film veya Dizi Poster Karti (Sahte Ayraclar Yine Katalogda Korunur!)
                     return (
                       <article
                         key={item.id}
                         onClick={() => handleOpenItem(item)}
-                        className="group flex cursor-pointer flex-col overflow-hidden rounded-xl border border-zinc-800 bg-black/80 transition hover:-translate-y-0.5 hover:border-emerald-400/80"
+                        className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
+                          isLastPlayed
+                            ? 'border-cyan-400 bg-cyan-950/25 ring-2 ring-cyan-400/60'
+                            : isSeparatorRow
+                            ? 'border-amber-500/50 bg-amber-950/20 hover:border-amber-400'
+                            : 'border-zinc-800 bg-black/80 hover:border-emerald-400/80'
+                        }`}
                       >
                         <div
                           className={`relative aspect-[2/3] w-full overflow-hidden bg-gradient-to-br ${getPosterFallbackGradient(
                             item.name,
                           )}`}
                         >
-                          {item.poster ? (
+                          {item.poster && !isSeparatorRow ? (
                             <img
                               src={item.poster}
                               alt={item.name}
@@ -1331,9 +1895,13 @@ export function IptvHubSection({
                           ) : (
                             <div className="flex h-full flex-col items-center justify-center p-3 text-center">
                               <span className="text-2xl">
-                                {item.kind === 'series' ? '📚' : '🎬'}
+                                {isSeparatorRow ? '🏷️' : item.kind === 'series' ? '📚' : '🎬'}
                               </span>
-                              <span className="mt-2 line-clamp-3 text-xs font-bold text-white/90">
+                              <span
+                                className={`mt-2 line-clamp-4 text-xs font-bold ${
+                                  isSeparatorRow ? 'text-amber-200' : 'text-white/90'
+                                }`}
+                              >
                                 {item.name}
                               </span>
                             </div>
@@ -1342,19 +1910,20 @@ export function IptvHubSection({
                           <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
                             <span
                               className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
-                                extUpper === 'MP4'
+                                isSeparatorRow
+                                  ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
+                                  : extUpper === 'MP4'
                                   ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
                                   : extUpper === 'MKV'
                                   ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
                                   : 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
                               }`}
-                              title={
-                                extUpper === 'MKV'
-                                  ? 'MKV kapsayici (AC3/DTS ses varsa bazi tarayicilarda sessiz olabilir)'
-                                  : 'Tarayici ve TV uyumlu'
-                              }
                             >
-                              {item.kind === 'series' ? 'DIZI' : extUpper}
+                              {isSeparatorRow
+                                ? 'AYRAC'
+                                : item.kind === 'series'
+                                ? 'DIZI'
+                                : extUpper}
                             </span>
 
                             {item.kind === 'vod' && (
@@ -1383,10 +1952,16 @@ export function IptvHubSection({
                             )}
                           </div>
 
-                          {item.rating && (
-                            <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                              ★ {item.rating}
+                          {isLastPlayed ? (
+                            <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                              ▶ Son Acilan
                             </span>
+                          ) : (
+                            item.rating && (
+                              <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                                ★ {item.rating}
+                              </span>
+                            )
                           )}
 
                           {canCastToTv && item.kind === 'vod' && (
@@ -1406,7 +1981,13 @@ export function IptvHubSection({
                         </div>
 
                         <div className="p-2.5">
-                          <p className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100 group-hover:text-white">
+                          <p
+                            className={`line-clamp-2 text-xs font-semibold leading-snug ${
+                              isSeparatorRow
+                                ? 'text-amber-200'
+                                : 'text-zinc-100 group-hover:text-white'
+                            }`}
+                          >
                             {item.name}
                           </p>
                         </div>

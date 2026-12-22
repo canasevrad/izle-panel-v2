@@ -6,6 +6,7 @@ const IPTV_HUNTER_SOURCES_STORAGE_KEY = 'stream-hub-iptv-hunter-sources-v1';
 const IPTV_FAVORITES_STORAGE_KEY = 'stream-hub-iptv-favorites-v1';
 const IPTV_AUTO_HUNT_ENABLED_KEY = 'stream-hub-iptv-autohunt-v1';
 const IPTV_LAST_HUNT_TS_KEY = 'stream-hub-iptv-lasthunt-ts-v1';
+const IPTV_UI_SESSION_STORAGE_KEY = 'stream-hub-iptv-ui-session-v1';
 
 export const IPTV_VIRTUAL_SOURCE_PREFIX = '__iptv_virtual__:';
 
@@ -24,6 +25,12 @@ export type IptvServerHealth = {
   maxCons: number;
   expAtMs: number | null;
   isTrial?: boolean;
+  streamProbed?: boolean;
+  liveWorks?: boolean | null;
+  vodWorks?: boolean | null;
+  liveTestedCount?: number;
+  vodTestedCount?: number;
+  workingSampleName?: string;
 };
 
 export type IptvServerEntry = {
@@ -52,6 +59,8 @@ export type IptvHunterSource = {
 };
 
 export type IptvBrowseKind = 'vod' | 'series' | 'live';
+
+export type IptvLeftDeckTab = 'pool' | 'hunter' | 'favorites';
 
 export type IptvCategoryFolder = {
   id: string;
@@ -96,11 +105,133 @@ export type IptvFavoriteItem = {
   addedAt: number;
 };
 
+export type IptvUiSessionState = {
+  selectedServerId: string;
+  selectedServerKey: string;
+  browseKind: IptvBrowseKind;
+  leftTab: IptvLeftDeckTab;
+  hideDeadServers: boolean;
+  prioritizeTrFolders: boolean;
+  selectedFolderByContext: Record<string, string>;
+};
+
+export type ParsedRawM3uCatalog = {
+  folders: IptvCategoryFolder[];
+  itemsByFolder: Record<string, IptvCatalogItem[]>;
+  allItems: IptvCatalogItem[];
+};
+
+// Oynaticiya gidip "← IPTV Gezgini" ile geri donuldugunde hicbir ag beklemesi veya sifirlama
+// yasanmamasi icin katalog, arama ve kaydirma (scroll) konumunu tutan bellek onbellegi:
+export const iptvRuntimeCache = {
+  foldersByContext: new Map<string, IptvCategoryFolder[]>(),
+  itemsByContextFolder: new Map<string, IptvCatalogItem[]>(),
+  parsedM3uByServerKey: new Map<string, ParsedRawM3uCatalog>(),
+  folderSearch: '',
+  itemSearch: '',
+  lastPlayedItemId: '',
+  windowScrollY: 0,
+  poolScrollTop: 0,
+};
+
+const DEFAULT_UI_SESSION: IptvUiSessionState = {
+  selectedServerId: '',
+  selectedServerKey: '',
+  browseKind: 'vod',
+  leftTab: 'pool',
+  hideDeadServers: false,
+  prioritizeTrFolders: false,
+  selectedFolderByContext: {},
+};
+
+export function loadIptvUiSession(): IptvUiSessionState {
+  if (typeof window === 'undefined') return { ...DEFAULT_UI_SESSION };
+  try {
+    const raw = localStorage.getItem(IPTV_UI_SESSION_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_UI_SESSION };
+    const parsed = JSON.parse(raw) as Partial<IptvUiSessionState>;
+    if (!parsed || typeof parsed !== 'object') return { ...DEFAULT_UI_SESSION };
+
+    const browseKind: IptvBrowseKind =
+      parsed.browseKind === 'live' || parsed.browseKind === 'series' || parsed.browseKind === 'vod'
+        ? parsed.browseKind
+        : 'vod';
+
+    const leftTab: IptvLeftDeckTab =
+      parsed.leftTab === 'hunter' || parsed.leftTab === 'favorites' || parsed.leftTab === 'pool'
+        ? parsed.leftTab
+        : 'pool';
+
+    const folderMap =
+      parsed.selectedFolderByContext && typeof parsed.selectedFolderByContext === 'object'
+        ? parsed.selectedFolderByContext
+        : {};
+
+    return {
+      selectedServerId:
+        typeof parsed.selectedServerId === 'string' ? parsed.selectedServerId : '',
+      selectedServerKey:
+        typeof parsed.selectedServerKey === 'string' ? parsed.selectedServerKey : '',
+      browseKind,
+      leftTab,
+      hideDeadServers: Boolean(parsed.hideDeadServers),
+      prioritizeTrFolders: Boolean(parsed.prioritizeTrFolders),
+      selectedFolderByContext: folderMap,
+    };
+  } catch {
+    return { ...DEFAULT_UI_SESSION };
+  }
+}
+
+export function saveIptvUiSession(patch: Partial<IptvUiSessionState>): IptvUiSessionState {
+  const current = loadIptvUiSession();
+  const mergedFolders = patch.selectedFolderByContext
+    ? { ...current.selectedFolderByContext, ...patch.selectedFolderByContext }
+    : current.selectedFolderByContext;
+
+  // Klasor haritasini 120 kayitla sinirla
+  const folderEntries = Object.entries(mergedFolders);
+  const trimmedFolders =
+    folderEntries.length > 120
+      ? Object.fromEntries(folderEntries.slice(folderEntries.length - 120))
+      : mergedFolders;
+
+  const next: IptvUiSessionState = {
+    ...current,
+    ...patch,
+    selectedFolderByContext: trimmedFolders,
+  };
+
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(IPTV_UI_SESSION_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return next;
+}
+
 const TR_FOLDER_REGEX =
   /(?:\bTR\b|TÜRK|TURK|DUBLAJ|YERL[İI]|ULUSAL|S[İI]NEMA\s*TV|BEIN|EXXEN|TABII|GAIN|BLU\s*TV)/i;
 
 export function isTurkishPriorityFolder(name: string): boolean {
   return TR_FOLDER_REGEX.test(name);
+}
+
+// Katalogda GIZLENMEZ; yalnizca kullanicinin kategori ayrimi oldugunu daha rahat gormesi icin
+// sahte baslik/ayrac kartlarini gorsel olarak isaretlemekte kullanilir.
+export function isFakeSeparatorItemTitle(rawName: string): boolean {
+  const s = rawName.trim();
+  if (!s) return false;
+  if (/[#*=_~•|]{3,}|-{4,}/.test(s)) return true;
+  if (
+    /^\s*(?:[-=*#~•|➤►★☆]+|\[\[|\(\(|<<)/.test(s) &&
+    /(?:[-=*#~•|◄★☆]+|\]\]|\)\)|>>)\s*$/.test(s)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export function sortIptvFoldersWithTrPriority(
@@ -136,7 +267,7 @@ export function buildIptvServerKey(entry: {
   if (entry.kind === 'm3u' && entry.m3uUrl) {
     return `m3u:${entry.m3uUrl.trim()}`;
   }
-  return `local:${entry.name || Date.now()}`;
+  return `local:${entry.name || 'dosya'}`;
 }
 
 export function buildXtreamM3uDownloadUrl(server: IptvServerEntry): string {
@@ -161,6 +292,52 @@ export function formatIptvExpiryDate(expAtMs: number | null | undefined): string
   }
 }
 
+export function isServerConfirmedLocked(health?: IptvServerHealth): boolean {
+  if (!health || !health.active || !health.streamProbed) return false;
+  return health.liveWorks !== true && health.vodWorks !== true;
+}
+
+export function isServerStreamVerifiedPlayable(health?: IptvServerHealth): boolean {
+  if (!health || !health.active) return false;
+  return health.liveWorks === true || health.vodWorks === true;
+}
+
+export function getServerStreamProbeBadge(health?: IptvServerHealth): {
+  label: string;
+  tone: 'emerald' | 'cyan' | 'purple' | 'rose';
+  tooltip?: string;
+} | null {
+  if (!health || !health.active || !health.streamProbed) return null;
+
+  const sampleHint = health.workingSampleName
+    ? `Ornek acilan yayin: ${health.workingSampleName}`
+    : undefined;
+
+  if (health.liveWorks === true && health.vodWorks === true) {
+    return { label: '✅ Canli + VOD Acik', tone: 'emerald', tooltip: sampleHint };
+  }
+  if (health.liveWorks === true && health.vodWorks === false) {
+    return { label: '📺 Sadece Canli Acik', tone: 'cyan', tooltip: sampleHint };
+  }
+  if (health.liveWorks === true) {
+    return { label: '✅ Canli Acik', tone: 'emerald', tooltip: sampleHint };
+  }
+  if (health.vodWorks === true && health.liveWorks === false) {
+    return { label: '🎬 Sadece VOD Acik', tone: 'purple', tooltip: sampleHint };
+  }
+  if (health.vodWorks === true) {
+    return { label: '✅ VOD Acik', tone: 'emerald', tooltip: sampleHint };
+  }
+
+  const totalTested = (health.liveTestedCount ?? 0) + (health.vodTestedCount ?? 0);
+  return {
+    label: `🔒 Yayin Kilitli (0/${totalTested || 5})`,
+    tone: 'rose',
+    tooltip:
+      'Katalog veritabani acik fakat farkli kategorilerden denenen yayinlarin hicbiri video verisi vermedi (ISP/MAC veya ASN kilidi).',
+  };
+}
+
 export function getServerCapacityBadge(health?: IptvServerHealth): {
   label: string;
   tone: 'emerald' | 'cyan' | 'amber' | 'rose' | 'zinc';
@@ -173,6 +350,9 @@ export function getServerCapacityBadge(health?: IptvServerHealth): {
       label: health.status === 'Expired' ? '🔴 Suresi Dolmus' : '🔴 Kapali',
       tone: 'rose',
     };
+  }
+  if (health.status === 'M3U') {
+    return { label: '🔗 Uzak M3U', tone: 'cyan' };
   }
   const active = health.activeCons;
   const max = Math.max(1, health.maxCons);
@@ -190,12 +370,25 @@ export function getServerCapacityBadge(health?: IptvServerHealth): {
 
 export function sortIptvServersByQuality(list: IptvServerEntry[]): IptvServerEntry[] {
   const rank = (s: IptvServerEntry): number => {
-    let score = s.pinned ? 10000 : 0;
-    if (s.kind === 'local-m3u') return score + 500;
-    if (!s.health) return score + 100;
-    if (!s.health.reachable || !s.health.active) return score - 500;
+    let score = s.pinned ? 20000 : 0;
+    if (s.kind === 'local-m3u') return score + 1800;
+    if (!s.health) return score + 200;
+    if (!s.health.reachable || !s.health.active) return score - 3000;
+
+    if (isServerConfirmedLocked(s.health)) {
+      return score - 900;
+    }
+
+    if (s.health.liveWorks === true && s.health.vodWorks === true) {
+      score += 4500;
+    } else if (s.health.liveWorks === true || s.health.vodWorks === true) {
+      score += 3200;
+    } else {
+      score += 1000;
+    }
+
     const freeSlots = Math.max(1, s.health.maxCons) - s.health.activeCons;
-    score += 1000 + Math.min(50, freeSlots) * 15 - Math.min(50, s.health.activeCons) * 5;
+    score += Math.min(50, freeSlots) * 15 - Math.min(50, s.health.activeCons) * 5;
     return score;
   };
   return [...list].sort((a, b) => rank(b) - rank(a));
@@ -211,15 +404,10 @@ export function loadSavedIptvServers(): IptvServerEntry[] {
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed
-      .filter(
-        (x): x is IptvServerEntry =>
-          Boolean(x && typeof x === 'object' && typeof (x as IptvServerEntry).id === 'string'),
-      )
-      .map((x) => {
-        // localM3uContent cok buyuk olabilecegi icin kalici depoda tutmayip bellekten okuruz
-        return x;
-      });
+    return parsed.filter(
+      (x): x is IptvServerEntry =>
+        Boolean(x && typeof x === 'object' && typeof (x as IptvServerEntry).id === 'string'),
+    );
   } catch {
     return [];
   }
@@ -369,7 +557,6 @@ export function parsePastedIptvInput(
   const trimmed = rawText.trim();
   if (!trimmed) return [];
 
-  // 1. Dogrudan #EXTM3U metni yapistirildiysa
   if (trimmed.startsWith('#EXTM3U') || trimmed.includes('#EXTINF:')) {
     return [
       {
@@ -400,7 +587,6 @@ export function parsePastedIptvInput(
     });
   };
 
-  // 2. Metin icindeki URL'leri ayikla (get.php -> Xtream, diger .m3u -> M3U)
   const urls = trimmed.match(/https?:\/\/[^\s"'<>]+/gi) || [];
   for (const rawU of urls) {
     const cleanU = rawU.replace(/[),;'"\]>]+$/, '');
@@ -439,7 +625,6 @@ export function parsePastedIptvInput(
     }
   }
 
-  // 3. Telegram / Forum tarzi Host + User + Pass satir bloklari
   const lines = trimmed
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -503,7 +688,6 @@ export function parsePastedIptvInput(
     }
   }
 
-  // 4. Hicbiri eslesmediyse ve tek bir gecerli HTTP/HTTPS URL ise ham M3U URL olarak kabul et
   if (found.length === 0) {
     const singleNormalized = normalizeUrl(trimmed.split(/\s+/)[0] || '');
     if (isValidUrl(singleNormalized)) {
@@ -526,12 +710,9 @@ export function parsePastedIptvInput(
 
 // -------------------------------------------------------------------------
 // Ham .M3U Icerigini Klasorlu (group-title) ve Tiklanabilir Kataloga Cevirici
+// (Sahte ayrac satirlari kullanici istegiyle GIZLENMEZ, oldugu yerde korunur!)
 // -------------------------------------------------------------------------
-export function parseRawM3uToFoldersAndItems(rawM3u: string): {
-  folders: IptvCategoryFolder[];
-  itemsByFolder: Record<string, IptvCatalogItem[]>;
-  allItems: IptvCatalogItem[];
-} {
+export function parseRawM3uToFoldersAndItems(rawM3u: string): ParsedRawM3uCatalog {
   const lines = rawM3u.split(/\r?\n/);
   const itemsByFolder: Record<string, IptvCatalogItem[]> = {};
   const allItems: IptvCatalogItem[] = [];
@@ -581,7 +762,6 @@ export function parseRawM3uToFoldersAndItems(rawM3u: string): {
     const title = pending?.name || `Kayit #${allItems.length + 1}`;
     const yearMatch = title.match(/\((\d{4})\)/);
 
-    // Orijinal URL'yi ASLA degistirme! Sadece Xtream deseni varsa diger formati 2. siraya yedek ekle:
     let fallbackSiblingUrl: string | undefined;
     if (!isVod) {
       try {
@@ -664,8 +844,72 @@ export function prepareIptvStreamUrlsForPlayer(
 
 export async function checkXtreamServerHealth(
   server: IptvServerEntry,
+  options?: { probeStreams?: boolean },
 ): Promise<IptvServerHealth> {
   const now = Date.now();
+  const shouldProbe = Boolean(options?.probeStreams);
+
+  if (server.kind === 'm3u' && server.m3uUrl) {
+    if (!shouldProbe) {
+      return (
+        server.health ?? {
+          checkedAt: now,
+          reachable: true,
+          active: true,
+          status: 'M3U',
+          activeCons: 0,
+          maxCons: 1,
+          expAtMs: null,
+        }
+      );
+    }
+
+    try {
+      const qs = new URLSearchParams({
+        action: 'probe_m3u',
+        url: server.m3uUrl,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
+      const data = (await res.json()) as {
+        reachable?: boolean;
+        active?: boolean;
+        status?: string;
+        streamProbed?: boolean;
+        liveWorks?: boolean | null;
+        vodWorks?: boolean | null;
+        liveTestedCount?: number;
+        vodTestedCount?: number;
+        workingSampleName?: string;
+      };
+      return {
+        checkedAt: now,
+        reachable: Boolean(data?.reachable),
+        active: Boolean(data?.active),
+        status: String(data?.status || 'M3U'),
+        activeCons: 0,
+        maxCons: 1,
+        expAtMs: null,
+        streamProbed: Boolean(data?.streamProbed),
+        liveWorks: typeof data?.liveWorks === 'boolean' ? data.liveWorks : null,
+        vodWorks: typeof data?.vodWorks === 'boolean' ? data.vodWorks : null,
+        liveTestedCount: Number(data?.liveTestedCount ?? 0),
+        vodTestedCount: Number(data?.vodTestedCount ?? 0),
+        workingSampleName:
+          typeof data?.workingSampleName === 'string' ? data.workingSampleName : '',
+      };
+    } catch {
+      return {
+        checkedAt: now,
+        reachable: false,
+        active: false,
+        status: 'Offline',
+        activeCons: 0,
+        maxCons: 1,
+        expAtMs: null,
+      };
+    }
+  }
+
   if (server.kind !== 'xtream' || !server.host || !server.username || !server.password) {
     return {
       checkedAt: now,
@@ -684,6 +928,7 @@ export async function checkXtreamServerHealth(
       host: server.host,
       username: server.username,
       password: server.password,
+      ...(shouldProbe ? { probe: '1' } : {}),
     });
     const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
     const data = (await res.json()) as {
@@ -694,7 +939,14 @@ export async function checkXtreamServerHealth(
       maxCons?: number;
       expAtMs?: number | null;
       isTrial?: boolean;
+      streamProbed?: boolean;
+      liveWorks?: boolean | null;
+      vodWorks?: boolean | null;
+      liveTestedCount?: number;
+      vodTestedCount?: number;
+      workingSampleName?: string;
     };
+
     return {
       checkedAt: now,
       reachable: Boolean(data?.reachable),
@@ -704,6 +956,30 @@ export async function checkXtreamServerHealth(
       maxCons: Number(data?.maxCons ?? 1),
       expAtMs: typeof data?.expAtMs === 'number' ? data.expAtMs : null,
       isTrial: Boolean(data?.isTrial),
+      streamProbed: shouldProbe
+        ? Boolean(data?.streamProbed)
+        : server.health?.streamProbed,
+      liveWorks: shouldProbe
+        ? typeof data?.liveWorks === 'boolean'
+          ? data.liveWorks
+          : null
+        : server.health?.liveWorks,
+      vodWorks: shouldProbe
+        ? typeof data?.vodWorks === 'boolean'
+          ? data.vodWorks
+          : null
+        : server.health?.vodWorks,
+      liveTestedCount: shouldProbe
+        ? Number(data?.liveTestedCount ?? 0)
+        : server.health?.liveTestedCount,
+      vodTestedCount: shouldProbe
+        ? Number(data?.vodTestedCount ?? 0)
+        : server.health?.vodTestedCount,
+      workingSampleName: shouldProbe
+        ? typeof data?.workingSampleName === 'string'
+          ? data.workingSampleName
+          : ''
+        : server.health?.workingSampleName,
     };
   } catch {
     return {

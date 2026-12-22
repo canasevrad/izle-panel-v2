@@ -16,10 +16,15 @@
  * 6. ?action=fetch_m3u&url=... -> Standart .m3u / .m3u8 listesini güvenli boyut sınırıyla (4.5 MB) çeker.
  */
 
+export const config = {
+  maxDuration: 60,
+};
+
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const IPTV_PLAYER_UA = 'IPTVSmartersPro';
+const VLC_PROBE_UA = 'VLC/3.0.20 LibVLC/3.0.20';
 
 const MAX_M3U_BYTES = 4500000;
 
@@ -468,6 +473,510 @@ async function fetchXtreamJson(host, username, password, extraParams = '', timeo
   }
 }
 
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// YALNIZCA arka plan yayin testi aday seciminde sahte baslik/ayrac satirlarini atlamak icin kullanilir.
+// Katalog listesinde (xtream_items / fetch_m3u) sahte ayraclar kullanici istegiyle %100 GORUNUR kalir!
+function isFakeSeparatorOrBannerTitle(rawName) {
+  const s = String(rawName || '').trim();
+  if (!s) return true;
+  if (/[#*=_~•|]{3,}|-{4,}/.test(s)) return true;
+  if (
+    /^\s*(?:[-=*#~•|➤►★☆]+|\[\[|\(\(|<<)/.test(s) &&
+    /(?:[-=*#~•|◄★☆]+|\]\]|\)\)|>>)\s*$/.test(s)
+  ) {
+    return true;
+  }
+  if (
+    /\b(B[İI]LG[İI]LEND[İI]RME|DUYURU|INFO\s*CHANNEL|ACCOUNT\s*EXPIR|SUBSCRIPTION\s*EXPIR|PANEL\s*INFO)\b/i.test(
+      s,
+    )
+  ) {
+    return true;
+  }
+  const alphaNum = s.replace(/[^a-zA-Z0-9\u00C0-\u024F\u0400-\u04FF\u0600-\u06FF]/g, '');
+  return alphaNum.length < 2;
+}
+
+function isInfoBannerCategoryName(rawCatName) {
+  const s = String(rawCatName || '').trim();
+  if (!s) return false;
+  return /^\s*[-=*#•|]*\s*(INFO|INFORMATION|DUYURU|B[İI]LG[İI]|WELCOME|EXPIR)\b/i.test(s);
+}
+
+// Dil veya kategori ayrimi yapmaksizin (yabanci, adult, spor, ulusal fark etmez)
+// listenin %10, %30, %50, %70, %90 noktalarindan daginik aday secer.
+function pickDispersedItems(list, maxCount = 5) {
+  if (!Array.isArray(list) || list.length === 0) return [];
+  if (list.length <= maxCount) return [...list];
+
+  const picked = [];
+  const usedIndices = new Set();
+  for (let k = 0; k < maxCount; k += 1) {
+    const idx = Math.min(
+      list.length - 1,
+      Math.floor(((k + 0.5) * list.length) / maxCount),
+    );
+    if (!usedIndices.has(idx)) {
+      usedIndices.add(idx);
+      picked.push(list[idx]);
+    }
+  }
+  return picked;
+}
+
+function hasValidVideoMediaSignature(buf, isLiveStream = false) {
+  if (!buf || buf.length < 188) return false;
+
+  // HTML / JSON / metin hata yanitlarini reddet
+  const headAscii = buf
+    .subarray(0, Math.min(96, buf.length))
+    .toString('utf-8')
+    .trimStart()
+    .toLowerCase();
+  if (
+    headAscii.startsWith('<!doctype') ||
+    headAscii.startsWith('<html') ||
+    headAscii.startsWith('<head') ||
+    headAscii.startsWith('<body') ||
+    headAscii.startsWith('{"') ||
+    headAscii.startsWith('error') ||
+    headAscii.startsWith('access denied') ||
+    headAscii.startsWith('forbidden') ||
+    headAscii.startsWith('unauthorized')
+  ) {
+    return false;
+  }
+
+  // 1. MPEG-TS senkron bayti (0x47 her 188 baytta bir)
+  const scanLimit = Math.min(buf.length - 188, 376);
+  for (let i = 0; i < scanLimit; i += 1) {
+    if (buf[i] === 0x47 && buf[i + 188] === 0x47) {
+      return true;
+    }
+  }
+
+  // 2. MP4 / MOV / fMP4 ('ftyp', 'moov', 'moof', 'mdat', 'free', 'wide', 'styp')
+  if (buf.length >= 12) {
+    const boxType = buf.subarray(4, 8).toString('ascii');
+    if (
+      boxType === 'ftyp' ||
+      boxType === 'moov' ||
+      boxType === 'moof' ||
+      boxType === 'mdat' ||
+      boxType === 'styp' ||
+      boxType === 'free' ||
+      boxType === 'wide'
+    ) {
+      return true;
+    }
+  }
+
+  // 3. MKV / WebM (EBML 0x1A 0x45 0xDF 0xA3)
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return true;
+  }
+
+  // 4. AVI ('RIFF') veya FLV ('FLV') veya MPEG-PS (0x00 0x00 0x01 0xBA)
+  if (
+    buf.length >= 4 &&
+    ((buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46) ||
+      (buf[0] === 0x46 && buf[1] === 0x4c && buf[2] === 0x56) ||
+      (buf[0] === 0x00 && buf[1] === 0x00 && buf[2] === 0x01 && buf[3] === 0xba))
+  ) {
+    return true;
+  }
+
+  // Canli TS/fMP4 veya buyuk VOD ikili akisinda en az 512 bayt ikili (null/yuksek bit) veri geldiyse kabul et
+  if (buf.length >= (isLiveStream ? 564 : 512)) {
+    let binaryByteCount = 0;
+    const checkLen = Math.min(buf.length, 512);
+    for (let i = 0; i < checkLen; i += 1) {
+      const b = buf[i];
+      if (b === 0 || b > 127) binaryByteCount += 1;
+    }
+    if (binaryByteCount >= 24) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = true) {
+  const tryOnce = async (ua) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let curUrl = targetUrl;
+
+    try {
+      for (let hop = 0; hop < 4; hop += 1) {
+        let parsed;
+        try {
+          parsed = new URL(curUrl);
+        } catch {
+          return { ok: false, status: 400 };
+        }
+        if (isPrivateHostname(parsed.hostname)) {
+          return { ok: false, status: 403 };
+        }
+
+        const headers = {
+          Accept: '*/*',
+          'User-Agent': ua,
+        };
+        if (useRange) {
+          headers.Range = 'bytes=0-16383';
+        }
+
+        const res = await fetch(curUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          headers,
+          signal: controller.signal,
+        });
+
+        if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
+          const nextUrl = new URL(res.headers.get('location').trim(), curUrl).href;
+          if (nextUrl && nextUrl !== curUrl) {
+            curUrl = nextUrl;
+            continue;
+          }
+        }
+
+        if (!res.ok && res.status !== 206) {
+          return { ok: false, status: res.status };
+        }
+
+        const cType = String(res.headers.get('content-type') || '').toLowerCase();
+        if (cType.includes('text/html') || cType.includes('application/json')) {
+          return { ok: false, status: 403 };
+        }
+
+        if (!res.body || typeof res.body.getReader !== 'function') {
+          const ab = await res.arrayBuffer();
+          return {
+            ok: true,
+            status: res.status,
+            finalUrl: curUrl,
+            contentType: cType,
+            buf: Buffer.from(ab.slice(0, 4096)),
+          };
+        }
+
+        const reader = res.body.getReader();
+        const chunks = [];
+        let total = 0;
+        try {
+          while (total < 4096) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            const take = Math.min(value.byteLength, 4096 - total);
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, take));
+            total += take;
+            if (total >= 1504) break;
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore
+          }
+          controller.abort();
+        }
+
+        return {
+          ok: true,
+          status: res.status,
+          finalUrl: curUrl,
+          contentType: cType,
+          buf: Buffer.concat(chunks, total),
+        };
+      }
+      return { ok: false, status: 508 };
+    } catch {
+      return { ok: false, status: 504 };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const first = await tryOnce(USER_AGENT);
+  if (first.ok) return first;
+  if (first.status === 401 || first.status === 403 || first.status === 405) {
+    return tryOnce(VLC_PROBE_UA);
+  }
+  return first;
+}
+
+function pickFirstNonCommentUriFromM3u8(m3u8Text, baseUrl) {
+  const lines = String(m3u8Text || '').split(/\r?\n/);
+  let isMasterVariant = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.startsWith('#EXT-X-STREAM-INF')) {
+      isMasterVariant = true;
+      continue;
+    }
+    if (t.startsWith('#')) continue;
+    try {
+      return { uri: new URL(t, baseUrl).href, isMasterVariant };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+async function verifyLiveCandidatePlayable(candidate, timeoutMs = 2300) {
+  // 1. Varsa dogrudan MPEG-TS (.ts) adresini dene (tek-soket, en hizli dogrulama)
+  if (candidate.tsUrl) {
+    const tsAttempt = await fetchInitialStreamBytes(candidate.tsUrl, timeoutMs, false);
+    if (tsAttempt.ok && tsAttempt.buf && tsAttempt.buf.length > 0) {
+      const asText = tsAttempt.buf.subarray(0, 64).toString('utf-8').trimStart();
+      if (asText.startsWith('#EXTM3U')) {
+        const fullTxt = tsAttempt.buf.toString('utf-8');
+        const nextPick = pickFirstNonCommentUriFromM3u8(fullTxt, tsAttempt.finalUrl);
+        if (nextPick?.uri) {
+          const segRes = await fetchInitialStreamBytes(nextPick.uri, 1800, true);
+          if (segRes.ok && hasValidVideoMediaSignature(segRes.buf, true)) return true;
+        }
+      } else if (hasValidVideoMediaSignature(tsAttempt.buf, true)) {
+        return true;
+      }
+    }
+  }
+
+  // 2. HLS (.m3u8) adresini ve icindeki ilk gercek medya parcasini dogrula
+  if (candidate.m3u8Url) {
+    const plRes = await fetchTextWithLimit(candidate.m3u8Url, 96000, timeoutMs, USER_AGENT);
+    const effectivePl =
+      plRes.ok && plRes.text.includes('#EXTM3U')
+        ? plRes
+        : await fetchTextWithLimit(candidate.m3u8Url, 96000, 1800, VLC_PROBE_UA);
+
+    if (effectivePl.ok && effectivePl.text.includes('#EXTM3U')) {
+      let firstPick = pickFirstNonCommentUriFromM3u8(effectivePl.text, candidate.m3u8Url);
+      if (firstPick?.uri && firstPick.isMasterVariant) {
+        const subPl = await fetchTextWithLimit(firstPick.uri, 96000, 1800, USER_AGENT);
+        if (subPl.ok && subPl.text.includes('#EXTM3U')) {
+          firstPick = pickFirstNonCommentUriFromM3u8(subPl.text, firstPick.uri);
+        }
+      }
+      if (firstPick?.uri) {
+        const segRes = await fetchInitialStreamBytes(firstPick.uri, 1900, true);
+        if (segRes.ok && hasValidVideoMediaSignature(segRes.buf, true)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+async function verifyVodCandidatePlayable(candidate, timeoutMs = 2300) {
+  if (!candidate.vodUrl) return false;
+  const vodRes = await fetchInitialStreamBytes(candidate.vodUrl, timeoutMs, true);
+  if (!vodRes.ok || !vodRes.buf) return false;
+  return hasValidVideoMediaSignature(vodRes.buf, false);
+}
+
+async function runSequentialMultiCandidateProbe(liveCandidates, vodCandidates, totalBudgetMs = 9200) {
+  const deadline = Date.now() + totalBudgetMs;
+
+  let liveTestedCount = 0;
+  let liveWorks = liveCandidates.length > 0 ? false : null;
+  let workingLiveSample = '';
+
+  for (let i = 0; i < liveCandidates.length; i += 1) {
+    if (Date.now() > deadline - 1000) break;
+    const cand = liveCandidates[i];
+    liveTestedCount += 1;
+    const ok = await verifyLiveCandidatePlayable(cand, 2100);
+    if (ok) {
+      liveWorks = true;
+      workingLiveSample = cand.name || '';
+      await sleepMs(65);
+      break;
+    }
+    await sleepMs(65);
+  }
+
+  let vodTestedCount = 0;
+  let vodWorks = vodCandidates.length > 0 ? false : null;
+  let workingVodSample = '';
+
+  for (let i = 0; i < vodCandidates.length; i += 1) {
+    if (Date.now() > deadline - 700) break;
+    const cand = vodCandidates[i];
+    vodTestedCount += 1;
+    const ok = await verifyVodCandidatePlayable(cand, 2100);
+    if (ok) {
+      vodWorks = true;
+      workingVodSample = cand.name || '';
+      await sleepMs(65);
+      break;
+    }
+    await sleepMs(65);
+  }
+
+  return {
+    streamProbed: liveTestedCount + vodTestedCount > 0,
+    liveWorks,
+    vodWorks,
+    liveTestedCount,
+    vodTestedCount,
+    workingSampleName: workingLiveSample || workingVodSample || '',
+  };
+}
+
+async function collectXtreamDispersedProbeCandidates(cleanHost, username, password) {
+  const [liveCatsRes, vodCatsRes] = await Promise.all([
+    fetchXtreamJson(cleanHost, username, password, 'action=get_live_categories', 3400),
+    fetchXtreamJson(cleanHost, username, password, 'action=get_vod_categories', 3400),
+  ]);
+
+  const liveCats = Array.isArray(liveCatsRes.data)
+    ? liveCatsRes.data.filter(
+        (c) => c?.category_id && !isInfoBannerCategoryName(c?.category_name),
+      )
+    : [];
+  const vodCats = Array.isArray(vodCatsRes.data)
+    ? vodCatsRes.data.filter(
+        (c) => c?.category_id && !isInfoBannerCategoryName(c?.category_name),
+      )
+    : [];
+
+  const pickedLiveCats = pickDispersedItems(liveCats, 5);
+  const pickedVodCats = pickDispersedItems(vodCats, 5);
+
+  const [liveLists, vodLists] = await Promise.all([
+    Promise.all(
+      pickedLiveCats.map((cat) =>
+        fetchXtreamJson(
+          cleanHost,
+          username,
+          password,
+          `action=get_live_streams&category_id=${encodeURIComponent(String(cat.category_id))}`,
+          3200,
+        ),
+      ),
+    ),
+    Promise.all(
+      pickedVodCats.map((cat) =>
+        fetchXtreamJson(
+          cleanHost,
+          username,
+          password,
+          `action=get_vod_streams&category_id=${encodeURIComponent(String(cat.category_id))}`,
+          3200,
+        ),
+      ),
+    ),
+  ]);
+
+  const liveCandidates = [];
+  const seenLiveIds = new Set();
+
+  // Her daginik kategorinin ortasindan sahte ayrac olmayan gercek yayin sec (dil/ulke/adult ayrimi yok!)
+  const validLivePools = liveLists
+    .map((r) =>
+      Array.isArray(r.data)
+        ? r.data.filter((s) => s?.stream_id && !isFakeSeparatorOrBannerTitle(s?.name))
+        : [],
+    )
+    .filter((arr) => arr.length > 0);
+
+  for (const pool of validLivePools) {
+    const mid = pool[Math.floor(pool.length * 0.5)];
+    const sid = String(mid.stream_id).trim();
+    if (sid && !seenLiveIds.has(sid)) {
+      seenLiveIds.add(sid);
+      liveCandidates.push({
+        name: String(mid.name || 'Canli').trim(),
+        tsUrl: `${cleanHost}/live/${encodeURIComponent(username)}/${encodeURIComponent(
+          password,
+        )}/${sid}.ts`,
+        m3u8Url: `${cleanHost}/live/${encodeURIComponent(username)}/${encodeURIComponent(
+          password,
+        )}/${sid}.m3u8`,
+      });
+    }
+    if (liveCandidates.length >= 5) break;
+  }
+
+  // Kategori sayisi 5'ten azsa mevcut havuzlarin farkli noktalarindan 5'e tamamla
+  if (liveCandidates.length < 5 && validLivePools.length > 0) {
+    const flatLive = validLivePools.flat();
+    for (const extra of pickDispersedItems(flatLive, 8)) {
+      if (liveCandidates.length >= 5) break;
+      const sid = String(extra.stream_id).trim();
+      if (sid && !seenLiveIds.has(sid)) {
+        seenLiveIds.add(sid);
+        liveCandidates.push({
+          name: String(extra.name || 'Canli').trim(),
+          tsUrl: `${cleanHost}/live/${encodeURIComponent(username)}/${encodeURIComponent(
+            password,
+          )}/${sid}.ts`,
+          m3u8Url: `${cleanHost}/live/${encodeURIComponent(username)}/${encodeURIComponent(
+            password,
+          )}/${sid}.m3u8`,
+        });
+      }
+    }
+  }
+
+  const vodCandidates = [];
+  const seenVodIds = new Set();
+
+  const validVodPools = vodLists
+    .map((r) =>
+      Array.isArray(r.data)
+        ? r.data.filter(
+            (s) => s?.stream_id && !isFakeSeparatorOrBannerTitle(s?.name || s?.title),
+          )
+        : [],
+    )
+    .filter((arr) => arr.length > 0);
+
+  const pushVodItem = (rawVod) => {
+    const sid = String(rawVod.stream_id).trim();
+    if (!sid || seenVodIds.has(sid)) return;
+    seenVodIds.add(sid);
+    const ext =
+      String(rawVod.container_extension || 'mp4')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '') || 'mp4';
+    vodCandidates.push({
+      name: String(rawVod.name || rawVod.title || 'VOD').trim(),
+      vodUrl: `${cleanHost}/movie/${encodeURIComponent(username)}/${encodeURIComponent(
+        password,
+      )}/${sid}.${ext}`,
+    });
+  };
+
+  for (const pool of validVodPools) {
+    pushVodItem(pool[Math.floor(pool.length * 0.5)]);
+    if (vodCandidates.length >= 5) break;
+  }
+
+  if (vodCandidates.length < 5 && validVodPools.length > 0) {
+    const flatVod = validVodPools.flat();
+    for (const extra of pickDispersedItems(flatVod, 8)) {
+      if (vodCandidates.length >= 5) break;
+      pushVodItem(extra);
+    }
+  }
+
+  return { liveCandidates, vodCandidates };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -535,13 +1044,14 @@ export default async function handler(req, res) {
     });
   }
 
-  // 2. Xtream Sunucu Canlilik, Bos Kapasite ve Bitis Tarihi Kontrolu
+  // 2. Xtream Sunucu Canlilik, Kapasite + Istege Bagli 5-Adayli Gercek Yayin Dogrulamasi (&probe=1)
   if (action === 'check_xtream') {
     const host = firstParam(req.query?.host);
     const username = firstParam(req.query?.username);
     const password = firstParam(req.query?.password);
+    const shouldProbeStreams = firstParam(req.query?.probe) === '1';
 
-    const apiRes = await fetchXtreamJson(host, username, password, '', 5800);
+    const apiRes = await fetchXtreamJson(host, username, password, '', 5500);
     if (!apiRes.ok || !apiRes.data || typeof apiRes.data !== 'object') {
       return res.status(200).json({
         ok: true,
@@ -553,7 +1063,8 @@ export default async function handler(req, res) {
     }
 
     const uInfo = apiRes.data.user_info || {};
-    const auth = Number(uInfo.auth || 0) === 1 || String(uInfo.status || '').toLowerCase() === 'active';
+    const auth =
+      Number(uInfo.auth || 0) === 1 || String(uInfo.status || '').toLowerCase() === 'active';
     const rawStatus = String(uInfo.status || (auth ? 'Active' : 'Invalid'));
     const isActive = auth && rawStatus.toLowerCase() === 'active';
     const activeCons = Number.parseInt(String(uInfo.active_cons ?? '0'), 10) || 0;
@@ -561,18 +1072,122 @@ export default async function handler(req, res) {
     const expRaw = uInfo.exp_date ? Number.parseInt(String(uInfo.exp_date), 10) : 0;
     const expAtMs = expRaw > 100000000 ? expRaw * 1000 : null;
     const isExpiredByTime = expAtMs !== null && expAtMs < Date.now();
+    const accountActive = isActive && !isExpiredByTime;
+
+    let probeSummary = null;
+    if (accountActive && shouldProbeStreams && apiRes.cleanHost) {
+      const { liveCandidates, vodCandidates } = await collectXtreamDispersedProbeCandidates(
+        apiRes.cleanHost,
+        username,
+        password,
+      );
+      probeSummary = await runSequentialMultiCandidateProbe(
+        liveCandidates,
+        vodCandidates,
+        9200,
+      );
+    }
 
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
       ok: true,
       reachable: true,
-      active: isActive && !isExpiredByTime,
+      active: accountActive,
       status: isExpiredByTime ? 'Expired' : rawStatus,
       activeCons,
       maxCons,
       expAtMs,
       isTrial: String(uInfo.is_trial || '0') === '1',
       serverName: String(apiRes.data?.server_info?.server_protocol || ''),
+      ...(probeSummary || {}),
+    });
+  }
+
+  // 2b. Uzak .M3U Listesi 5-Adayli Gercek Yayin Dogrulamasi (?action=probe_m3u&url=...)
+  if (action === 'probe_m3u') {
+    const rawUrl = firstParam(req.query?.url);
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return res.status(400).json({ ok: false, error: 'Gecerli M3U URL gerekli.' });
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (isPrivateHostname(parsed.hostname)) {
+        return res.status(400).json({ ok: false, error: 'Yerel ag desteklenmez.' });
+      }
+    } catch {
+      return res.status(400).json({ ok: false, error: 'Gecersiz M3U URL.' });
+    }
+
+    const fetched = await fetchTextWithLimit(rawUrl, 2400000, 6000, IPTV_PLAYER_UA);
+    if (!fetched.ok || !fetched.text) {
+      return res.status(200).json({
+        ok: true,
+        reachable: false,
+        active: false,
+        status: 'Offline',
+      });
+    }
+
+    const lines = fetched.text.split(/\r?\n/);
+    const livePool = [];
+    const vodPool = [];
+    let pendingTitle = '';
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const t = lines[i].trim();
+      if (!t) continue;
+      if (t.startsWith('#EXTINF:')) {
+        const cIdx = t.lastIndexOf(',');
+        pendingTitle = cIdx >= 0 ? t.slice(cIdx + 1).trim() : '';
+        continue;
+      }
+      if (t.startsWith('#')) continue;
+      if (!/^https?:\/\//i.test(t)) {
+        pendingTitle = '';
+        continue;
+      }
+      if (isFakeSeparatorOrBannerTitle(pendingTitle)) {
+        pendingTitle = '';
+        continue;
+      }
+
+      const cleanP = t.split('?')[0].toLowerCase();
+      const isVod =
+        /\.(mp4|mkv|avi|mov|m4v|webm)$/.test(cleanP) ||
+        cleanP.includes('/movie/') ||
+        cleanP.includes('/series/');
+
+      if (isVod) {
+        vodPool.push({ name: pendingTitle || 'VOD', vodUrl: t });
+      } else {
+        const isTs = cleanP.endsWith('.ts') || /[?&](output|type)=ts/i.test(t);
+        livePool.push({
+          name: pendingTitle || 'Canli',
+          ...(isTs ? { tsUrl: t } : { m3u8Url: t }),
+        });
+      }
+      pendingTitle = '';
+      if (livePool.length + vodPool.length >= 2500) break;
+    }
+
+    const liveCandidates = pickDispersedItems(livePool, 5);
+    const vodCandidates = pickDispersedItems(vodPool, 5);
+    const probeSummary = await runSequentialMultiCandidateProbe(
+      liveCandidates,
+      vodCandidates,
+      8500,
+    );
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      reachable: true,
+      active: livePool.length + vodPool.length > 0,
+      status: livePool.length + vodPool.length > 0 ? 'M3U' : 'Empty',
+      activeCons: 0,
+      maxCons: 1,
+      expAtMs: null,
+      ...probeSummary,
     });
   }
 
