@@ -57,6 +57,8 @@ export type AccessLogRecord = {
 
 export type SourceHealthStatus = 'unknown' | 'ok' | 'failed';
 
+export type QualitySortMode = 'off' | 'fps_first' | 'resolution_first';
+
 export type SourceHealthRecord = {
   status: SourceHealthStatus;
   checkedAt: number;
@@ -66,6 +68,7 @@ export type SourceHealthRecord = {
   bestFps?: number | null;
   bestResolution?: string;
   bestVariantIndex?: number;
+  bestResVariantIndex?: number;
   variantFps?: Record<number, number | null>;
   variantResolutions?: Record<number, string>;
 };

@@ -71,7 +71,7 @@ import {
   type CinemaWatchProgress,
 } from './utils/cinemaHelpers';
 import { loadFavoriteIds, normalizeSearchText, saveFavoriteIds } from './utils/favorites';
-import { isHighFpsValue } from './utils/fpsProbeHelpers';
+import { isHighFpsValue, parseResolutionMetrics } from './utils/fpsProbeHelpers';
 import {
   isHuhuPlayUrl,
   parseWorkerBackedHuhuUrl,
@@ -508,8 +508,8 @@ export default function App() {
     isHealthScanRunning,
     autoHealthCheckEnabled,
     setAutoHealthCheckEnabled,
-    fpsPrioritySortEnabled,
-    setFpsPrioritySortEnabled,
+    qualitySortMode,
+    setQualitySortMode,
     healthScanMessage,
     runSourceHealthScan,
     reportLivePlaybackTelemetry,
@@ -523,7 +523,7 @@ export default function App() {
   });
 
   const visibleSources = useMemo(() => {
-    if (!fpsPrioritySortEnabled || isChannelManageMode) {
+    if (qualitySortMode === 'off' || isChannelManageMode) {
       return baseFilteredSources;
     }
 
@@ -532,33 +532,67 @@ export default function App() {
       orderMap.set(item.id, idx);
     });
 
-    const getSortTier = (item: StreamSource): { tier: number; fps: number } => {
-      if (!item.enabled) return { tier: -1, fps: 0 };
+    const getQualityRank = (
+      item: StreamSource,
+    ): {
+      group: number;
+      resTier: number;
+      pixels: number;
+      fps: number;
+      highFps: number;
+    } => {
+      if (!item.enabled) {
+        return { group: -1, resTier: 0, pixels: 0, fps: 0, highFps: 0 };
+      }
       const rec = sourceHealthById[item.id];
-      if (rec && isHighFpsValue(rec.bestFps)) {
-        return { tier: 3, fps: rec.bestFps ?? 50 };
+      if (!rec) {
+        return { group: 1, resTier: 0, pixels: 0, fps: 0, highFps: 0 };
       }
-      if (rec?.status === 'failed') {
-        return { tier: 0, fps: 0 };
+      if (rec.status === 'failed') {
+        return { group: 0, resTier: 0, pixels: 0, fps: 0, highFps: 0 };
       }
-      if (typeof rec?.bestFps === 'number') {
-        return { tier: 1, fps: rec.bestFps };
+
+      const resInfo = parseResolutionMetrics(rec.bestResolution);
+      const fps = typeof rec.bestFps === 'number' ? rec.bestFps : 0;
+      const highFps = isHighFpsValue(rec.bestFps) ? 1 : 0;
+      const hasMeasurement = resInfo.pixels > 0 || fps > 0;
+
+      if (!hasMeasurement) {
+        return { group: 1, resTier: 0, pixels: 0, fps: 0, highFps: 0 };
       }
-      return { tier: 2, fps: 0 };
+
+      if (qualitySortMode === 'resolution_first') {
+        // Saf Yuksek Cozunurluk Modu: 4K -> 2K -> 1080p -> 720p -> SD -> Olculmemis -> Hatali
+        const group = resInfo.pixels > 0 ? 3 : 2;
+        return { group, resTier: resInfo.tierRank, pixels: resInfo.pixels, fps, highFps };
+      }
+
+      // fps_first ("⚡ 50FPS+Çöz.") Modu:
+      // 1) 50/60 FPS kanallar (kendi icinde 4K -> 1080p -> 720p sirali)
+      // 2) 50 FPS cikmazsa bile tum olculmus kanallar en yuksek cozunurlukten dusuge (4K -> 1080p -> 720p -> SD)!
+      const group = highFps ? 4 : 3;
+      return { group, resTier: resInfo.tierRank, pixels: resInfo.pixels, fps, highFps };
     };
 
     return [...baseFilteredSources].sort((a, b) => {
-      const rankA = getSortTier(a);
-      const rankB = getSortTier(b);
-      if (rankB.tier !== rankA.tier) {
-        return rankB.tier - rankA.tier;
+      const rA = getQualityRank(a);
+      const rB = getQualityRank(b);
+      if (rB.group !== rA.group) return rB.group - rA.group;
+
+      if (qualitySortMode === 'resolution_first') {
+        if (rB.resTier !== rA.resTier) return rB.resTier - rA.resTier;
+        if (rB.pixels !== rA.pixels) return rB.pixels - rA.pixels;
+        if (rB.highFps !== rA.highFps) return rB.highFps - rA.highFps;
+        if (rB.fps !== rA.fps) return rB.fps - rA.fps;
+      } else {
+        if (rB.resTier !== rA.resTier) return rB.resTier - rA.resTier;
+        if (rB.pixels !== rA.pixels) return rB.pixels - rA.pixels;
+        if (rB.fps !== rA.fps) return rB.fps - rA.fps;
       }
-      if (rankB.fps !== rankA.fps) {
-        return rankB.fps - rankA.fps;
-      }
+
       return (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0);
     });
-  }, [baseFilteredSources, fpsPrioritySortEnabled, isChannelManageMode, sourceHealthById]);
+  }, [baseFilteredSources, isChannelManageMode, qualitySortMode, sourceHealthById]);
 
   const enabledVisibleSources = useMemo(
     () => visibleSources.filter((source) => source.enabled),
@@ -826,17 +860,37 @@ export default function App() {
       const rec = sourceHealthById[sourceId];
       if (!rec) return 0;
 
+      const primaryFps = rec.variantFps?.[0] ?? null;
+      const primaryPixels = parseResolutionMetrics(rec.variantResolutions?.[0]).pixels;
+
+      if (qualitySortMode === 'resolution_first') {
+        const resIdx = rec.bestResVariantIndex ?? 0;
+        const bestResPixels = parseResolutionMetrics(rec.variantResolutions?.[resIdx]).pixels;
+        if (resIdx > 0 && resIdx < urlCount && bestResPixels > primaryPixels) {
+          return resIdx;
+        }
+      }
+
       const bestIdx = rec.bestVariantIndex ?? 0;
-      if (bestIdx > 0 && bestIdx < urlCount && isHighFpsValue(rec.bestFps)) {
-        const primaryFps = rec.variantFps?.[0];
-        if (!(typeof primaryFps === 'number' && primaryFps >= (rec.bestFps ?? 50))) {
+      if (bestIdx > 0 && bestIdx < urlCount) {
+        const candidateFps = rec.variantFps?.[bestIdx] ?? null;
+        const candidatePixels = parseResolutionMetrics(rec.variantResolutions?.[bestIdx]).pixels;
+
+        if (
+          isHighFpsValue(candidateFps) &&
+          !(typeof primaryFps === 'number' && primaryFps >= (candidateFps ?? 50))
+        ) {
+          return bestIdx;
+        }
+
+        if (!isHighFpsValue(primaryFps) && candidatePixels > primaryPixels) {
           return bestIdx;
         }
       }
 
       return 0;
     },
-    [accessibleSources, sourceHealthById],
+    [accessibleSources, qualitySortMode, sourceHealthById],
   );
 
   const selectSourceBase = useCallback(
@@ -2796,8 +2850,8 @@ export default function App() {
                 sourceHealthById={sourceHealthById}
                 healthSummary={healthSummary}
                 scanningSourceId={scanningSourceId}
-                fpsPrioritySortEnabled={fpsPrioritySortEnabled}
-                onToggleFpsPrioritySort={() => setFpsPrioritySortEnabled((prev) => !prev)}
+                qualitySortMode={qualitySortMode}
+                onChangeQualitySortMode={setQualitySortMode}
                 autoHealthCheckEnabled={autoHealthCheckEnabled}
                 onToggleAutoHealthCheck={() => setAutoHealthCheckEnabled((prev) => !prev)}
                 isHealthScanRunning={isHealthScanRunning}

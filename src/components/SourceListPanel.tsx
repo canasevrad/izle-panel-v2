@@ -1,6 +1,8 @@
 import { DragEvent, useEffect, useMemo, useRef, useState } from 'react';
+import type { SourceQualityHealthSummary } from '../hooks/useSourceHealthScanner';
 import type {
   CategoryFilter,
+  QualitySortMode,
   SourceCategory,
   SourceHealthRecord,
   SourceStatusFilter,
@@ -8,7 +10,7 @@ import type {
   StreamSource,
   TvFocusArea,
 } from '../types/stream';
-import { isHighFpsValue } from '../utils/fpsProbeHelpers';
+import { isHighFpsValue, parseResolutionMetrics } from '../utils/fpsProbeHelpers';
 import { sourceHasHuhuFixedUrl } from '../utils/huhuHelpers';
 import {
   categoryLabel,
@@ -48,10 +50,10 @@ type SourceListPanelProps = {
   isManageMode: boolean;
   onToggleManageMode: () => void;
   sourceHealthById: Record<string, SourceHealthRecord>;
-  healthSummary: { ok: number; failed: number; highFps: number; measured: number };
+  healthSummary: SourceQualityHealthSummary;
   scanningSourceId: string;
-  fpsPrioritySortEnabled: boolean;
-  onToggleFpsPrioritySort: () => void;
+  qualitySortMode: QualitySortMode;
+  onChangeQualitySortMode: (mode: QualitySortMode) => void;
   autoHealthCheckEnabled: boolean;
   onToggleAutoHealthCheck: () => void;
   isHealthScanRunning: boolean;
@@ -111,8 +113,8 @@ export function SourceListPanel({
   sourceHealthById,
   healthSummary,
   scanningSourceId,
-  fpsPrioritySortEnabled,
-  onToggleFpsPrioritySort,
+  qualitySortMode,
+  onChangeQualitySortMode,
   autoHealthCheckEnabled,
   onToggleAutoHealthCheck,
   isHealthScanRunning,
@@ -416,54 +418,129 @@ export function SourceListPanel({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-zinc-800/90 bg-zinc-950/80 px-2 py-1.5 text-[11px]">
-            <button
-              type="button"
-              onClick={onToggleFpsPrioritySort}
-              className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-semibold transition ${
-                isManageMode
-                  ? 'border-zinc-700 bg-zinc-900 text-zinc-400'
-                  : fpsPrioritySortEnabled
-                  ? 'border-emerald-400/75 bg-emerald-500/15 text-emerald-100 hover:border-emerald-300'
-                  : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:text-white'
-              }`}
-              title="Acikken arka planda 50/60 FPS olarak olculen kanallari otomatik olarak listenin en ustune tasir ve 50+ FPS yedek linki onceliklendirir"
-            >
-              <span>⚡ 50+ FPS Ustte</span>
-              {!isManageMode && fpsPrioritySortEnabled && healthSummary.highFps > 0 && (
-                <span className="rounded bg-emerald-400/25 px-1 text-[10px] text-emerald-100">
-                  {healthSummary.highFps}
-                </span>
-              )}
-              {isManageMode && (
-                <span className="text-[10px] font-normal text-amber-300">(Sabit)</span>
-              )}
-            </button>
+          <div className="space-y-1.5 rounded-lg border border-zinc-800/90 bg-zinc-950/80 px-2 py-1.5 text-[11px]">
+            <div className="flex flex-wrap items-center justify-between gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeQualitySortMode(qualitySortMode === 'fps_first' ? 'off' : 'fps_first')
+                  }
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                    isManageMode
+                      ? 'border-zinc-800 bg-zinc-900 text-zinc-500'
+                      : qualitySortMode === 'fps_first'
+                      ? 'border-emerald-400/80 bg-emerald-500/15 text-emerald-100 hover:border-emerald-300'
+                      : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:text-white'
+                  }`}
+                  title="50/60 FPS kanallari en uste tasir; 50 FPS cikmazsa bile kanallari otomatik olarak en yuksek cozunurlukten dusuge (4K -> 1080p -> 720p -> SD) siralar"
+                >
+                  <span>⚡ 50FPS+Çöz.</span>
+                  {!isManageMode && qualitySortMode === 'fps_first' && healthSummary.highFps > 0 && (
+                    <span className="rounded bg-emerald-400/25 px-1 text-[10px] text-emerald-100">
+                      {healthSummary.highFps}
+                    </span>
+                  )}
+                </button>
 
-            <div className="flex items-center gap-1">
-              <button
-                type="button"
-                onClick={onToggleAutoHealthCheck}
-                className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
-                  autoHealthCheckEnabled
-                    ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400'
-                    : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
-                }`}
-                title="Secili kategoriyi arka planda 3.5 dakikada bir otomatik FPS taramasindan gecirir"
-              >
-                Oto: {autoHealthCheckEnabled ? 'Acik' : 'Kapali'}
-              </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    onChangeQualitySortMode(
+                      qualitySortMode === 'resolution_first' ? 'off' : 'resolution_first',
+                    )
+                  }
+                  className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10.5px] font-semibold transition ${
+                    isManageMode
+                      ? 'border-zinc-800 bg-zinc-900 text-zinc-500'
+                      : qualitySortMode === 'resolution_first'
+                      ? 'border-cyan-400/80 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300'
+                      : 'border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-500 hover:text-white'
+                  }`}
+                  title="FPS fark etmeksizin en yuksek cozunurluklu kanallari (4K -> 1080p -> 720p -> SD) en uste siralar; ayni cozunurlukte 50+ FPS olanlara oncelik verir"
+                >
+                  <span>📺 Çözünürlük</span>
+                  {!isManageMode &&
+                    qualitySortMode === 'resolution_first' &&
+                    healthSummary.uhdCount + healthSummary.fhd1080Count > 0 && (
+                      <span className="rounded bg-cyan-400/25 px-1 text-[10px] text-cyan-100">
+                        {healthSummary.uhdCount + healthSummary.fhd1080Count}
+                      </span>
+                    )}
+                </button>
 
-              <button
-                type="button"
-                onClick={onRunFpsScan}
-                disabled={isHealthScanRunning}
-                className="rounded-md border border-cyan-500/50 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:opacity-55"
-                title="Bu kategorideki kanallarin canli FPS degerlerini simdi tara (acik kanal kesilmez)"
-              >
-                {isHealthScanRunning ? 'Taraniyor...' : '↻ FPS Tara'}
-              </button>
+                {isManageMode && qualitySortMode !== 'off' && (
+                  <span className="text-[10px] text-amber-300">(Sabit)</span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={onToggleAutoHealthCheck}
+                  className={`rounded-md border px-1.5 py-0.5 text-[10px] font-medium transition ${
+                    autoHealthCheckEnabled
+                      ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200 hover:border-cyan-400'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:border-zinc-600'
+                  }`}
+                  title="Secili kategoriyi arka planda 3.5 dakikada bir otomatik Cozunurluk ve FPS taramasindan gecirir"
+                >
+                  Oto: {autoHealthCheckEnabled ? 'Acik' : 'Kapali'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onRunFpsScan}
+                  disabled={isHealthScanRunning}
+                  className="rounded-md border border-cyan-500/50 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-100 transition hover:border-cyan-400 hover:bg-cyan-500/20 disabled:opacity-55"
+                  title="Bu kategorideki kanallarin canli Cozunurluk (4K/1080p/720p) ve FPS degerlerini simdi tara (acik kanal kesilmez)"
+                >
+                  {isHealthScanRunning ? 'Taraniyor...' : '↻ Kalite Tara'}
+                </button>
+              </div>
             </div>
+
+            {healthSummary.measured > 0 && (
+              <div className="flex flex-wrap items-center gap-1 border-t border-zinc-800/80 pt-1.5 text-[10px]">
+                {healthSummary.uhdCount > 0 && (
+                  <span className="rounded border border-purple-400/55 bg-purple-500/15 px-1.5 py-0.5 font-bold text-purple-200">
+                    4K/2K: {healthSummary.uhdCount}
+                  </span>
+                )}
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-semibold ${
+                    healthSummary.fhd1080Count > 0
+                      ? 'border-cyan-400/55 bg-cyan-500/15 text-cyan-100'
+                      : 'border-zinc-800 bg-zinc-900/80 text-zinc-500'
+                  }`}
+                >
+                  1080p: {healthSummary.fhd1080Count}
+                </span>
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-semibold ${
+                    healthSummary.hd720Count > 0
+                      ? 'border-sky-400/45 bg-sky-500/15 text-sky-100'
+                      : 'border-zinc-800 bg-zinc-900/80 text-zinc-500'
+                  }`}
+                >
+                  720p: {healthSummary.hd720Count}
+                </span>
+                {healthSummary.sdCount > 0 && (
+                  <span className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
+                    SD: {healthSummary.sdCount}
+                  </span>
+                )}
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-semibold ${
+                    healthSummary.highFps > 0
+                      ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-100'
+                      : 'border-zinc-800 bg-zinc-900/80 text-zinc-500'
+                  }`}
+                >
+                  50+ FPS: {healthSummary.highFps}
+                </span>
+              </div>
+            )}
           </div>
 
           {!isManageMode && healthScanMessage && (
@@ -522,7 +599,7 @@ export function SourceListPanel({
                   Oto Tarama: {autoHealthCheckEnabled ? 'Acik' : 'Kapali'}
                 </button>
                 <span className="ml-auto text-[11px] text-zinc-400">
-                  {healthSummary.highFps} adet 50+ FPS • {healthSummary.ok} iyi • {healthSummary.failed} hata
+                  1080p+: {healthSummary.uhdCount + healthSummary.fhd1080Count} • 720p: {healthSummary.hd720Count} • 50+ FPS: {healthSummary.highFps} • {healthSummary.failed} hata
                 </span>
               </div>
 
@@ -612,202 +689,286 @@ export function SourceListPanel({
                     : ''
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                    {isAdmin && isManageMode && canReorder && (
-                      <button
-                        type="button"
-                        draggable
-                        onDragStart={(event) => handleDragStart(event, source.id)}
-                        onDragEnd={handleDragEnd}
-                        onClick={(event) => event.stopPropagation()}
-                        className="shrink-0 cursor-grab rounded px-1 py-0.5 text-xs text-zinc-400 hover:text-zinc-200 active:cursor-grabbing"
-                        title="Siralamak icin surukle"
-                      >
-                        ⋮⋮
-                      </button>
-                    )}
+                {(() => {
+                  const resMetrics = parseResolutionMetrics(health?.bestResolution);
+                  const bestPreferredIdx =
+                    qualitySortMode === 'resolution_first'
+                      ? health?.bestResVariantIndex ?? health?.bestVariantIndex ?? 0
+                      : health?.bestVariantIndex ?? 0;
 
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onToggleFavorite(source.id);
-                      }}
-                      className={`shrink-0 rounded px-1 py-0.5 text-sm leading-none transition ${
-                        isFavorite
-                          ? 'text-amber-400 hover:text-amber-300'
-                          : 'text-zinc-600 hover:text-amber-300'
-                      }`}
-                      title={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
-                      aria-label={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
-                    >
-                      {isFavorite ? '★' : '☆'}
-                    </button>
-
-                    <p
-                      className={`min-w-0 flex-1 truncate font-medium ${
-                        isTvMode ? 'text-base' : 'text-sm'
-                      } ${isActive ? 'text-white' : 'text-zinc-100'}`}
-                    >
-                      <span className="mr-1.5 text-xs text-zinc-500">{sourceOrder}.</span>
-                      {source.name}
-                    </p>
-
-                    {scanningSourceId === source.id ? (
+                  const qualityBadgesJsx =
+                    scanningSourceId === source.id ? (
                       <span className="shrink-0 rounded border border-cyan-400/45 bg-cyan-500/10 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
-                        FPS...
-                      </span>
-                    ) : typeof health?.bestFps === 'number' ? (
-                      <span
-                        className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-tight ${
-                          isHighFpsValue(health.bestFps)
-                            ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
-                            : 'border-zinc-700 bg-zinc-900/90 text-zinc-400'
-                        }`}
-                        title={health.detail}
-                      >
-                        {health.bestFps} FPS
-                        {isHighFpsValue(health.bestFps) &&
-                        typeof health.bestVariantIndex === 'number' &&
-                        health.bestVariantIndex > 0 &&
-                        !isActive
-                          ? `·Y${health.bestVariantIndex}`
-                          : ''}
+                        Olculuyor...
                       </span>
                     ) : (
-                      isAdmin &&
-                      health &&
-                      !isManageMode && (
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${
-                            health.status === 'ok' ? 'bg-emerald-400' : 'bg-amber-400'
-                          }`}
-                          title={`${
-                            health.status === 'ok' ? 'Calisiyor' : 'Sorunlu'
-                          } • ${health.detail}`}
-                        />
-                      )
-                    )}
+                      <>
+                        {resMetrics.shortLabel && (
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-tight ${
+                              resMetrics.bucket === 'uhd'
+                                ? 'border-purple-400/70 bg-purple-500/20 text-purple-100'
+                                : resMetrics.bucket === '1080p'
+                                ? 'border-cyan-400/70 bg-cyan-500/15 text-cyan-100'
+                                : resMetrics.bucket === '720p'
+                                ? 'border-sky-400/50 bg-sky-500/15 text-sky-100'
+                                : 'border-zinc-700 bg-zinc-900/90 text-zinc-400'
+                            }`}
+                            title={
+                              health?.bestResolution
+                                ? `${health.bestResolution}${health.detail ? ` • ${health.detail}` : ''}`
+                                : health?.detail
+                            }
+                          >
+                            {resMetrics.shortLabel}
+                          </span>
+                        )}
 
-                    {isTvPlayingThis && (
-                      <span className="shrink-0 rounded border border-emerald-400/60 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
-                        TV
-                      </span>
-                    )}
-
-                    {sourceHasHuhuFixedUrl(source) && isManageMode && (
-                      <span
-                        className="shrink-0 rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-200"
-                        title="Kalici Huhu kanali"
-                      >
-                        Huhu
-                      </span>
-                    )}
-
-                    {backupCount > 0 && (
-                      <span
-                        className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300"
-                        title={`${backupCount} yedek yayin linki kayitli`}
-                      >
-                        +{backupCount}
-                      </span>
-                    )}
-
-                    {!source.enabled && (
-                      <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
-                        Pasif
-                      </span>
-                    )}
-                  </div>
-
-                  {!isManageMode && canCastToTv && source.enabled && (
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        const preferredVar =
+                        {typeof health?.bestFps === 'number' ? (
+                          <span
+                            className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold tracking-tight ${
+                              isHighFpsValue(health.bestFps)
+                                ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-100'
+                                : 'border-zinc-700 bg-zinc-900/90 text-zinc-400'
+                            }`}
+                            title={health.detail}
+                          >
+                            {health.bestFps} FPS
+                            {bestPreferredIdx > 0 && !isActive ? `·Y${bestPreferredIdx}` : ''}
+                          </span>
+                        ) : (
+                          !resMetrics.shortLabel &&
+                          isAdmin &&
                           health &&
-                          isHighFpsValue(health.bestFps) &&
-                          typeof health.bestVariantIndex === 'number' &&
-                          health.bestVariantIndex < urlCount
-                            ? health.bestVariantIndex
-                            : 0;
-                        onCastSourceToTv(source.id, source.name, preferredVar);
-                      }}
-                      className={`shrink-0 rounded border px-2 py-1 text-[11px] font-semibold transition active:scale-[0.97] ${
-                        isTvPlayingThis
-                          ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
-                          : 'border-zinc-700 bg-zinc-900/90 text-emerald-200 hover:border-emerald-400 hover:bg-emerald-500/15'
-                      }`}
-                      title="Bu kanali dogrudan TV ekraninda ac"
-                    >
-                      📺
-                    </button>
-                  )}
+                          !isManageMode && (
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                health.status === 'ok' ? 'bg-emerald-400' : 'bg-amber-400'
+                              }`}
+                              title={`${
+                                health.status === 'ok' ? 'Calisiyor' : 'Sorunlu'
+                              } • ${health.detail}`}
+                            />
+                          )
+                        )}
+                      </>
+                    );
 
-                  {isAdmin && isManageMode && (
-                    <div className="flex shrink-0 items-center gap-1">
-                      <button
-                        type="button"
-                        disabled={isToggling}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleToggleEnabledClick(source.id);
-                        }}
-                        className={`rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-60 ${
-                          source.enabled
-                            ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
-                            : 'border-amber-500/50 bg-amber-500/10 text-amber-300'
-                        }`}
-                      >
-                        {isToggling ? '...' : source.enabled ? 'Aktif' : 'Pasif'}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          if (editingId === source.id) {
-                            cancelEditing();
-                          } else {
-                            startEditing(source);
-                          }
-                        }}
-                        className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200 hover:border-cyan-400 hover:text-cyan-200"
-                      >
-                        Duzenle
-                      </button>
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          void handleDelete(source.id);
-                        }}
-                        className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
-                      >
-                        Sil
-                      </button>
+                  if (isAdmin && isManageMode) {
+                    return (
+                      <div className="space-y-1.5">
+                        {/* Ust Satir: Yalnizca Surukleme, Favori ve Tam Okunabilir Kanal Adi (... kesilmesi olmaz!) */}
+                        <div className="flex items-start gap-1.5">
+                          {canReorder && (
+                            <button
+                              type="button"
+                              draggable
+                              onDragStart={(event) => handleDragStart(event, source.id)}
+                              onDragEnd={handleDragEnd}
+                              onClick={(event) => event.stopPropagation()}
+                              className="mt-0.5 shrink-0 cursor-grab rounded px-1 py-0.5 text-xs text-zinc-400 hover:text-zinc-200 active:cursor-grabbing"
+                              title="Siralamak icin surukle"
+                            >
+                              ⋮⋮
+                            </button>
+                          )}
+
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              onToggleFavorite(source.id);
+                            }}
+                            className={`mt-0.5 shrink-0 rounded px-1 py-0.5 text-sm leading-none transition ${
+                              isFavorite
+                                ? 'text-amber-400 hover:text-amber-300'
+                                : 'text-zinc-600 hover:text-amber-300'
+                            }`}
+                            title={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                          >
+                            {isFavorite ? '★' : '☆'}
+                          </button>
+
+                          <p
+                            className={`min-w-0 flex-1 break-words font-semibold leading-snug ${
+                              isTvMode ? 'text-base' : 'text-sm'
+                            } ${isActive ? 'text-white' : 'text-zinc-100'}`}
+                            title={source.name}
+                          >
+                            <span className="mr-1.5 text-xs font-normal text-zinc-500">
+                              {sourceOrder}.
+                            </span>
+                            {source.name}
+                          </p>
+                        </div>
+
+                        {/* Alt Satir: Etiketler (Sol) + Yonetim Butonlari (Sag) */}
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800/70 pt-1.5">
+                          <div className="flex flex-wrap items-center gap-1 text-[10.5px]">
+                            <span className="rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 text-zinc-400">
+                              {categoryLabel(source.category)}
+                            </span>
+
+                            {sourceHasHuhuFixedUrl(source) && (
+                              <span
+                                className="rounded border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-medium text-emerald-200"
+                                title="Kalici Huhu kanali"
+                              >
+                                Huhu
+                              </span>
+                            )}
+
+                            {backupCount > 0 && (
+                              <span
+                                className="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-zinc-300"
+                                title={`${backupCount} yedek yayin linki kayitli`}
+                              >
+                                +{backupCount} yedek
+                              </span>
+                            )}
+
+                            {qualityBadgesJsx}
+
+                            {health && (
+                              <span
+                                className={
+                                  health.status === 'ok' ? 'text-emerald-300' : 'text-amber-300'
+                                }
+                                title={`${health.detail} • ${formatDateTime(
+                                  new Date(health.checkedAt).toISOString(),
+                                )}`}
+                              >
+                                {health.status === 'ok' ? '●' : '⚠'}
+                              </span>
+                            )}
+                          </div>
+
+                          <div className="ml-auto flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={isToggling}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void handleToggleEnabledClick(source.id);
+                              }}
+                              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition disabled:opacity-60 ${
+                                source.enabled
+                                  ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-300'
+                                  : 'border-amber-500/50 bg-amber-500/10 text-amber-300'
+                              }`}
+                            >
+                              {isToggling ? '...' : source.enabled ? 'Aktif' : 'Pasif'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                if (editingId === source.id) {
+                                  cancelEditing();
+                                } else {
+                                  startEditing(source);
+                                }
+                              }}
+                              className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-200 hover:border-cyan-400 hover:text-cyan-200"
+                            >
+                              Duzenle
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void handleDelete(source.id);
+                              }}
+                              className="rounded border border-zinc-700 px-2 py-0.5 text-[11px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
+                            >
+                              Sil
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            onToggleFavorite(source.id);
+                          }}
+                          className={`shrink-0 rounded px-1 py-0.5 text-sm leading-none transition ${
+                            isFavorite
+                              ? 'text-amber-400 hover:text-amber-300'
+                              : 'text-zinc-600 hover:text-amber-300'
+                          }`}
+                          title={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                          aria-label={isFavorite ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                        >
+                          {isFavorite ? '★' : '☆'}
+                        </button>
+
+                        <p
+                          className={`line-clamp-2 min-w-0 flex-1 break-words font-medium leading-snug ${
+                            isTvMode ? 'text-base' : 'text-sm'
+                          } ${isActive ? 'text-white' : 'text-zinc-100'}`}
+                          title={source.name}
+                        >
+                          <span className="mr-1.5 text-xs text-zinc-500">{sourceOrder}.</span>
+                          {source.name}
+                        </p>
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1">
+                        {qualityBadgesJsx}
+
+                        {isTvPlayingThis && (
+                          <span className="shrink-0 rounded border border-emerald-400/60 bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-200">
+                            TV
+                          </span>
+                        )}
+
+                        {backupCount > 0 && (
+                          <span
+                            className="shrink-0 rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[10px] text-zinc-300"
+                            title={`${backupCount} yedek yayin linki kayitli`}
+                          >
+                            +{backupCount}
+                          </span>
+                        )}
+
+                        {!source.enabled && (
+                          <span className="shrink-0 rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300">
+                            Pasif
+                          </span>
+                        )}
+
+                        {canCastToTv && source.enabled && (
+                          <button
+                            type="button"
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              const preferredVar =
+                                bestPreferredIdx > 0 && bestPreferredIdx < urlCount
+                                  ? bestPreferredIdx
+                                  : 0;
+                              onCastSourceToTv(source.id, source.name, preferredVar);
+                            }}
+                            className={`shrink-0 rounded border px-2 py-1 text-[11px] font-semibold transition active:scale-[0.97] ${
+                              isTvPlayingThis
+                                ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                                : 'border-zinc-700 bg-zinc-900/90 text-emerald-200 hover:border-emerald-400 hover:bg-emerald-500/15'
+                            }`}
+                            title="Bu kanali en yuksek kaliteli yedegiyle dogrudan TV ekraninda ac"
+                          >
+                            📺
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
-                </div>
-
-                {isAdmin && isManageMode && (
-                  <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500">
-                    <span>{categoryLabel(source.category)}</span>
-                    {health && (
-                      <span
-                        className={health.status === 'ok' ? 'text-emerald-300' : 'text-amber-300'}
-                        title={health.detail}
-                      >
-                        {health.status === 'ok' ? 'Calisiyor' : 'Sorunlu'}
-                        {health.totalCount && health.totalCount > 1
-                          ? ` (${health.workingCount ?? 0}/${health.totalCount})`
-                          : ''}{' '}
-                        • {formatDateTime(new Date(health.checkedAt).toISOString())}
-                      </span>
-                    )}
-                  </div>
-                )}
+                  );
+                })()}
 
                 {isActive && urlCount > 1 && source.enabled && (
                   <div
@@ -818,7 +979,16 @@ export function SourceListPanel({
                     {source.urls.map((_, vIdx) => {
                       const selected = activeVariantIndex === vIdx;
                       const vFps = health?.variantFps?.[vIdx];
+                      const vResShort = parseResolutionMetrics(
+                        health?.variantResolutions?.[vIdx],
+                      ).shortLabel;
                       const vHigh = isHighFpsValue(vFps);
+                      const vMeta = [
+                        vResShort,
+                        typeof vFps === 'number' ? `${vFps}fps` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
                       return (
                         <button
                           key={`${source.id}-var-${vIdx}`}
@@ -833,7 +1003,7 @@ export function SourceListPanel({
                           }`}
                         >
                           {getSourceVariantLabel(vIdx)}
-                          {typeof vFps === 'number' ? ` · ${vFps}fps` : ''}
+                          {vMeta ? ` · ${vMeta}` : ''}
                         </button>
                       );
                     })}
@@ -849,6 +1019,15 @@ export function SourceListPanel({
                     {source.urls.map((_, vIdx) => {
                       const tvSelected = tvActiveVariantIndex === vIdx;
                       const vFps = health?.variantFps?.[vIdx];
+                      const vResShort = parseResolutionMetrics(
+                        health?.variantResolutions?.[vIdx],
+                      ).shortLabel;
+                      const vMeta = [
+                        vResShort,
+                        typeof vFps === 'number' ? `${vFps}fps` : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' ');
                       return (
                         <button
                           key={`${source.id}-tv-var-${vIdx}`}
@@ -861,7 +1040,7 @@ export function SourceListPanel({
                           }`}
                         >
                           {getSourceVariantLabel(vIdx)}
-                          {typeof vFps === 'number' ? ` · ${vFps}fps` : ''}
+                          {vMeta ? ` · ${vMeta}` : ''}
                         </button>
                       );
                     })}

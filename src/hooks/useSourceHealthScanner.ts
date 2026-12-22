@@ -1,24 +1,30 @@
 import { Dispatch, SetStateAction, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { SourceHealthRecord, SourceHealthStatus, StreamSource } from '../types/stream';
+import type {
+  QualitySortMode,
+  SourceHealthRecord,
+  SourceHealthStatus,
+  StreamSource,
+} from '../types/stream';
 import {
   isHighFpsValue,
+  parseResolutionMetrics,
   probeSingleStreamUrlTelemetry,
   snapBroadcastFps,
+  type SingleUrlProbeResult,
 } from '../utils/fpsProbeHelpers';
+import { parseAnyHuhuTarget } from '../utils/huhuHelpers';
 import { getSourceVariantLabel, wait } from '../utils/streamHelpers';
 import { isSmartTvBrowser } from '../utils/tvEnvironment';
 
 const AUTO_FPS_SCAN_PREF_KEY = 'stream-hub-auto-fps-scan-v2';
-const FPS_PRIORITY_SORT_PREF_KEY = 'stream-hub-fps-priority-sort-v2';
+const QUALITY_SORT_MODE_PREF_KEY = 'stream-hub-quality-sort-mode-v1';
 
-// Secili kategorideki kanallari arka planda 3.5 dakikada bir tarar
 const AUTO_FPS_SCAN_INTERVAL_MS = 210_000;
-// Kategori degistiginde yeni kategorideki olculmemis / bayat (>2 dk) kanallari 4.5 sn sonra tarar
 const CATEGORY_WARMUP_DELAY_MS = 4500;
 const STALE_CHANNEL_THRESHOLD_MS = 120_000;
 const AUTO_SCAN_MAX_CHANNELS_PER_CYCLE = 22;
-const CHANNEL_SCAN_SPACING_MS = 1050;
-const VARIANT_SCAN_SPACING_MS = 260;
+const CHANNEL_SCAN_SPACING_MS = 900;
+const VARIANT_SCAN_SPACING_MS = 220;
 
 function loadBooleanPref(key: string, fallback: boolean): boolean {
   if (typeof window === 'undefined') return fallback;
@@ -41,11 +47,108 @@ function saveBooleanPref(key: string, value: boolean): void {
   }
 }
 
+function loadQualitySortModePref(): QualitySortMode {
+  if (typeof window === 'undefined') return 'off';
+  try {
+    const raw = localStorage.getItem(QUALITY_SORT_MODE_PREF_KEY);
+    if (raw === 'fps_first' || raw === 'resolution_first' || raw === 'off') {
+      return raw;
+    }
+    return 'off';
+  } catch {
+    return 'off';
+  }
+}
+
+function saveQualitySortModePref(mode: QualitySortMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(QUALITY_SORT_MODE_PREF_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function computeBestVariantsFromMaps(
+  variantCount: number,
+  variantFps: Record<number, number | null>,
+  variantResolutions: Record<number, string>,
+): {
+  bestFps: number | null;
+  bestResolution: string;
+  bestVariantIndex: number;
+  bestResVariantIndex: number;
+} {
+  let bestFps: number | null = null;
+  let bestResolution = '';
+  let bestResolutionPixels = 0;
+
+  let bestFpsFirstIdx = 0;
+  let bestFpsFirstScore = -1;
+
+  let bestResFirstIdx = 0;
+  let bestResFirstScore = -1;
+
+  for (let idx = 0; idx < variantCount; idx += 1) {
+    const fps = variantFps[idx] ?? null;
+    const resStr = variantResolutions[idx] ?? '';
+    const resMetrics = parseResolutionMetrics(resStr);
+
+    if (typeof fps === 'number' && (bestFps === null || fps > bestFps)) {
+      bestFps = fps;
+    }
+    if (resMetrics.pixels > bestResolutionPixels) {
+      bestResolutionPixels = resMetrics.pixels;
+      bestResolution = resStr;
+    }
+
+    if (fps === null && !resMetrics.pixels) {
+      continue;
+    }
+
+    const highFpsBonus = isHighFpsValue(fps) ? 1_000_000_000 + (fps ?? 50) * 1_000_000 : 0;
+    const fpsFirstScore =
+      highFpsBonus +
+      resMetrics.tierRank * 100_000 +
+      Math.floor(resMetrics.pixels / 100) +
+      (fps ?? 0);
+    if (fpsFirstScore > bestFpsFirstScore) {
+      bestFpsFirstScore = fpsFirstScore;
+      bestFpsFirstIdx = idx;
+    }
+
+    const resFirstScore =
+      resMetrics.tierRank * 100_000_000 + resMetrics.pixels * 10 + (fps ?? 0);
+    if (resFirstScore > bestResFirstScore) {
+      bestResFirstScore = resFirstScore;
+      bestResFirstIdx = idx;
+    }
+  }
+
+  return {
+    bestFps,
+    bestResolution: bestResolution || variantResolutions[bestFpsFirstIdx] || '',
+    bestVariantIndex: bestFpsFirstIdx,
+    bestResVariantIndex: bestResFirstIdx,
+  };
+}
+
 export type LivePlaybackTelemetryReport = {
   sourceId: string;
   variantIndex: number;
   fps: number | null;
   resolution?: string;
+};
+
+export type SourceQualityHealthSummary = {
+  ok: number;
+  failed: number;
+  highFps: number;
+  uhdCount: number;
+  fhd1080Count: number;
+  hd720Count: number;
+  sdCount: number;
+  measured: number;
 };
 
 type UseSourceHealthScannerParams = {
@@ -59,13 +162,13 @@ type UseSourceHealthScannerParams = {
 
 type UseSourceHealthScannerResult = {
   sourceHealthById: Record<string, SourceHealthRecord>;
-  healthSummary: { ok: number; failed: number; highFps: number; measured: number };
+  healthSummary: SourceQualityHealthSummary;
   scanningSourceId: string;
   isHealthScanRunning: boolean;
   autoHealthCheckEnabled: boolean;
   setAutoHealthCheckEnabled: Dispatch<SetStateAction<boolean>>;
-  fpsPrioritySortEnabled: boolean;
-  setFpsPrioritySortEnabled: Dispatch<SetStateAction<boolean>>;
+  qualitySortMode: QualitySortMode;
+  setQualitySortMode: Dispatch<SetStateAction<QualitySortMode>>;
   healthScanMessage: string;
   runSourceHealthScan: (
     origin?: 'auto' | 'manual',
@@ -88,8 +191,8 @@ export function useSourceHealthScanner({
   const [autoHealthCheckEnabled, setAutoHealthCheckEnabledState] = useState<boolean>(() =>
     loadBooleanPref(AUTO_FPS_SCAN_PREF_KEY, false),
   );
-  const [fpsPrioritySortEnabled, setFpsPrioritySortEnabledState] = useState<boolean>(() =>
-    loadBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, false),
+  const [qualitySortMode, setQualitySortModeState] = useState<QualitySortMode>(() =>
+    loadQualitySortModePref(),
   );
   const [healthScanMessage, setHealthScanMessage] = useState('');
 
@@ -112,10 +215,10 @@ export function useSourceHealthScanner({
     });
   }, []);
 
-  const setFpsPrioritySortEnabled: Dispatch<SetStateAction<boolean>> = useCallback((updater) => {
-    setFpsPrioritySortEnabledState((prev) => {
+  const setQualitySortMode: Dispatch<SetStateAction<QualitySortMode>> = useCallback((updater) => {
+    setQualitySortModeState((prev) => {
       const next = typeof updater === 'function' ? updater(prev) : updater;
-      saveBooleanPref(FPS_PRIORITY_SORT_PREF_KEY, next);
+      saveQualitySortModePref(next);
       return next;
     });
   }, []);
@@ -136,23 +239,28 @@ export function useSourceHealthScanner({
     });
   }, [sources]);
 
-  // Izlenen aktif kanalin oynaticidan gelen gercek FPS ve cozunurluk verisini aninda kanal kartina isler
   const reportLivePlaybackTelemetry = useCallback((report: LivePlaybackTelemetryReport) => {
     const snapped = snapBroadcastFps(report.fps);
-    if (snapped === null) return;
+    const hasValidRes =
+      Boolean(report.resolution) &&
+      report.resolution !== '-' &&
+      report.resolution !== 'Web Yayini' &&
+      parseResolutionMetrics(report.resolution).pixels > 0;
+
+    if (snapped === null && !hasValidRes) return;
 
     setSourceHealthById((prev) => {
       const existing = prev[report.sourceId];
       const prevVarFps = existing?.variantFps?.[report.variantIndex] ?? null;
-      const cleanRes =
-        report.resolution && report.resolution !== '-' && report.resolution !== 'Web Yayini'
-          ? report.resolution
-          : existing?.variantResolutions?.[report.variantIndex] ?? '';
+      const nextVarFpsValue = snapped !== null ? snapped : prevVarFps;
+      const cleanRes = hasValidRes
+        ? report.resolution!
+        : existing?.variantResolutions?.[report.variantIndex] ?? '';
 
       if (
         existing &&
         existing.status === 'ok' &&
-        prevVarFps === snapped &&
+        prevVarFps === nextVarFpsValue &&
         (existing.variantResolutions?.[report.variantIndex] ?? '') === cleanRes
       ) {
         return prev;
@@ -160,38 +268,40 @@ export function useSourceHealthScanner({
 
       const nextVariantFps: Record<number, number | null> = {
         ...(existing?.variantFps ?? {}),
-        [report.variantIndex]: snapped,
+        ...(nextVarFpsValue !== null ? { [report.variantIndex]: nextVarFpsValue } : {}),
       };
       const nextVariantRes: Record<number, string> = {
         ...(existing?.variantResolutions ?? {}),
         ...(cleanRes ? { [report.variantIndex]: cleanRes } : {}),
       };
 
-      let bestFps: number | null = null;
-      let bestVariantIndex = report.variantIndex;
-      for (const [k, v] of Object.entries(nextVariantFps)) {
-        const idx = Number(k);
-        if (typeof v === 'number' && (bestFps === null || v > bestFps)) {
-          bestFps = v;
-          bestVariantIndex = idx;
-        }
-      }
+      const maxIdx = Math.max(
+        existing?.totalCount ?? 1,
+        report.variantIndex + 1,
+        ...Object.keys(nextVariantFps).map((k) => Number(k) + 1),
+        ...Object.keys(nextVariantRes).map((k) => Number(k) + 1),
+      );
 
-      const bestResolution = nextVariantRes[bestVariantIndex] || cleanRes || existing?.bestResolution || '';
+      const best = computeBestVariantsFromMaps(maxIdx, nextVariantFps, nextVariantRes);
+      const resShort = parseResolutionMetrics(best.bestResolution).shortLabel;
 
       return {
         ...prev,
         [report.sourceId]: {
           status: 'ok',
           checkedAt: Date.now(),
-          detail: [bestFps ? `${bestFps} FPS (Canli)` : 'Canli', bestResolution]
+          detail: [
+            resShort ? `${resShort} (${best.bestResolution})` : '',
+            best.bestFps ? `${best.bestFps} FPS (Canli)` : 'Canli',
+          ]
             .filter(Boolean)
             .join(' • '),
           workingCount: Math.max(1, existing?.workingCount ?? 1),
-          totalCount: existing?.totalCount ?? 1,
-          bestFps,
-          bestResolution,
-          bestVariantIndex,
+          totalCount: maxIdx,
+          bestFps: best.bestFps,
+          bestResolution: best.bestResolution,
+          bestVariantIndex: best.bestVariantIndex,
+          bestResVariantIndex: best.bestResVariantIndex,
           variantFps: nextVariantFps,
           variantResolutions: nextVariantRes,
         },
@@ -216,7 +326,6 @@ export function useSourceHealthScanner({
       );
 
       if (origin === 'auto') {
-        // Otomatik taramada henuz taranmamis veya uzerinden >2 dk gecmis kanallara oncelik ver
         const staleOrUnchecked = candidates.filter((source) => {
           const rec = healthMapRef.current[source.id];
           return !rec || now - rec.checkedAt >= STALE_CHANNEL_THRESHOLD_MS;
@@ -241,12 +350,14 @@ export function useSourceHealthScanner({
 
       const allowBinaryClientParse = !isSmartTvBrowser();
       if (origin === 'manual') {
-        setHealthScanMessage(`FPS ve saglik taramasi basladi (0/${candidates.length})...`);
+        setHealthScanMessage(`Cozunurluk ve FPS taramasi basladi (0/${candidates.length})...`);
       }
 
       let okCount = 0;
       let failCount = 0;
       let highFpsFound = 0;
+      let fhdOrAboveFound = 0;
+      let hd720Found = 0;
 
       try {
         for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
@@ -254,7 +365,6 @@ export function useSourceHealthScanner({
           if (origin === 'auto' && pauseAutoRef.current) break;
 
           const source = candidates[cIdx];
-          // Kullanici bu sirada bu kanali actiysa tek-baglanti token'i dusurmemek icin atla
           if (excludedSetRef.current.has(source.id)) {
             continue;
           }
@@ -268,6 +378,8 @@ export function useSourceHealthScanner({
             ...(prevRec?.variantResolutions ?? {}),
           };
 
+          const probedHuhuIdentityCache = new Map<string, SingleUrlProbeResult>();
+
           let workingCount = 0;
           const details: string[] = [];
 
@@ -275,10 +387,28 @@ export function useSourceHealthScanner({
             if (scanAbortNonceRef.current !== myRunNonce) break;
             if (excludedSetRef.current.has(source.id)) break;
 
-            const probe = await probeSingleStreamUrlTelemetry(urlList[idx], {
-              allowBinaryClientParse,
-              bypassCache: origin === 'manual',
-            });
+            const currentUrl = urlList[idx];
+            const huhuTarget = parseAnyHuhuTarget(currentUrl);
+            const huhuIdentityKey = huhuTarget
+              ? `${huhuTarget.baseDomain}:${huhuTarget.channelId}`
+              : '';
+
+            let probe: SingleUrlProbeResult;
+            const cachedSameChannel = huhuIdentityKey
+              ? probedHuhuIdentityCache.get(huhuIdentityKey)
+              : undefined;
+
+            if (cachedSameChannel && cachedSameChannel.ok) {
+              probe = cachedSameChannel;
+            } else {
+              probe = await probeSingleStreamUrlTelemetry(currentUrl, {
+                allowBinaryClientParse,
+                bypassCache: origin === 'manual',
+              });
+              if (huhuIdentityKey && probe.ok && (probe.fps !== null || Boolean(probe.resolution))) {
+                probedHuhuIdentityCache.set(huhuIdentityKey, probe);
+              }
+            }
 
             if (probe.ok) {
               workingCount += 1;
@@ -298,12 +428,17 @@ export function useSourceHealthScanner({
               details.push(probe.detail);
             }
 
-            // Otomatik arka plan taramasinda Ana Yayin zaten 50+ FPS ciktiysa yedekleri yormadan sonraki kanala gec
-            if (origin === 'auto' && idx === 0 && probe.ok && isHighFpsValue(probe.fps)) {
+            if (
+              origin === 'auto' &&
+              idx === 0 &&
+              probe.ok &&
+              isHighFpsValue(probe.fps) &&
+              parseResolutionMetrics(probe.resolution).tierRank >= 3
+            ) {
               break;
             }
 
-            if (idx + 1 < urlList.length) {
+            if (!cachedSameChannel && idx + 1 < urlList.length) {
               await wait(VARIANT_SCAN_SPACING_MS);
             }
           }
@@ -312,18 +447,11 @@ export function useSourceHealthScanner({
             continue;
           }
 
-          let bestFps: number | null = null;
-          let bestVariantIndex = 0;
-
-          for (let idx = 0; idx < urlList.length; idx += 1) {
-            const vFps = variantFps[idx];
-            if (typeof vFps === 'number') {
-              if (bestFps === null || vFps > bestFps) {
-                bestFps = vFps;
-                bestVariantIndex = idx;
-              }
-            }
-          }
+          const best = computeBestVariantsFromMaps(
+            urlList.length,
+            variantFps,
+            variantResolutions,
+          );
 
           const status: SourceHealthStatus = workingCount > 0 ? 'ok' : 'failed';
           if (status === 'ok') {
@@ -331,11 +459,15 @@ export function useSourceHealthScanner({
           } else {
             failCount += 1;
           }
-          if (isHighFpsValue(bestFps)) {
+          if (isHighFpsValue(best.bestFps)) {
             highFpsFound += 1;
           }
-
-          const bestResolution = variantResolutions[bestVariantIndex] || '';
+          const bestResBucket = parseResolutionMetrics(best.bestResolution).bucket;
+          if (bestResBucket === 'uhd' || bestResBucket === '1080p') {
+            fhdOrAboveFound += 1;
+          } else if (bestResBucket === '720p') {
+            hd720Found += 1;
+          }
 
           setSourceHealthById((prev) => ({
             ...prev,
@@ -345,9 +477,10 @@ export function useSourceHealthScanner({
               detail: details.join(' | '),
               workingCount,
               totalCount: urlList.length,
-              bestFps,
-              bestResolution,
-              bestVariantIndex,
+              bestFps: best.bestFps,
+              bestResolution: best.bestResolution,
+              bestVariantIndex: best.bestVariantIndex,
+              bestResVariantIndex: best.bestResVariantIndex,
               variantFps,
               variantResolutions,
             },
@@ -355,7 +488,7 @@ export function useSourceHealthScanner({
 
           if (origin === 'manual') {
             setHealthScanMessage(
-              `Taranan: ${cIdx + 1}/${candidates.length} • ${highFpsFound} adet 50+ FPS`,
+              `Taranan: ${cIdx + 1}/${candidates.length} • 1080p+: ${fhdOrAboveFound} • 720p: ${hd720Found} • 50+ FPS: ${highFpsFound}`,
             );
           }
 
@@ -370,7 +503,7 @@ export function useSourceHealthScanner({
           setIsHealthScanRunning(false);
           if (origin === 'manual') {
             setHealthScanMessage(
-              `Tarama tamamlandi: ${highFpsFound} kanal 50+ FPS • ${okCount} aktif, ${failCount} hata.`,
+              `Tarama bitti: ${fhdOrAboveFound} kanal 1080p+ • ${hd720Found} kanal 720p • ${highFpsFound} kanal 50+ FPS (${okCount} aktif, ${failCount} hata).`,
             );
           }
         }
@@ -379,7 +512,6 @@ export function useSourceHealthScanner({
     [accessibleSources, canViewContent, scopedSources],
   );
 
-  // Kategori acildiginda / degistiginde hafif baslangic FPS taramasi + 3.5 dakikada bir otomatik tazeleme
   const scopedSignature = useMemo(
     () => scopedSources.filter((s) => s.enabled).map((s) => s.id).join(','),
     [scopedSources],
@@ -410,10 +542,14 @@ export function useSourceHealthScanner({
     scopedSignature,
   ]);
 
-  const healthSummary = useMemo(() => {
+  const healthSummary = useMemo<SourceQualityHealthSummary>(() => {
     let ok = 0;
     let failed = 0;
     let highFps = 0;
+    let uhdCount = 0;
+    let fhd1080Count = 0;
+    let hd720Count = 0;
+    let sdCount = 0;
     let measured = 0;
 
     for (const source of scopedSources) {
@@ -422,15 +558,33 @@ export function useSourceHealthScanner({
       if (!rec) continue;
       if (rec.status === 'ok') ok += 1;
       if (rec.status === 'failed') failed += 1;
-      if (typeof rec.bestFps === 'number') {
+
+      const hasFps = typeof rec.bestFps === 'number';
+      const resInfo = parseResolutionMetrics(rec.bestResolution);
+      const hasRes = resInfo.bucket !== 'unknown';
+
+      if (hasFps || hasRes) {
         measured += 1;
-        if (isHighFpsValue(rec.bestFps)) {
-          highFps += 1;
-        }
       }
+      if (hasFps && isHighFpsValue(rec.bestFps)) {
+        highFps += 1;
+      }
+      if (resInfo.bucket === 'uhd') uhdCount += 1;
+      else if (resInfo.bucket === '1080p') fhd1080Count += 1;
+      else if (resInfo.bucket === '720p') hd720Count += 1;
+      else if (resInfo.bucket === 'sd') sdCount += 1;
     }
 
-    return { ok, failed, highFps, measured };
+    return {
+      ok,
+      failed,
+      highFps,
+      uhdCount,
+      fhd1080Count,
+      hd720Count,
+      sdCount,
+      measured,
+    };
   }, [scopedSources, sourceHealthById]);
 
   return {
@@ -440,8 +594,8 @@ export function useSourceHealthScanner({
     isHealthScanRunning,
     autoHealthCheckEnabled,
     setAutoHealthCheckEnabled,
-    fpsPrioritySortEnabled,
-    setFpsPrioritySortEnabled,
+    qualitySortMode,
+    setQualitySortMode,
     healthScanMessage,
     runSourceHealthScan,
     reportLivePlaybackTelemetry,

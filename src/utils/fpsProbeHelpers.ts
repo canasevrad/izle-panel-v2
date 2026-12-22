@@ -23,6 +23,57 @@ export type SingleUrlProbeResult = {
   detail: string;
 };
 
+export type ResolutionBucket = 'uhd' | '1080p' | '720p' | 'sd' | 'unknown';
+
+export type ResolutionMetrics = {
+  width: number;
+  height: number;
+  pixels: number;
+  shortLabel: string;
+  bucket: ResolutionBucket;
+  tierRank: number;
+};
+
+export function parseResolutionMetrics(rawResolution?: string | null): ResolutionMetrics {
+  const clean = typeof rawResolution === 'string' ? rawResolution.trim() : '';
+  const match = clean.match(/^(\d{2,5})x(\d{2,5})$/i);
+  if (!match) {
+    return { width: 0, height: 0, pixels: 0, shortLabel: '', bucket: 'unknown', tierRank: 0 };
+  }
+
+  const width = Number.parseInt(match[1], 10);
+  const height = Number.parseInt(match[2], 10);
+  if (!width || !height) {
+    return { width: 0, height: 0, pixels: 0, shortLabel: '', bucket: 'unknown', tierRank: 0 };
+  }
+
+  const minDim = Math.min(width, height);
+  const maxDim = Math.max(width, height);
+  const pixels = width * height;
+
+  if (minDim >= 2000 || maxDim >= 3800) {
+    return { width, height, pixels, shortLabel: '4K', bucket: 'uhd', tierRank: 5 };
+  }
+  if (minDim >= 1400 || maxDim >= 2500) {
+    return { width, height, pixels, shortLabel: '2K', bucket: 'uhd', tierRank: 4 };
+  }
+  if (minDim >= 1000 || maxDim >= 1900) {
+    return { width, height, pixels, shortLabel: '1080p', bucket: '1080p', tierRank: 3 };
+  }
+  if (minDim >= 700 || maxDim >= 1260) {
+    return { width, height, pixels, shortLabel: '720p', bucket: '720p', tierRank: 2 };
+  }
+
+  return { width, height, pixels, shortLabel: `${minDim}p`, bucket: 'sd', tierRank: 1 };
+}
+
+function buildProbeDetailText(fps: number | null, resolution: string, fallback = 'Aktif'): string {
+  const resInfo = parseResolutionMetrics(resolution);
+  const resText = resInfo.shortLabel ? `${resInfo.shortLabel} (${resolution})` : resolution;
+  const parts = [fps !== null ? `${fps} FPS` : '', resText].filter(Boolean);
+  return parts.join(' • ') || fallback;
+}
+
 export function snapBroadcastFps(rawFps: number | null | undefined): number | null {
   if (typeof rawFps !== 'number' || !Number.isFinite(rawFps) || rawFps < 10 || rawFps > 125) {
     return null;
@@ -658,7 +709,8 @@ export async function probeSingleStreamUrlTelemetry(
   const parsedWorkerUrl = parseWorkerBackedHuhuUrl(trimmed);
   const workerOrigin = parsedWorkerUrl?.workerOrigin || getHuhuWorkerBaseUrl();
 
-  // 1. Katman: Cloudflare Worker /probe (Standart portlarda bulutta sifir yukle FPS olcer)
+  // 1. Katman: Cloudflare Worker /probe (Worker v2.4.0+ hem FPS hem SPS Cozunurluk dondurur)
+  let partialWorkerOk: SingleUrlProbeResult | null = null;
   if (workerOrigin && !isVercelTunnel) {
     const workerAttempt = await probeViaWorkerEndpoint(
       workerOrigin,
@@ -666,11 +718,19 @@ export async function probeSingleStreamUrlTelemetry(
       Boolean(options.bypassCache),
     );
     if (workerAttempt.handled && workerAttempt.result.ok) {
-      return workerAttempt.result;
+      if (workerAttempt.result.resolution) {
+        const fps = workerAttempt.result.fps;
+        const res = workerAttempt.result.resolution;
+        return {
+          ...workerAttempt.result,
+          detail: buildProbeDetailText(fps, res, 'Worker probe basarili'),
+        };
+      }
+      partialWorkerOk = workerAttempt.result;
     }
   }
 
-  // 2. Katman: Dahili Vercel Node.js /api/stream?mode=probe (:8008 portlu ve sifresiz HTTP kanallari da olcer!)
+  // 2. Katman: Dahili Vercel Node.js /api/stream?mode=probe (:8008 portlu kanallari ve SPS cozunurlugu olcer!)
   try {
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 7200);
@@ -691,17 +751,18 @@ export async function probeSingleStreamUrlTelemetry(
           error?: string;
         };
         if (pData?.ok && pData?.reachable) {
-          const fps = snapBroadcastFps(typeof pData.fps === 'number' ? pData.fps : null);
-          const resolution = typeof pData.resolution === 'string' ? pData.resolution : '';
+          const vFps = snapBroadcastFps(typeof pData.fps === 'number' ? pData.fps : null);
+          const fps = vFps ?? partialWorkerOk?.fps ?? null;
+          const resolution =
+            (typeof pData.resolution === 'string' && pData.resolution) ||
+            partialWorkerOk?.resolution ||
+            '';
           return {
             ok: true,
             isIframe: false,
             fps,
             resolution,
-            detail:
-              [fps !== null ? `${fps} FPS` : 'HTTPS Tuneli Aktif', resolution]
-                .filter(Boolean)
-                .join(' • ') || 'Aktif',
+            detail: buildProbeDetailText(fps, resolution, 'HTTPS Tuneli Aktif'),
           };
         }
       }
@@ -710,6 +771,10 @@ export async function probeSingleStreamUrlTelemetry(
     }
   } catch {
     // Fall through to client direct probe below
+  }
+
+  if (partialWorkerOk) {
+    return partialWorkerOk;
   }
 
   if (!options.allowBinaryClientParse) {

@@ -510,9 +510,296 @@ function snapBroadcastFps(rawFps) {
   return Math.round(rawFps);
 }
 
-function extractMpegTsFpsFromBytes(buf) {
+function removeNalEmulationPrevention(nal, maxLen = 256) {
+  const limit = Math.min(nal.length, maxLen);
+  const out = new Uint8Array(limit);
+  let outIdx = 0;
+  for (let i = 0; i < limit; ) {
+    if (i + 2 < limit && nal[i] === 0x00 && nal[i + 1] === 0x00 && nal[i + 2] === 0x03) {
+      out[outIdx++] = 0x00;
+      out[outIdx++] = 0x00;
+      i += 3;
+    } else {
+      out[outIdx++] = nal[i++];
+    }
+  }
+  return out.subarray(0, outIdx);
+}
+
+function createBitReader(bytes, startByteOffset = 0) {
+  let bitPos = startByteOffset * 8;
+  const totalBits = bytes.length * 8;
+
+  const readBit = () => {
+    if (bitPos >= totalBits) throw new Error('EOF');
+    const bIdx = bitPos >> 3;
+    const shift = 7 - (bitPos & 7);
+    bitPos += 1;
+    return (bytes[bIdx] >> shift) & 1;
+  };
+
+  const readBits = (count) => {
+    let val = 0;
+    for (let i = 0; i < count; i += 1) {
+      val = (val * 2) + readBit();
+    }
+    return val;
+  };
+
+  const skipBits = (count) => {
+    if (bitPos + count > totalBits) throw new Error('EOF');
+    bitPos += count;
+  };
+
+  const readUE = () => {
+    let zeros = 0;
+    while (readBit() === 0) {
+      zeros += 1;
+      if (zeros > 31) throw new Error('BAD_UE');
+    }
+    if (zeros === 0) return 0;
+    return ((1 << zeros) - 1) + readBits(zeros);
+  };
+
+  const readSE = () => {
+    const ue = readUE();
+    return (ue & 1) !== 0 ? (ue + 1) >> 1 : -(ue >> 1);
+  };
+
+  return { readBit, readBits, skipBits, readUE, readSE };
+}
+
+function skipH264ScalingList(br, size) {
+  let lastScale = 8;
+  let nextScale = 8;
+  for (let j = 0; j < size; j += 1) {
+    if (nextScale !== 0) {
+      const delta = br.readSE();
+      nextScale = (lastScale + delta + 256) % 256;
+    }
+    lastScale = nextScale === 0 ? lastScale : nextScale;
+  }
+}
+
+function parseH264SpsDimensions(rawNal) {
+  const rbsp = removeNalEmulationPrevention(rawNal, 256);
+  if (rbsp.length < 4) return '';
+  try {
+    const br = createBitReader(rbsp, 1);
+    const profileIdc = br.readBits(8);
+    br.skipBits(16);
+    br.readUE();
+
+    let chromaFormatIdc = 1;
+    let separateColourPlaneFlag = 0;
+    if (
+      profileIdc === 100 ||
+      profileIdc === 110 ||
+      profileIdc === 122 ||
+      profileIdc === 244 ||
+      profileIdc === 44 ||
+      profileIdc === 83 ||
+      profileIdc === 86 ||
+      profileIdc === 118 ||
+      profileIdc === 128 ||
+      profileIdc === 138 ||
+      profileIdc === 139 ||
+      profileIdc === 134 ||
+      profileIdc === 135
+    ) {
+      chromaFormatIdc = br.readUE();
+      if (chromaFormatIdc === 3) {
+        separateColourPlaneFlag = br.readBit();
+      }
+      br.readUE();
+      br.readUE();
+      br.skipBits(1);
+      const seqScalingMatrixPresent = br.readBit();
+      if (seqScalingMatrixPresent) {
+        const count = chromaFormatIdc !== 3 ? 8 : 12;
+        for (let i = 0; i < count; i += 1) {
+          if (br.readBit()) {
+            skipH264ScalingList(br, i < 6 ? 16 : 64);
+          }
+        }
+      }
+    }
+
+    br.readUE();
+    const picOrderCntType = br.readUE();
+    if (picOrderCntType === 0) {
+      br.readUE();
+    } else if (picOrderCntType === 1) {
+      br.skipBits(1);
+      br.readSE();
+      br.readSE();
+      const numRef = Math.min(br.readUE(), 256);
+      for (let i = 0; i < numRef; i += 1) {
+        br.readSE();
+      }
+    }
+
+    br.readUE();
+    br.skipBits(1);
+
+    const picWidthInMbsMinus1 = br.readUE();
+    const picHeightInMapUnitsMinus1 = br.readUE();
+    const frameMbsOnlyFlag = br.readBit();
+    if (!frameMbsOnlyFlag) {
+      br.skipBits(1);
+    }
+    br.skipBits(1);
+
+    const frameCroppingFlag = br.readBit();
+    let cropLeft = 0;
+    let cropRight = 0;
+    let cropTop = 0;
+    let cropBottom = 0;
+    if (frameCroppingFlag) {
+      cropLeft = br.readUE();
+      cropRight = br.readUE();
+      cropTop = br.readUE();
+      cropBottom = br.readUE();
+    }
+
+    const chromaArrayType = separateColourPlaneFlag ? 0 : chromaFormatIdc;
+    let cropUnitX = 1;
+    let cropUnitY = 2 - frameMbsOnlyFlag;
+    if (chromaArrayType !== 0) {
+      const subWidthC = chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
+      const subHeightC = chromaFormatIdc === 1 ? 2 : 1;
+      cropUnitX = subWidthC;
+      cropUnitY = subHeightC * (2 - frameMbsOnlyFlag);
+    }
+
+    const width = (picWidthInMbsMinus1 + 1) * 16 - cropUnitX * (cropLeft + cropRight);
+    const height =
+      (2 - frameMbsOnlyFlag) * (picHeightInMapUnitsMinus1 + 1) * 16 -
+      cropUnitY * (cropTop + cropBottom);
+
+    if (width >= 120 && width <= 8192 && height >= 90 && height <= 4352) {
+      return `${width}x${height}`;
+    }
+  } catch {
+    // Ignore malformed NAL
+  }
+  return '';
+}
+
+function parseHevcSpsDimensions(rawNal) {
+  const rbsp = removeNalEmulationPrevention(rawNal, 256);
+  if (rbsp.length < 15) return '';
+  try {
+    const br = createBitReader(rbsp, 2);
+    br.skipBits(4);
+    const maxSubLayersMinus1 = br.readBits(3);
+    br.skipBits(1);
+
+    br.skipBits(96);
+    const subProfilePresent = [];
+    const subLevelPresent = [];
+    for (let i = 0; i < maxSubLayersMinus1; i += 1) {
+      subProfilePresent.push(br.readBit());
+      subLevelPresent.push(br.readBit());
+    }
+    if (maxSubLayersMinus1 > 0) {
+      for (let i = maxSubLayersMinus1; i < 8; i += 1) {
+        br.skipBits(2);
+      }
+    }
+    for (let i = 0; i < maxSubLayersMinus1; i += 1) {
+      if (subProfilePresent[i]) br.skipBits(88);
+      if (subLevelPresent[i]) br.skipBits(8);
+    }
+
+    br.readUE();
+    const chromaFormatIdc = br.readUE();
+    if (chromaFormatIdc === 3) {
+      br.skipBits(1);
+    }
+    let width = br.readUE();
+    let height = br.readUE();
+    if (br.readBit()) {
+      const winLeft = br.readUE();
+      const winRight = br.readUE();
+      const winTop = br.readUE();
+      const winBottom = br.readUE();
+      const subW = chromaFormatIdc === 1 || chromaFormatIdc === 2 ? 2 : 1;
+      const subH = chromaFormatIdc === 1 ? 2 : 1;
+      width -= subW * (winLeft + winRight);
+      height -= subH * (winTop + winBottom);
+    }
+
+    if (width >= 120 && width <= 8192 && height >= 90 && height <= 4352) {
+      return `${width}x${height}`;
+    }
+  } catch {
+    // Ignore malformed HEVC NAL
+  }
+  return '';
+}
+
+function extractResolutionFromElementaryStream(esBuf) {
+  const m = esBuf.length;
+  if (m < 8) return '';
+
+  for (let i = 0; i + 5 < m; ) {
+    if (esBuf[i] !== 0x00 || esBuf[i + 1] !== 0x00 || esBuf[i + 2] !== 0x01) {
+      i += 1;
+      continue;
+    }
+
+    const nalStart = i + 3;
+    const h0 = esBuf[nalStart];
+
+    // Sadece MPEG-2 Sequence Header (0xB3), H.264 SPS (type 7) veya HEVC SPS (type 33) icin bitis ara
+    const isMpeg2Seq = h0 === 0xb3;
+    const isH264Sps = (h0 & 0x80) === 0 && (h0 & 0x1f) === 7;
+    const isHevcSps = (h0 & 0x80) === 0 && ((h0 >> 1) & 0x3f) === 33;
+
+    if (!isMpeg2Seq && !isH264Sps && !isHevcSps) {
+      i = nalStart + 1;
+      continue;
+    }
+
+    let j = nalStart + 1;
+    const scanMax = Math.min(m - 3, nalStart + 260);
+    while (j < scanMax) {
+      if (
+        esBuf[j] === 0x00 &&
+        esBuf[j + 1] === 0x00 &&
+        (esBuf[j + 2] === 0x01 || (esBuf[j + 2] === 0x00 && esBuf[j + 3] === 0x01))
+      ) {
+        break;
+      }
+      j += 1;
+    }
+    const nalEnd = j < scanMax ? j : Math.min(m, nalStart + 260);
+    const nalSlice = esBuf.subarray(nalStart, nalEnd);
+
+    if (isMpeg2Seq && nalSlice.length >= 4) {
+      const w = (nalSlice[1] << 4) | (nalSlice[2] >> 4);
+      const h = ((nalSlice[2] & 0x0f) << 8) | nalSlice[3];
+      if (w >= 120 && w <= 8192 && h >= 90 && h <= 4352) {
+        return `${w}x${h}`;
+      }
+    } else if (isH264Sps) {
+      const dims = parseH264SpsDimensions(nalSlice);
+      if (dims) return dims;
+    } else if (isHevcSps) {
+      const dims = parseHevcSpsDimensions(nalSlice);
+      if (dims) return dims;
+    }
+
+    i = nalStart + 1;
+  }
+
+  return '';
+}
+
+function extractMpegTsTelemetryFromBytes(buf) {
   const n = buf.length;
-  if (n < 564) return { fps: null, sampleCount: 0 };
+  if (n < 564) return { fps: null, resolution: '', sampleCount: 0 };
 
   let start = -1;
   const maxScan = Math.min(n - 376, 752);
@@ -522,56 +809,85 @@ function extractMpegTsFpsFromBytes(buf) {
       break;
     }
   }
-  if (start < 0) return { fps: null, sampleCount: 0 };
+  if (start < 0) return { fps: null, resolution: '', sampleCount: 0 };
 
   const ptsByPid = new Map();
   let maxSamples = 0;
+  let primaryVideoPid = -1;
+  const esSlices = [];
+  let esTotal = 0;
+  const MAX_ES_BYTES = 112 * 1024;
 
   for (let pos = start; pos + 188 <= n; ) {
     if (buf[pos] !== 0x47) {
       pos += 1;
       continue;
     }
-    if ((buf[pos + 1] & 0x40) !== 0) {
-      const pid = ((buf[pos + 1] & 0x1f) << 8) | buf[pos + 2];
-      const afc = (buf[pos + 3] >> 4) & 0x03;
-      let pay = -1;
-      if (afc === 1) pay = pos + 4;
-      else if (afc === 3) pay = pos + 5 + buf[pos + 4];
+    const pktEnd = pos + 188;
+    const pusi = (buf[pos + 1] & 0x40) !== 0;
+    const pid = ((buf[pos + 1] & 0x1f) << 8) | buf[pos + 2];
+    const afc = (buf[pos + 3] >> 4) & 0x03;
+    let pay = -1;
+    if (afc === 1) pay = pos + 4;
+    else if (afc === 3) pay = pos + 5 + buf[pos + 4];
 
-      if (pay >= 0 && pay + 14 <= pos + 188) {
+    if (pay >= 0 && pay < pktEnd) {
+      if (pusi && pay + 9 <= pktEnd) {
         if (buf[pay] === 0x00 && buf[pay + 1] === 0x00 && buf[pay + 2] === 0x01) {
           const streamId = buf[pay + 3];
           if ((streamId & 0xf0) === 0xe0) {
-            const ptsFlags = (buf[pay + 7] >> 6) & 0x03;
-            if ((ptsFlags & 0x02) !== 0) {
-              const pts =
-                ((buf[pay + 9] >> 1) & 0x07) * 1073741824 +
-                buf[pay + 10] * 4194304 +
-                ((buf[pay + 11] >> 1) & 0x7f) * 32768 +
-                buf[pay + 12] * 128 +
-                ((buf[pay + 13] >> 1) & 0x7f);
-
-              let arr = ptsByPid.get(pid);
-              if (!arr) {
-                arr = [];
-                ptsByPid.set(pid, arr);
+            if (primaryVideoPid < 0) primaryVideoPid = pid;
+            if (pid === primaryVideoPid && esTotal < MAX_ES_BYTES) {
+              const esStart = pay + 9 + buf[pay + 8];
+              if (esStart < pktEnd) {
+                const sub = buf.subarray(esStart, pktEnd);
+                esSlices.push(sub);
+                esTotal += sub.byteLength;
               }
-              arr.push(pts);
-              if (arr.length > maxSamples) maxSamples = arr.length;
+            }
+            if (pay + 14 <= pktEnd) {
+              const ptsFlags = (buf[pay + 7] >> 6) & 0x03;
+              if ((ptsFlags & 0x02) !== 0) {
+                const pts =
+                  ((buf[pay + 9] >> 1) & 0x07) * 1073741824 +
+                  buf[pay + 10] * 4194304 +
+                  ((buf[pay + 11] >> 1) & 0x7f) * 32768 +
+                  buf[pay + 12] * 128 +
+                  ((buf[pay + 13] >> 1) & 0x7f);
+
+                let arr = ptsByPid.get(pid);
+                if (!arr) {
+                  arr = [];
+                  ptsByPid.set(pid, arr);
+                }
+                arr.push(pts);
+                if (arr.length > maxSamples) maxSamples = arr.length;
+              }
             }
           }
         }
+      } else if (!pusi && pid === primaryVideoPid && esTotal < MAX_ES_BYTES) {
+        const sub = buf.subarray(pay, pktEnd);
+        esSlices.push(sub);
+        esTotal += sub.byteLength;
       }
     }
     pos += 188;
+  }
+
+  let resolution = '';
+  if (esTotal >= 8) {
+    const esMerged = Buffer.concat(esSlices, esTotal);
+    resolution = extractResolutionFromElementaryStream(esMerged);
   }
 
   let bestPts = null;
   for (const arr of ptsByPid.values()) {
     if (!bestPts || arr.length > bestPts.length) bestPts = arr;
   }
-  if (!bestPts || bestPts.length < 5) return { fps: null, sampleCount: maxSamples };
+  if (!bestPts || bestPts.length < 5) {
+    return { fps: null, resolution, sampleCount: maxSamples };
+  }
 
   const WRAP_33 = 8589934592;
   const HALF_33 = 4294967296;
@@ -592,19 +908,28 @@ function extractMpegTsFpsFromBytes(buf) {
     const d = sortedPts[i] - sortedPts[i - 1];
     if (d >= 720 && d <= 9000) deltas.push(d);
   }
-  if (deltas.length < 3) return { fps: null, sampleCount: maxSamples };
+  if (deltas.length < 3) {
+    return { fps: null, resolution, sampleCount: maxSamples };
+  }
 
   deltas.sort((a, b) => a - b);
   const median = deltas[Math.floor(deltas.length / 2)];
-  return { fps: snapBroadcastFps(90000 / median), sampleCount: maxSamples };
+  return {
+    fps: snapBroadcastFps(90000 / median),
+    resolution,
+    sampleCount: maxSamples,
+  };
 }
 
-async function readStreamSliceForFps(body, maxBytes) {
-  if (!body || typeof body.getReader !== 'function') return null;
+async function readStreamSliceForTelemetry(body, maxBytes) {
+  if (!body || typeof body.getReader !== 'function') {
+    return { fps: null, resolution: '' };
+  }
   const reader = body.getReader();
   const chunks = [];
   let total = 0;
   let detectedFps = null;
+  let detectedRes = '';
   let lastCheck = 0;
 
   try {
@@ -617,8 +942,13 @@ async function readStreamSliceForFps(body, maxBytes) {
       if (total >= 180 * 1024 && total - lastCheck >= 96 * 1024) {
         lastCheck = total;
         const merged = Buffer.concat(chunks, total);
-        const check = extractMpegTsFpsFromBytes(merged);
-        if (check.fps !== null && check.sampleCount >= PROBE_TARGET_PTS_SAMPLES) {
+        const check = extractMpegTsTelemetryFromBytes(merged);
+        if (check.resolution) detectedRes = check.resolution;
+        if (
+          check.fps !== null &&
+          check.sampleCount >= PROBE_TARGET_PTS_SAMPLES &&
+          Boolean(detectedRes)
+        ) {
           detectedFps = check.fps;
           break;
         }
@@ -634,9 +964,61 @@ async function readStreamSliceForFps(body, maxBytes) {
     }
   }
 
-  if (detectedFps !== null) return detectedFps;
-  if (total < 564) return null;
-  return extractMpegTsFpsFromBytes(Buffer.concat(chunks, total)).fps;
+  if (detectedFps !== null) return { fps: detectedFps, resolution: detectedRes };
+  if (total < 564) return { fps: null, resolution: detectedRes };
+  const finalCheck = extractMpegTsTelemetryFromBytes(Buffer.concat(chunks, total));
+  return {
+    fps: finalCheck.fps,
+    resolution: finalCheck.resolution || detectedRes,
+  };
+}
+
+function parseBestMasterVariantOnNode(playlistText, baseUrl) {
+  const lines = playlistText.split(/\r?\n/);
+  const variants = [];
+  let pending = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+
+    if (trimmed.startsWith('#EXT-X-STREAM-INF:')) {
+      const bwM = trimmed.match(/BANDWIDTH=(\d+)/i);
+      const resM = trimmed.match(/RESOLUTION=(\d+)x(\d+)/i);
+      const fpsM = trimmed.match(/FRAME-RATE=([\d.]+)/i);
+      const width = resM ? Number.parseInt(resM[1], 10) : 0;
+      const height = resM ? Number.parseInt(resM[2], 10) : 0;
+      pending = {
+        width,
+        height,
+        resolution: width > 0 && height > 0 ? `${width}x${height}` : '',
+        bandwidth: bwM ? Number.parseInt(bwM[1], 10) : 0,
+        declaredFps: fpsM ? snapBroadcastFps(Number.parseFloat(fpsM[1])) : null,
+      };
+      continue;
+    }
+
+    if (trimmed.startsWith('#')) continue;
+
+    if (pending) {
+      try {
+        variants.push({ ...pending, url: new URL(trimmed, baseUrl).href });
+      } catch {
+        // Ignore
+      }
+      pending = null;
+    }
+  }
+
+  if (variants.length === 0) return null;
+  variants.sort((a, b) => {
+    const fpsA = a.declaredFps || 0;
+    const fpsB = b.declaredFps || 0;
+    if (fpsB !== fpsA && (fpsB >= 45 || fpsA >= 45)) return fpsB - fpsA;
+    if (b.height !== a.height) return b.height - a.height;
+    return b.bandwidth - a.bandwidth;
+  });
+  return variants[0];
 }
 
 async function probeStreamOnNode(streamUrl, refHeaders) {
@@ -645,7 +1027,7 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
   }
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 6000);
+  const timer = setTimeout(() => controller.abort(), 6200);
 
   const baseHeaders = {
     Accept: '*/*',
@@ -665,8 +1047,8 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
 
     const cType = (firstRes.headers.get('content-type') || '').toLowerCase();
     if (cType.includes('video/mp2t')) {
-      const fps = await readStreamSliceForFps(firstRes.body, PROBE_MAX_TS_BYTES);
-      return { ok: true, fps, resolution: '' };
+      const slice = await readStreamSliceForTelemetry(firstRes.body, PROBE_MAX_TS_BYTES);
+      return { ok: true, fps: slice.fps, resolution: slice.resolution };
     }
 
     const text = await firstRes.text();
@@ -675,36 +1057,25 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
 
     let mediaText = text;
     let mediaUrl = finalUrl;
-    let resolution = '';
+    let declaredResolution = '';
+    let declaredFps = null;
 
-    if (text.includes('#EXT-X-STREAM-INF:')) {
-      const lines = text.split(/\r?\n/);
-      for (let i = 0; i < lines.length; i += 1) {
-        const l = lines[i].trim();
-        if (l.startsWith('#EXT-X-STREAM-INF:')) {
-          const resM = l.match(/RESOLUTION=(\d+x\d+)/i);
-          const fpsM = l.match(/FRAME-RATE=([\d.]+)/i);
-          if (resM) resolution = resM[1];
-          if (fpsM) {
-            const f = snapBroadcastFps(Number.parseFloat(fpsM[1]));
-            if (f !== null) return { ok: true, fps: f, resolution };
-          }
-          const nextUri = (lines[i + 1] || '').trim();
-          if (nextUri && !nextUri.startsWith('#')) {
-            const subUrl = new URL(nextUri, finalUrl).href;
-            const subRes = await fetch(subUrl, {
-              method: 'GET',
-              redirect: 'follow',
-              headers: baseHeaders,
-              signal: controller.signal,
-            });
-            if (subRes.ok) {
-              mediaText = await subRes.text();
-              mediaUrl = subRes.url || subUrl;
-            }
-            break;
-          }
-        }
+    const bestMaster = parseBestMasterVariantOnNode(text, finalUrl);
+    if (bestMaster) {
+      declaredResolution = bestMaster.resolution;
+      declaredFps = bestMaster.declaredFps;
+      if (declaredFps !== null && declaredResolution) {
+        return { ok: true, fps: declaredFps, resolution: declaredResolution };
+      }
+      const subRes = await fetch(bestMaster.url, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: baseHeaders,
+        signal: controller.signal,
+      });
+      if (subRes.ok) {
+        mediaText = await subRes.text();
+        mediaUrl = subRes.url || bestMaster.url;
       }
     }
 
@@ -718,7 +1089,7 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
         // Ignore
       }
     }
-    if (segs.length === 0) return { ok: true, fps: null, resolution };
+    if (segs.length === 0) return { ok: true, fps: declaredFps, resolution: declaredResolution };
 
     const chosenSeg = segs.length >= 2 ? segs[segs.length - 2] : segs[segs.length - 1];
     const segRes = await fetch(chosenSeg, {
@@ -727,10 +1098,14 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
       headers: { ...baseHeaders, Range: `bytes=0-${PROBE_MAX_TS_BYTES - 1}` },
       signal: controller.signal,
     });
-    if (!segRes.ok) return { ok: true, fps: null, resolution };
+    if (!segRes.ok) return { ok: true, fps: declaredFps, resolution: declaredResolution };
 
-    const fps = await readStreamSliceForFps(segRes.body, PROBE_MAX_TS_BYTES);
-    return { ok: true, fps, resolution };
+    const slice = await readStreamSliceForTelemetry(segRes.body, PROBE_MAX_TS_BYTES);
+    return {
+      ok: true,
+      fps: slice.fps !== null ? slice.fps : declaredFps,
+      resolution: declaredResolution || slice.resolution || '',
+    };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Probe hatasi' };
   } finally {
@@ -761,7 +1136,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.0.0',
+      version: '1.1.0',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),

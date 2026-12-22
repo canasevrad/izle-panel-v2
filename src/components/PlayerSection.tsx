@@ -1395,6 +1395,20 @@ export function PlayerSection({
       setVideoResolution(nextRes);
       setVideoQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
 
+      if (
+        nextRes !== '-' &&
+        !isEphemeralSourceId(activeSource.id) &&
+        !isCinemaVirtualSourceId(activeSource.id) &&
+        activeSource.category !== 'cinema_vod'
+      ) {
+        reportTelemetryRef.current?.({
+          sourceId: activeSource.id,
+          variantIndex: activeVariantIndex,
+          fps: null,
+          resolution: nextRes,
+        });
+      }
+
       if (announceIfChanged && nextRes !== '-' && nextRes !== lastAnnouncedResRef.current) {
         const hadPrevious = Boolean(lastAnnouncedResRef.current);
         lastAnnouncedResRef.current = nextRes;
@@ -1460,6 +1474,7 @@ export function PlayerSection({
   }, [
     effectivePlaybackMode,
     activeSource,
+    activeVariantIndex,
     canViewContent,
     isMultiView,
     reloadNonce,

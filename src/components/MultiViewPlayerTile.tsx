@@ -345,6 +345,14 @@ export function MultiViewPlayerTile({
       const nextRes = formatResolution(video.videoWidth, video.videoHeight);
       setTileResolution(nextRes);
       setTileQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
+      if (nextRes !== '-' && source) {
+        reportTelemetryRef.current?.({
+          sourceId: source.id,
+          variantIndex: safeVariantIndex,
+          fps: null,
+          resolution: nextRes,
+        });
+      }
       if (announce && nextRes !== '-' && nextRes !== lastTileResRef.current) {
         lastTileResRef.current = nextRes;
         triggerTileStartupInfo(7500);
