@@ -68,10 +68,11 @@ import { isRemoteBackKey } from '../utils/tvEnvironment';
 const TV_PAGE_RENDER_BATCH = 60;
 const TV_QUICK_SEARCH_TERMS = ['beIN', 'S Sport', 'TRT', 'Ulusal', 'LOTR', '4K', 'Dublaj'] as const;
 
-export type IptvLiveSiblingEntry = {
+export type IptvSiblingQueueEntry = {
   itemId: string;
   title: string;
   urls: string[];
+  isVod: boolean;
   poster?: string;
 };
 
@@ -80,8 +81,8 @@ export type IptvPlaybackLaunchRequest = {
   urls: string[];
   isVod: boolean;
   poster?: string;
-  liveSiblingQueue?: IptvLiveSiblingEntry[];
-  liveSiblingIndex?: number;
+  siblingQueue?: IptvSiblingQueueEntry[];
+  siblingIndex?: number;
 };
 
 type IptvHubSectionProps = {
@@ -1481,6 +1482,43 @@ export function IptvHubSection({
     }
   }
 
+  const launchSeriesEpisodeWithQueue = useCallback(
+    (targetEp: IptvSeriesEpisode, seriesCard: IptvCatalogItem, allEpisodes: IptvSeriesEpisode[]) => {
+      const urls = prepareIptvStreamUrlsForPlayer(targetEp.streamUrl);
+      if (urls.length === 0) return;
+
+      const poster = seriesCard.poster || undefined;
+      const buildEpTitle = (ep: IptvSeriesEpisode) =>
+        `${seriesCard.name} • S${String(ep.season).padStart(2, '0')}E${String(
+          ep.episode,
+        ).padStart(2, '0')}${ep.title ? ` • ${ep.title}` : ''}`;
+
+      const siblingQueue: IptvSiblingQueueEntry[] = allEpisodes
+        .map((ep) => ({
+          itemId: `${seriesCard.id}::ep:${ep.id}`,
+          title: buildEpTitle(ep),
+          urls: prepareIptvStreamUrlsForPlayer(ep.streamUrl),
+          isVod: true,
+          poster,
+        }))
+        .filter((entry) => entry.urls.length > 0);
+
+      const targetItemId = `${seriesCard.id}::ep:${targetEp.id}`;
+      const mappedIdx = siblingQueue.findIndex((entry) => entry.itemId === targetItemId);
+
+      setActiveSeriesCard(null);
+      onLaunchIptvPlayback({
+        title: buildEpTitle(targetEp),
+        urls,
+        isVod: true,
+        poster,
+        siblingQueue: siblingQueue.length > 0 ? siblingQueue : undefined,
+        siblingIndex: mappedIdx >= 0 ? mappedIdx : 0,
+      });
+    },
+    [onLaunchIptvPlayback],
+  );
+
   const handleOpenItem = useCallback(
     (item: IptvCatalogItem, sourceListContext?: IptvCatalogItem[]) => {
       const owningServer =
@@ -1509,42 +1547,53 @@ export function IptvHubSection({
       const playableUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
       if (playableUrls.length === 0) return;
 
-      // Canli kanal aciliyorsa LG Kumanda CH+ / CH- tuslariyla dogrudan bu klasor/arama icinde
-      // zap yapabilmek icin kardes canli kanal listesini hazirla:
-      let liveSiblingQueue: IptvLiveSiblingEntry[] | undefined;
-      let liveSiblingIndex: number | undefined;
+      // Hem Canli Kanal hem VOD Film acilislarinda (Klasor, M3U veya Tumunde Ara fark etmeksizin)
+      // oynaticidaki ◀ / ▶ (Onceki / Sonraki) ve CH+/CH- tuslarinin KENDI LISTESI ICINDE gecis yapmasi icin kuyruk olustur:
+      let siblingQueue: IptvSiblingQueueEntry[] | undefined;
+      let siblingIndex: number | undefined;
 
-      if (item.kind === 'live') {
-        const rawPool = sourceListContext ?? activeFullGridList;
-        const liveOnly = rawPool.filter(
-          (cand) => cand.kind === 'live' && !isFakeSeparatorItemTitle(cand.name),
-        );
-        const foundIdx = liveOnly.findIndex((cand) => cand.id === item.id);
-        if (foundIdx >= 0 && liveOnly.length > 1) {
-          const windowStart = Math.max(0, foundIdx - 100);
-          const windowEnd = Math.min(liveOnly.length, windowStart + 220);
-          const sliced = liveOnly.slice(windowStart, windowEnd);
-          liveSiblingQueue = sliced
-            .map((cand) => ({
-              itemId: cand.id,
-              title: cand.name,
-              urls: prepareIptvStreamUrlsForPlayer(cand.streamUrl, cand.fallbackTsUrl),
-              poster: cand.poster || undefined,
-            }))
-            .filter((entry) => entry.urls.length > 0);
-          const mappedIdx = liveSiblingQueue.findIndex((entry) => entry.itemId === item.id);
-          liveSiblingIndex = mappedIdx >= 0 ? mappedIdx : 0;
+      const rawPool = sourceListContext ?? activeFullGridList;
+      const playableSiblings = rawPool.filter((cand) => {
+        if (cand.kind === 'series') return false;
+        if (isFakeSeparatorItemTitle(cand.name) && cand.id !== item.id) return false;
+        // Ortak Aramada "Tumu" seciliyse canli kanaldayken canlilar arasinda, filmdeyken filmler arasinda gez:
+        if (isGlobalSearchActive && globalKindFilter === 'all') {
+          return cand.kind === item.kind;
         }
+        return true;
+      });
+
+      const foundIdx = playableSiblings.findIndex((cand) => cand.id === item.id);
+      if (foundIdx >= 0 && playableSiblings.length > 0) {
+        const windowStart = Math.max(0, foundIdx - 200);
+        const windowEnd = Math.min(playableSiblings.length, windowStart + 450);
+        const sliced = playableSiblings.slice(windowStart, windowEnd);
+        siblingQueue = sliced
+          .map((cand) => ({
+            itemId: cand.id,
+            title: cand.serverName && isGlobalSearchActive
+              ? `${cand.name} (${cand.serverName})`
+              : cand.name,
+            urls: prepareIptvStreamUrlsForPlayer(cand.streamUrl, cand.fallbackTsUrl),
+            isVod: cand.kind === 'vod',
+            poster: cand.poster || undefined,
+          }))
+          .filter((entry) => entry.urls.length > 0);
+        const mappedIdx = siblingQueue.findIndex((entry) => entry.itemId === item.id);
+        siblingIndex = mappedIdx >= 0 ? mappedIdx : 0;
       }
 
       snapshotScrollAndItemBeforePlay(item.id);
       onLaunchIptvPlayback({
-        title: item.name,
+        title:
+          item.serverName && isGlobalSearchActive
+            ? `${item.name} (${item.serverName})`
+            : item.name,
         urls: playableUrls,
         isVod: item.kind === 'vod',
         poster: item.poster || undefined,
-        liveSiblingQueue,
-        liveSiblingIndex,
+        siblingQueue,
+        siblingIndex,
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1552,6 +1601,8 @@ export function IptvHubSection({
       activeFullGridList,
       browseKind,
       contextKey,
+      globalKindFilter,
+      isGlobalSearchActive,
       onLaunchIptvPlayback,
       selectedFolderId,
       selectedServer,
@@ -1610,19 +1661,7 @@ export function IptvHubSection({
           const ep = activeSeasonEpisodes[focusedEpisodeIndex];
           if (ep) {
             event.preventDefault();
-            const urls = prepareIptvStreamUrlsForPlayer(ep.streamUrl);
-            const fullTitle = `${activeSeriesCard.name} • S${String(ep.season).padStart(
-              2,
-              '0',
-            )}E${String(ep.episode).padStart(2, '0')}`;
-            const poster = activeSeriesCard.poster || undefined;
-            setActiveSeriesCard(null);
-            onLaunchIptvPlayback({
-              title: fullTitle,
-              urls,
-              isVod: true,
-              poster,
-            });
+            launchSeriesEpisodeWithQueue(ep, activeSeriesCard, seriesEpisodes);
           }
         }
         return;
@@ -1714,8 +1753,9 @@ export function IptvHubSection({
     handleOpenItem,
     isCompactLiveGridActive,
     isGlobalSearchActive,
-    onLaunchIptvPlayback,
+    launchSeriesEpisodeWithQueue,
     onSwitchToLiveTv,
+    seriesEpisodes,
   ]);
 
   function handleForceReloadActiveCatalog() {
@@ -2347,11 +2387,23 @@ export function IptvHubSection({
                             fav.streamUrl,
                             fav.fallbackTsUrl,
                           );
+                          const favQueue: IptvSiblingQueueEntry[] = iptvFavorites
+                            .map((f) => ({
+                              itemId: f.favKey,
+                              title: f.name,
+                              urls: prepareIptvStreamUrlsForPlayer(f.streamUrl, f.fallbackTsUrl),
+                              isVod: f.kind === 'vod',
+                              poster: f.poster || undefined,
+                            }))
+                            .filter((entry) => entry.urls.length > 0);
+                          const favIdx = favQueue.findIndex((entry) => entry.itemId === fav.favKey);
                           onLaunchIptvPlayback({
                             title: fav.name,
                             urls,
                             isVod: fav.kind === 'vod',
                             poster: fav.poster || undefined,
+                            siblingQueue: favQueue.length > 0 ? favQueue : undefined,
+                            siblingIndex: favIdx >= 0 ? favIdx : 0,
                           });
                         }}
                         className="min-w-0 flex-1 cursor-pointer"
@@ -3346,17 +3398,7 @@ export function IptvHubSection({
                           <button
                             type="button"
                             onClick={() => {
-                              const urls = prepareIptvStreamUrlsForPlayer(ep.streamUrl);
-                              const fullTitle = `${activeSeriesCard.name} • S${String(
-                                ep.season,
-                              ).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
-                              setActiveSeriesCard(null);
-                              onLaunchIptvPlayback({
-                                title: fullTitle,
-                                urls,
-                                isVod: true,
-                                poster: activeSeriesCard.poster || undefined,
-                              });
+                              launchSeriesEpisodeWithQueue(ep, activeSeriesCard, seriesEpisodes);
                             }}
                             className="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-bold text-zinc-950 hover:bg-emerald-300"
                           >

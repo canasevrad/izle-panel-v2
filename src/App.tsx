@@ -10,8 +10,8 @@ import type { BulkCinemaImportItem } from './components/CinemaVodImportModal';
 import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
 import {
   IptvHubSection,
-  type IptvLiveSiblingEntry,
   type IptvPlaybackLaunchRequest,
+  type IptvSiblingQueueEntry,
 } from './components/IptvHubSection';
 import { PlayerSection } from './components/PlayerSection';
 import { SourceListPanel } from './components/SourceListPanel';
@@ -64,7 +64,10 @@ import type {
 } from './types/stream';
 import {
   CINEMA_VIRTUAL_SOURCE_PREFIX,
+  customSourceToCatalogItem,
+  getCinemaItemKey,
   isCinemaVirtualSourceId,
+  parseSeasonEpisodeTag,
   loadCinemaProgressMap,
   loadCinemaWatchlist,
   recordCinemaLaunchHistory,
@@ -130,8 +133,9 @@ export default function App() {
   const [iptvVirtualSource, setIptvVirtualSource] = useState<StreamSource | null>(null);
   const [lastIptvLaunch, setLastIptvLaunch] = useState<IptvPlaybackLaunchRequest | null>(null);
   const [iptvZapOsd, setIptvZapOsd] = useState('');
-  const iptvLiveQueueRef = useRef<IptvLiveSiblingEntry[]>([]);
-  const iptvLiveQueueIdxRef = useRef<number>(-1);
+  const iptvSiblingQueueRef = useRef<IptvSiblingQueueEntry[]>([]);
+  const iptvSiblingIdxRef = useRef<number>(-1);
+  const prevIptvSiblingIdxRef = useRef<number>(-1);
   const iptvZapOsdTimerRef = useRef<number | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
@@ -1041,21 +1045,46 @@ export default function App() {
 
   const computeStepTarget = useCallback(
     (step: 1 | -1): StreamSource | null => {
+      const currentInVisibleIdx = enabledVisibleSources.findIndex(
+        (source) => source.id === activeSourceId,
+      );
+      if (currentInVisibleIdx >= 0 && enabledVisibleSources.length > 0) {
+        return enabledVisibleSources[
+          (currentInVisibleIdx + step + enabledVisibleSources.length) %
+            enabledVisibleSources.length
+        ];
+      }
+
+      // Eger aktif kanal o an secili filtrede (orn. Mac Yayinlari) degilse (orn. TV veya Film kategorisindeyse),
+      // Mac Yayinlari'na atlamak yerine kanalin KENDI kategorisi icinde ileri/geri gec!
+      const currentLiveObj = accessibleSources.find(
+        (source) => source.id === activeSourceId && source.enabled,
+      );
+      if (currentLiveObj) {
+        const sameCategoryPool = accessibleSources.filter(
+          (source) => source.enabled && source.category === currentLiveObj.category,
+        );
+        if (sameCategoryPool.length > 0) {
+          const catIdx = sameCategoryPool.findIndex((s) => s.id === currentLiveObj.id);
+          const safeCatIdx = catIdx >= 0 ? catIdx : 0;
+          setSelectedCategoryFilter(currentLiveObj.category);
+          return sameCategoryPool[
+            (safeCatIdx + step + sameCategoryPool.length) % sameCategoryPool.length
+          ];
+        }
+      }
+
       if (enabledVisibleSources.length === 0) {
         setPlayerState('failed');
         setPlayerMessage('Secili listede etkin kaynak yok.');
         return null;
       }
 
-      const currentIndex = enabledVisibleSources.findIndex(
-        (source) => source.id === activeSourceId,
-      );
-      const safeIndex = currentIndex >= 0 ? currentIndex : 0;
       return enabledVisibleSources[
-        (safeIndex + step + enabledVisibleSources.length) % enabledVisibleSources.length
+        (step > 0 ? 0 : enabledVisibleSources.length - 1) % enabledVisibleSources.length
       ];
     },
-    [activeSourceId, enabledVisibleSources],
+    [accessibleSources, activeSourceId, enabledVisibleSources],
   );
 
   useEffect(() => {
@@ -1127,30 +1156,32 @@ export default function App() {
     }, 2400);
   }, []);
 
-  const stepIptvLiveChannel = useCallback(
-    (step: 1 | -1): boolean => {
-      if (!isIptvTheaterActive) return false;
-      const queue = iptvLiveQueueRef.current;
-      if (queue.length <= 1) return false;
-
-      const curIdx = iptvLiveQueueIdxRef.current >= 0 ? iptvLiveQueueIdxRef.current : 0;
-      const nextIdx = (curIdx + step + queue.length) % queue.length;
-      const target = queue[nextIdx];
+  const launchIptvQueueIndex = useCallback(
+    (targetIdx: number): boolean => {
+      const queue = iptvSiblingQueueRef.current;
+      if (targetIdx < 0 || targetIdx >= queue.length) return false;
+      const target = queue[targetIdx];
       if (!target || target.urls.length === 0) return false;
 
-      iptvLiveQueueIdxRef.current = nextIdx;
+      if (iptvSiblingIdxRef.current >= 0 && iptvSiblingIdxRef.current !== targetIdx) {
+        prevIptvSiblingIdxRef.current = iptvSiblingIdxRef.current;
+      }
+      iptvSiblingIdxRef.current = targetIdx;
       iptvRuntimeCache.lastPlayedItemId = target.itemId;
 
       const cleanUrls = target.urls.map((u) => withFreshStreamAttemptParams(u));
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
-      const computedLabels = cleanUrls.map((u) => (isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS'));
+      const computedLabels = cleanUrls.map((u, idx) => {
+        if (target.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+        return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
+      });
 
       const virtualSource: StreamSource = {
         id: virtualId,
         name: target.title,
         url: cleanUrls[0],
         urls: cleanUrls,
-        category: 'tv',
+        category: target.isVod ? 'cinema_vod' : 'tv',
         enabled: true,
         cinemaMeta: {
           ...(target.poster ? { poster: target.poster } : {}),
@@ -1161,10 +1192,10 @@ export default function App() {
       setLastIptvLaunch({
         title: target.title,
         urls: target.urls,
-        isVod: false,
+        isVod: target.isVod,
         poster: target.poster,
-        liveSiblingQueue: queue,
-        liveSiblingIndex: nextIdx,
+        siblingQueue: queue,
+        siblingIndex: targetIdx,
       });
       setIptvVirtualSource(virtualSource);
       prevActiveSourceIdRef.current = virtualId;
@@ -1175,10 +1206,183 @@ export default function App() {
       setActiveVariantIndex(0);
       setActiveSourceId(virtualId);
       setReloadNonce((prev) => prev + 1);
-      showIptvZapBanner(`📡 ${nextIdx + 1}/${queue.length} • ${target.title}`);
+      showIptvZapBanner(`📡 ${targetIdx + 1}/${queue.length} • ${target.title}`);
       return true;
     },
-    [isIptvTheaterActive, showIptvZapBanner],
+    [showIptvZapBanner],
+  );
+
+  const stepIptvQueueItem = useCallback(
+    (step: 1 | -1): boolean => {
+      if (!isIptvTheaterActive) return false;
+      const queue = iptvSiblingQueueRef.current;
+      if (queue.length <= 1) {
+        showIptvZapBanner('📡 Bu IPTV listesinde tek icerik bulunuyor');
+        // KRITIK: true dondur ki ASLA Canli TV Mac Yayinlari listesine sizmasin!
+        return true;
+      }
+      const curIdx = iptvSiblingIdxRef.current >= 0 ? iptvSiblingIdxRef.current : 0;
+      const nextIdx = (curIdx + step + queue.length) % queue.length;
+      return launchIptvQueueIndex(nextIdx) || true;
+    },
+    [isIptvTheaterActive, launchIptvQueueIndex, showIptvZapBanner],
+  );
+
+  const stepCinemaTheaterItem = useCallback(
+    (step: 1 | -1): boolean => {
+      if (!isCinemaTheaterActive) return false;
+
+      // 1. Acik olan Sinema kaydi cok bolumlu bir diziyse dogrudan Onceki / Sonraki bolume gec!
+      if (
+        cinemaVirtualSource &&
+        cinemaVirtualSource.cinemaMeta?.mediaType === 'series' &&
+        activeVariantUrls.length > 1
+      ) {
+        const nextVar =
+          (safeActiveVariantIndex + step + activeVariantUrls.length) % activeVariantUrls.length;
+        const labels = cinemaVirtualSource.cinemaMeta?.variantLabels ?? [];
+        const chosenLabel = getSourceVariantLabel(nextVar, labels);
+        const baseTitle =
+          customCinemaSources.find(
+            (s) => getCinemaItemKey(customSourceToCatalogItem(s)) === activeCinemaItemKey,
+          )?.name ?? cinemaVirtualSource.name.split(' • ')[0];
+        const nextDisplayTitle = chosenLabel ? `${baseTitle} • ${chosenLabel}` : baseTitle;
+
+        setCinemaVirtualSource((prev) =>
+          prev ? { ...prev, name: nextDisplayTitle } : prev,
+        );
+        setCinemaResumeSec(0);
+        handleSelectActiveVariant(nextVar);
+        showIptvZapBanner(`🎬 ${nextDisplayTitle}`);
+        return true;
+      }
+
+      // 2. Tekil filmse kisisel Sinema arsivindeki (customCinemaSources) siradaki / onceki filme gec!
+      if (customCinemaSources.length > 1) {
+        const curIdx = customCinemaSources.findIndex(
+          (s) => getCinemaItemKey(customSourceToCatalogItem(s)) === activeCinemaItemKey,
+        );
+        const safeIdx = curIdx >= 0 ? curIdx : 0;
+        const nextSrc =
+          customCinemaSources[
+            (safeIdx + step + customCinemaSources.length) % customCinemaSources.length
+          ];
+        if (nextSrc) {
+          const urls = nextSrc.urls?.length ? nextSrc.urls : [nextSrc.url];
+          const labels = urls.map((_, idx) =>
+            getSourceVariantLabel(idx, nextSrc.cinemaMeta?.variantLabels),
+          );
+          const chosenLabel = labels[0] ?? '';
+          const se = parseSeasonEpisodeTag(chosenLabel);
+          const catItem = customSourceToCatalogItem(nextSrc);
+          const nextKey = getCinemaItemKey(catItem);
+          const updatedHistory = recordCinemaLaunchHistory(favoriteScope, {
+            itemKey: nextKey,
+            imdbId: nextSrc.cinemaMeta?.imdbId,
+            customSourceId: nextSrc.id,
+            mediaType: nextSrc.cinemaMeta?.mediaType ?? 'movie',
+            title: nextSrc.name,
+            poster: nextSrc.cinemaMeta?.poster,
+            backdrop: nextSrc.cinemaMeta?.backdrop,
+            year: nextSrc.cinemaMeta?.year,
+            rating: nextSrc.cinemaMeta?.rating,
+            season: se?.season,
+            episode: se?.episode,
+            episodeTitle: chosenLabel,
+            variantIndex: 0,
+            variantLabel: chosenLabel,
+          });
+          setCinemaProgressMap(updatedHistory);
+          const savedProg = cinemaProgressMap[nextKey];
+          const resumeSec =
+            savedProg && savedProg.variantIndex === 0 && savedProg.positionSec > 15
+              ? Math.floor(savedProg.positionSec)
+              : 0;
+          const displayTitle =
+            nextSrc.cinemaMeta?.mediaType === 'series' && chosenLabel
+              ? `${nextSrc.name} • ${chosenLabel}`
+              : nextSrc.name;
+
+          const virtualId = `${CINEMA_VIRTUAL_SOURCE_PREFIX}${nextKey}`;
+          setCinemaVirtualSource({
+            id: virtualId,
+            name: displayTitle,
+            url: urls[0],
+            urls,
+            category: 'cinema_vod',
+            enabled: true,
+            cinemaMeta: {
+              ...nextSrc.cinemaMeta,
+              variantLabels: labels,
+            },
+          });
+          setActiveCinemaItemKey(nextKey);
+          setCinemaResumeSec(resumeSec);
+          prevActiveSourceIdRef.current = virtualId;
+          triedInCycleRef.current = new Set([virtualId]);
+          triedVariantsInSourceRef.current = new Set([0]);
+          failedAutoOpenAttemptRef.current = '';
+          sourceLoadStartedAtRef.current = Date.now();
+          setActiveVariantIndex(0);
+          setActiveSourceId(virtualId);
+          setReloadNonce((prev) => prev + 1);
+          showIptvZapBanner(`🎬 ${displayTitle}`);
+          return true;
+        }
+      }
+
+      showIptvZapBanner('🎬 Sinema arsivinde baska kayit bulunmuyor');
+      // KRITIK: true dondur ki ASLA Canli TV Mac Yayinlari listesine sizmasin!
+      return true;
+    },
+    [
+      activeCinemaItemKey,
+      activeVariantUrls.length,
+      cinemaProgressMap,
+      cinemaVirtualSource,
+      customCinemaSources,
+      favoriteScope,
+      handleSelectActiveVariant,
+      isCinemaTheaterActive,
+      safeActiveVariantIndex,
+      showIptvZapBanner,
+    ],
+  );
+
+  const stepActiveWorkspaceItem = useCallback(
+    (step: 1 | -1): boolean => {
+      if (isIptvTheaterActive) {
+        return stepIptvQueueItem(step);
+      }
+      if (isCinemaTheaterActive) {
+        return stepCinemaTheaterItem(step);
+      }
+      // Canli TV'de Anlik Link (ephemeralSource) aciksa ve birden fazla linki varsa kendi icinde don, yoksa Canli TV'ye gecme:
+      if (ephemeralSource && activeSourceId === ephemeralSource.id) {
+        if (activeVariantUrls.length > 1) {
+          const nextVar =
+            (safeActiveVariantIndex + step + activeVariantUrls.length) %
+            activeVariantUrls.length;
+          handleSelectActiveVariant(nextVar);
+        } else {
+          showIptvZapBanner('⚡ Anlik yayinda tek link bulunuyor');
+        }
+        return true;
+      }
+      return false;
+    },
+    [
+      activeSourceId,
+      activeVariantUrls.length,
+      ephemeralSource,
+      handleSelectActiveVariant,
+      isCinemaTheaterActive,
+      isIptvTheaterActive,
+      safeActiveVariantIndex,
+      showIptvZapBanner,
+      stepCinemaTheaterItem,
+      stepIptvQueueItem,
+    ],
   );
 
   const handleReturnFromDetachedTheater = useCallback(() => {
@@ -1232,7 +1436,16 @@ export default function App() {
     playbackMode,
     videoRef,
     onSelectSource: selectSourceBase,
-    onZapPreviousChannel: zapToPreviousChannel,
+    onZapPreviousChannel: () => {
+      if (isIptvTheaterActive) {
+        if (prevIptvSiblingIdxRef.current >= 0) {
+          launchIptvQueueIndex(prevIptvSiblingIdxRef.current);
+        }
+        return;
+      }
+      if (isCinemaTheaterActive) return;
+      zapToPreviousChannel();
+    },
     onToggleAutoSwitch: () => setAutoSwitch((prev) => !prev),
     onCycleVariant: cycleActiveVariant,
     onSeekToLive: () => {
@@ -1240,7 +1453,7 @@ export default function App() {
     },
     onReloadSource: reloadActiveSource,
     onPreviousSource: () => {
-      if (stepIptvLiveChannel(-1)) return;
+      if (stepActiveWorkspaceItem(-1)) return;
       const target = computeStepTarget(-1);
       if (target) {
         selectSourceBase(target.id);
@@ -1248,7 +1461,7 @@ export default function App() {
       }
     },
     onNextSource: () => {
-      if (stepIptvLiveChannel(1)) return;
+      if (stepActiveWorkspaceItem(1)) return;
       const target = computeStepTarget(1);
       if (target) {
         selectSourceBase(target.id);
@@ -1300,7 +1513,7 @@ export default function App() {
   );
 
   const switchToNextSource = useCallback(() => {
-    if (stepIptvLiveChannel(1)) return;
+    if (stepActiveWorkspaceItem(1)) return;
     const target = computeStepTarget(1);
     if (!target) return;
     selectSourceBase(target.id);
@@ -1314,11 +1527,11 @@ export default function App() {
     selectSourceBase,
     setFocusedSourceId,
     setTvFocusArea,
-    stepIptvLiveChannel,
+    stepActiveWorkspaceItem,
   ]);
 
   const switchToPreviousSource = useCallback(() => {
-    if (stepIptvLiveChannel(-1)) return;
+    if (stepActiveWorkspaceItem(-1)) return;
     const target = computeStepTarget(-1);
     if (!target) return;
     selectSourceBase(target.id);
@@ -1332,7 +1545,7 @@ export default function App() {
     selectSourceBase,
     setFocusedSourceId,
     setTvFocusArea,
-    stepIptvLiveChannel,
+    stepActiveWorkspaceItem,
   ]);
 
   const handleRemoteOpenSource = useCallback(
@@ -1453,6 +1666,16 @@ export default function App() {
       return 'Sonraki kanala gecildi';
     },
     onRemoteZap: () => {
+      if (isIptvTheaterActive) {
+        if (prevIptvSiblingIdxRef.current >= 0) {
+          launchIptvQueueIndex(prevIptvSiblingIdxRef.current);
+          return 'Onceki IPTV kanalina donuldu';
+        }
+        return 'Onceki IPTV kanali yok';
+      }
+      if (isCinemaTheaterActive) {
+        return 'Sinema modunda Zap aktif degil';
+      }
       zapToPreviousChannel();
       return 'Onceki kanala donuldu (Zap)';
     },
@@ -1948,8 +2171,8 @@ export default function App() {
       }
     }
 
-    // 2. Kanalin tum yedekleri denendiyse ve Oto Gecis aciksa siradaki kanala gec:
-    if (!autoSwitch) return;
+    // 2. Kanalin tum yedekleri denendiyse ve Oto Gecis aciksa (yalnizca Canli TV'de!) siradaki kanala gec:
+    if (!autoSwitch || isDetachedTheaterActive) return;
 
     triedInCycleRef.current.add(activeSource.id);
     const currentIndex = enabledVisibleSources.findIndex(
@@ -1986,6 +2209,7 @@ export default function App() {
     activeVariantUrls.length,
     safeActiveVariantIndex,
     enabledVisibleSources,
+    isDetachedTheaterActive,
     isMultiView,
     selectSourceWithVariant,
   ]);
@@ -2640,16 +2864,23 @@ export default function App() {
         setMultiViewMode('single');
       }
 
-      if (
-        !request.isVod &&
-        request.liveSiblingQueue &&
-        request.liveSiblingQueue.length > 1
-      ) {
-        iptvLiveQueueRef.current = request.liveSiblingQueue;
-        iptvLiveQueueIdxRef.current = request.liveSiblingIndex ?? 0;
+      if (request.siblingQueue && request.siblingQueue.length > 0) {
+        const nextIdx = request.siblingIndex ?? 0;
+        if (
+          iptvSiblingQueueRef.current === request.siblingQueue &&
+          iptvSiblingIdxRef.current >= 0 &&
+          iptvSiblingIdxRef.current !== nextIdx
+        ) {
+          prevIptvSiblingIdxRef.current = iptvSiblingIdxRef.current;
+        } else {
+          prevIptvSiblingIdxRef.current = -1;
+        }
+        iptvSiblingQueueRef.current = request.siblingQueue;
+        iptvSiblingIdxRef.current = nextIdx;
       } else {
-        iptvLiveQueueRef.current = [];
-        iptvLiveQueueIdxRef.current = -1;
+        iptvSiblingQueueRef.current = [];
+        iptvSiblingIdxRef.current = -1;
+        prevIptvSiblingIdxRef.current = -1;
       }
 
       setLastIptvLaunch(request);
