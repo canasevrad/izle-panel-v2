@@ -68,6 +68,8 @@ export type IptvCategoryFolder = {
   isTurkishPriority?: boolean;
 };
 
+export type IptvGlobalSearchScope = 'all' | 'live' | 'vod' | 'series';
+
 export type IptvCatalogItem = {
   id: string;
   seriesId?: string;
@@ -82,6 +84,8 @@ export type IptvCatalogItem = {
   group?: string;
   plot?: string;
   genre?: string;
+  serverId?: string;
+  serverName?: string;
 };
 
 export type IptvSeriesEpisode = {
@@ -124,6 +128,20 @@ export type ParsedRawM3uCatalog = {
 
 // Oynaticiya gidip "← IPTV Gezgini" ile geri donuldugunde hicbir ag beklemesi veya sifirlama
 // yasanmamasi icin katalog, arama ve kaydirma (scroll) konumunu tutan bellek onbellegi:
+export type GlobalSearchRuntimeSnapshot = {
+  isActive: boolean;
+  inputQuery: string;
+  submittedQuery: string;
+  scope: IptvGlobalSearchScope;
+  kindFilter: IptvGlobalSearchScope;
+  serverFilterId: string;
+  onlyPlayableServers: boolean;
+  results: IptvCatalogItem[];
+  totalMatchedCount: number;
+  scannedCount: number;
+  targetServerCount: number;
+};
+
 export const iptvRuntimeCache = {
   foldersByContext: new Map<string, IptvCategoryFolder[]>(),
   itemsByContextFolder: new Map<string, IptvCatalogItem[]>(),
@@ -133,6 +151,19 @@ export const iptvRuntimeCache = {
   lastPlayedItemId: '',
   windowScrollY: 0,
   poolScrollTop: 0,
+  globalSearch: {
+    isActive: false,
+    inputQuery: '',
+    submittedQuery: '',
+    scope: 'all',
+    kindFilter: 'all',
+    serverFilterId: 'all',
+    onlyPlayableServers: true,
+    results: [],
+    totalMatchedCount: 0,
+    scannedCount: 0,
+    targetServerCount: 0,
+  } as GlobalSearchRuntimeSnapshot,
 };
 
 const DEFAULT_UI_SESSION: IptvUiSessionState = {
@@ -232,10 +263,10 @@ export function saveIptvUiSession(patch: Partial<IptvUiSessionState>): IptvUiSes
 }
 
 const TR_FOLDER_REGEX =
-  /(?:\bTR\b|TR[:|\-_/\]]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|S[İI]NEMA\s*TV|BEIN|EXXEN|TAB[İI][İI]|GA[İI]N|BLU\s*TV|\bTOD\b|T[İI]V[İI]BU|D-?SMART|KABLO\s*TV|S\s*SPORT)/i;
+  /(?:\bTR\b|TR[:|\-_/\]•]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|S[İI]NEMA\s*TV|BEIN\s*(?:TR|T[ÜU]RK|HABER|[İI]Z|GURME)|EXXEN|TAB[İI][İI]|GA[İI]N|BLU\s*TV|\bTOD\b|T[İI]V[İI]BU|D-?SMART|KABLO\s*TV|S\s*SPORT)/i;
 
 const TR_ITEM_REGEX =
-  /(?:\bTR\b|TR[:|\-_/\]]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|\bTRT\b|\bATV\b|KANAL\s*D|SHOW\s*TV|STAR\s*TV|NOW\s*TV|\bTV\s*8\b|KANAL\s*7|BEYAZ\s*TV|TEVE\s*2|HABERT[ÜU]RK|CNN\s*T[ÜU]RK|\bNTV\b|A\s*HABER|HALK\s*TV|S[ÖO]ZC[ÜU]|TELE\s*1|\bKRT\b|BEIN\s*SPORTS|S\s*SPORT|T[İI]V[İI]BU|TAB[İI][İI]|EXXEN|GA[İI]N|BLU\s*TV|\bTOD\b|D-?SMART)/i;
+  /(?:\bTR\b|TR[:|\-_/\]•]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|[ğĞşŞıİ]|Y[ÜU]Z[ÜU]KLER[İI]N\s*EFEND[İI]S[İI]|\bTRT\b|\bATV\b|KANAL\s*D|SHOW\s*TV|STAR\s*TV|NOW\s*TV|\bTV\s*8\b|KANAL\s*7|BEYAZ\s*TV|TEVE\s*2|HABERT[ÜU]RK|CNN\s*T[ÜU]RK|\bNTV\b|A\s*HABER|HALK\s*TV|S[ÖO]ZC[ÜU]|TELE\s*1|\bKRT\b|BEIN\s*(?:SPORTS\s*)?(?:TR|T[ÜU]RK|HABER|[İI]Z|GURME)|S\s*SPORT|T[İI]V[İI]BU|TAB[İI][İI]|EXXEN|GA[İI]N|BLU\s*TV|\bTOD\b|D-?SMART)/i;
 
 export function isTurkishPriorityFolder(name: string): boolean {
   return TR_FOLDER_REGEX.test(name);
@@ -1295,4 +1326,291 @@ export async function fetchRemoteRawM3uText(m3uUrl: string): Promise<{
   } catch {
     return { ok: false, content: '', truncated: false, error: 'M3U baglanti hatasi.' };
   }
+}
+
+// -------------------------------------------------------------------------
+// Tum Sunucularda Akilli Arama (LOTR <-> Yuzuklerin Efendisi / Bein + TR En Ustte!)
+// -------------------------------------------------------------------------
+export function foldTrSearchText(input: string): string {
+  return String(input || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+type SmartSearchClause = {
+  exactTokens: string[];
+  subTokens: string[];
+};
+
+const CLIENT_SEARCH_ALIAS_GROUPS: ReadonlyArray<{
+  shortTokens: string[];
+  phrases: string[];
+}> = [
+  { shortTokens: ['lotr'], phrases: ['yuzuklerin efendisi', 'lord of the rings'] },
+  { shortTokens: ['got'], phrases: ['game of thrones', 'taht oyunlari'] },
+  { shortTokens: ['hotd'], phrases: ['house of the dragon'] },
+  { shortTokens: ['hp'], phrases: ['harry potter'] },
+  { shortTokens: ['sw'], phrases: ['star wars', 'yildiz savaslari'] },
+  { shortTokens: ['potc'], phrases: ['pirates of the caribbean', 'karayip korsanlari'] },
+  { shortTokens: ['ff'], phrases: ['fast and furious', 'fast furious', 'hizli ve ofkeli'] },
+  { shortTokens: ['mi'], phrases: ['mission impossible', 'gorevimiz tehlike'] },
+  { shortTokens: ['bjk'], phrases: ['besiktas'] },
+  { shortTokens: ['gs'], phrases: ['galatasaray'] },
+  { shortTokens: ['fb'], phrases: ['fenerbahce'] },
+  { shortTokens: ['ucl'], phrases: ['champions league', 'sampiyonlar ligi'] },
+];
+
+export function buildSmartSearchClauses(rawQuery: string): SmartSearchClause[] {
+  const folded = foldTrSearchText(rawQuery);
+  if (!folded) return [];
+  const queryTokens = folded.split(/\s+/).filter(Boolean);
+
+  for (const grp of CLIENT_SEARCH_ALIAS_GROUPS) {
+    const allForms = [...grp.shortTokens, ...grp.phrases];
+    if (allForms.includes(folded)) {
+      const clauses: SmartSearchClause[] = [];
+      for (const st of grp.shortTokens) {
+        clauses.push({ exactTokens: [st], subTokens: [] });
+      }
+      for (const ph of grp.phrases) {
+        clauses.push({ exactTokens: [], subTokens: ph.split(/\s+/).filter(Boolean) });
+      }
+      return clauses;
+    }
+  }
+
+  for (let i = 0; i < queryTokens.length; i += 1) {
+    const tok = queryTokens[i];
+    for (const grp of CLIENT_SEARCH_ALIAS_GROUPS) {
+      if (grp.shortTokens.includes(tok)) {
+        const rest = queryTokens.filter((_, idx) => idx !== i);
+        const clauses: SmartSearchClause[] = [{ exactTokens: [tok], subTokens: rest }];
+        for (const ph of grp.phrases) {
+          clauses.push({
+            exactTokens: [],
+            subTokens: [...ph.split(/\s+/).filter(Boolean), ...rest],
+          });
+        }
+        return clauses;
+      }
+    }
+  }
+
+  return [{ exactTokens: [], subTokens: queryTokens }];
+}
+
+export function scoreSmartSearchItem(
+  item: Pick<IptvCatalogItem, 'name' | 'group'>,
+  clauses: SmartSearchClause[],
+  foldedQuery: string,
+): number {
+  const foldedTitle = foldTrSearchText(item.name);
+  if (!foldedTitle) return 0;
+  const foldedCat = foldTrSearchText(item.group || '');
+  const combined = foldedCat ? `${foldedTitle} ${foldedCat}` : foldedTitle;
+  const titleWords = foldedTitle.split(/\s+/).filter(Boolean);
+  const combinedWords = combined.split(/\s+/).filter(Boolean);
+
+  let matched = false;
+  let matchedInTitle = false;
+
+  for (const clause of clauses) {
+    const exactTitle = clause.exactTokens.every((et) => titleWords.includes(et));
+    const exactCombined =
+      exactTitle || clause.exactTokens.every((et) => combinedWords.includes(et));
+    if (!exactCombined) continue;
+
+    const subTitle = clause.subTokens.every((st) => foldedTitle.includes(st));
+    const subCombined = subTitle || clause.subTokens.every((st) => combined.includes(st));
+    if (subCombined) {
+      matched = true;
+      if (exactTitle && subTitle) {
+        matchedInTitle = true;
+        break;
+      }
+    }
+  }
+
+  if (!matched) return 0;
+
+  let score = matchedInTitle ? 100 : 55;
+  if (foldedTitle === foldedQuery) score += 120;
+  else if (foldedTitle.startsWith(foldedQuery)) score += 70;
+  else if (titleWords.includes(foldedQuery)) score += 45;
+
+  if (/(\b4k\b|\buhd\b|\b2160p\b)/i.test(item.name)) score += 12;
+  else if (/(\bfhd\b|\b1080p\b|\b50\s*fps\b)/i.test(item.name)) score += 8;
+  else if (/(\bhd\b|\b720p\b)/i.test(item.name)) score += 4;
+
+  return score;
+}
+
+export function sortGlobalSearchResultsWithTrPriority(
+  items: IptvCatalogItem[],
+  rawQuery: string,
+  serversById: Map<string, IptvServerEntry>,
+  prioritizeTr = true,
+): IptvCatalogItem[] {
+  if (items.length <= 1) return items;
+  const foldedQuery = foldTrSearchText(rawQuery);
+  const clauses = buildSmartSearchClauses(rawQuery);
+
+  const computeServerBonus = (srvId?: string): number => {
+    if (!srvId) return 0;
+    const srv = serversById.get(srvId);
+    if (!srv) return 0;
+    let bonus = srv.pinned ? 25 : 0;
+    if (isServerStreamVerifiedPlayable(srv.health)) bonus += 30;
+    else if (isServerConfirmedLocked(srv.health)) bonus -= 40;
+    if (srv.health?.active) {
+      const freeSlots = Math.max(1, srv.health.maxCons) - srv.health.activeCons;
+      if (freeSlots > 0) bonus += 10;
+    }
+    return bonus;
+  };
+
+  return [...items].sort((a, b) => {
+    if (prioritizeTr) {
+      const aTr = isTurkishPriorityItem(a) ? 1 : 0;
+      const bTr = isTurkishPriorityItem(b) ? 1 : 0;
+      if (bTr !== aTr) return bTr - aTr;
+    }
+
+    const scoreA = scoreSmartSearchItem(a, clauses, foldedQuery) + computeServerBonus(a.serverId);
+    const scoreB = scoreSmartSearchItem(b, clauses, foldedQuery) + computeServerBonus(b.serverId);
+    if (scoreB !== scoreA) return scoreB - scoreA;
+
+    return a.name.localeCompare(b.name, 'tr');
+  });
+}
+
+export async function searchSingleIptvServer(
+  server: IptvServerEntry,
+  rawQuery: string,
+  scope: IptvGlobalSearchScope,
+  signal?: AbortSignal,
+): Promise<{ ok: boolean; items: IptvCatalogItem[]; totalMatched: number; error?: string }> {
+  const foldedQuery = foldTrSearchText(rawQuery);
+  const clauses = buildSmartSearchClauses(rawQuery);
+  if (!foldedQuery || clauses.length === 0) {
+    return { ok: true, items: [], totalMatched: 0 };
+  }
+
+  // 1. Xtream Sunucusu -> /api/iptv?action=xtream_search
+  if (server.kind === 'xtream') {
+    if (!server.host || !server.username || !server.password) {
+      return { ok: false, items: [], totalMatched: 0, error: 'Eksik Xtream bilgisi.' };
+    }
+    try {
+      const qs = new URLSearchParams({
+        action: 'xtream_search',
+        host: server.host,
+        username: server.username,
+        password: server.password,
+        q: rawQuery.trim(),
+        scope,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`, {
+        cache: 'no-store',
+        signal,
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        totalMatched?: number;
+        items?: IptvCatalogItem[];
+        error?: string;
+      };
+      if (!data?.ok || !Array.isArray(data.items)) {
+        return {
+          ok: false,
+          items: [],
+          totalMatched: 0,
+          error: data?.error || 'Sunucu yanit vermedi.',
+        };
+      }
+
+      const tagged = data.items.map((it) => ({
+        ...it,
+        id: `${server.id}::${it.id}`,
+        serverId: server.id,
+        serverName: server.name,
+      }));
+      return {
+        ok: true,
+        items: tagged,
+        totalMatched: Number(data.totalMatched ?? tagged.length),
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        return { ok: false, items: [], totalMatched: 0, error: 'Iptal edildi' };
+      }
+      return {
+        ok: false,
+        items: [],
+        totalMatched: 0,
+        error: err instanceof Error ? err.message : 'Baglanti hatasi',
+      };
+    }
+  }
+
+  // 2. Yerel veya Uzak .M3U Listesi -> Bellek onbelleginden veya indirerek aninda tara
+  const serverKey = buildIptvServerKey(server);
+  let parsedCatalog = iptvRuntimeCache.parsedM3uByServerKey.get(serverKey);
+
+  if (!parsedCatalog) {
+    let rawContent = server.localM3uContent || '';
+    if (!rawContent && server.m3uUrl) {
+      const remote = await fetchRemoteRawM3uText(server.m3uUrl);
+      if (!remote.ok) {
+        return { ok: false, items: [], totalMatched: 0, error: remote.error };
+      }
+      rawContent = remote.content;
+    }
+    if (!rawContent) {
+      return { ok: false, items: [], totalMatched: 0, error: 'Bos M3U listesi.' };
+    }
+    parsedCatalog = parseRawM3uToFoldersAndItems(rawContent);
+    iptvRuntimeCache.parsedM3uByServerKey.set(serverKey, parsedCatalog);
+  }
+
+  const scored: Array<{ isTr: boolean; score: number; item: IptvCatalogItem }> = [];
+  for (const rawItem of parsedCatalog.allItems) {
+    if (isFakeSeparatorItemTitle(rawItem.name)) continue;
+    if (scope !== 'all' && rawItem.kind !== scope) continue;
+    const sc = scoreSmartSearchItem(rawItem, clauses, foldedQuery);
+    if (sc <= 0) continue;
+    scored.push({
+      isTr: isTurkishPriorityItem(rawItem),
+      score: sc,
+      item: {
+        ...rawItem,
+        id: `${server.id}::${rawItem.id}`,
+        serverId: server.id,
+        serverName: server.name,
+      },
+    });
+  }
+
+  scored.sort((a, b) => {
+    const trDiff = (b.isTr ? 1 : 0) - (a.isTr ? 1 : 0);
+    if (trDiff !== 0) return trDiff;
+    return b.score - a.score;
+  });
+
+  return {
+    ok: true,
+    items: scored.slice(0, 180).map((s) => s.item),
+    totalMatched: scored.length,
+  };
 }

@@ -26,6 +26,7 @@ import {
   isFakeSeparatorItemTitle,
   isServerConfirmedLocked,
   isServerStreamVerifiedPlayable,
+  isTurkishPriorityItem,
   loadIptvFavorites,
   loadIptvHunterSources,
   loadIptvUiSession,
@@ -37,8 +38,10 @@ import {
   saveIptvServers,
   saveIptvUiSession,
   scrapeIptvHunterSource,
+  searchSingleIptvServer,
   setIptvAutoHuntEnabled,
   setLastAutoHuntTimestamp,
+  sortGlobalSearchResultsWithTrPriority,
   sortIptvFoldersWithTrPriority,
   sortIptvItemsWithTrPriority,
   sortIptvServersByQuality,
@@ -47,6 +50,7 @@ import {
   type IptvCatalogItem,
   type IptvCategoryFolder,
   type IptvFavoriteItem,
+  type IptvGlobalSearchScope,
   type IptvHunterSource,
   type IptvLeftDeckTab,
   type IptvSeriesEpisode,
@@ -214,8 +218,46 @@ export function IptvHubSection({
   const [rawM3uAllItems, setRawM3uAllItems] = useState<IptvCatalogItem[]>(snap.initialM3uAll);
   const [isLoadingItems, setIsLoadingItems] = useState(false);
 
+  // Tum Sunucularda Ortak Arama (Global Search) Durumlari (Konum & Sonuc Hafizali)
+  const [isGlobalSearchActive, setIsGlobalSearchActive] = useState<boolean>(
+    () => iptvRuntimeCache.globalSearch.isActive,
+  );
+  const [globalSearchInput, setGlobalSearchInput] = useState<string>(
+    () => iptvRuntimeCache.globalSearch.inputQuery,
+  );
+  const [globalSubmittedQuery, setGlobalSubmittedQuery] = useState<string>(
+    () => iptvRuntimeCache.globalSearch.submittedQuery,
+  );
+  const [globalSearchScope, setGlobalSearchScope] = useState<IptvGlobalSearchScope>(
+    () => iptvRuntimeCache.globalSearch.scope,
+  );
+  const [globalKindFilter, setGlobalKindFilter] = useState<IptvGlobalSearchScope>(
+    () => iptvRuntimeCache.globalSearch.kindFilter,
+  );
+  const [globalServerFilterId, setGlobalServerFilterId] = useState<string>(
+    () => iptvRuntimeCache.globalSearch.serverFilterId,
+  );
+  const [onlySearchPlayableServers, setOnlySearchPlayableServers] = useState<boolean>(
+    () => iptvRuntimeCache.globalSearch.onlyPlayableServers,
+  );
+  const [globalRawResults, setGlobalRawResults] = useState<IptvCatalogItem[]>(
+    () => iptvRuntimeCache.globalSearch.results,
+  );
+  const [globalTotalMatchedCount, setGlobalTotalMatchedCount] = useState<number>(
+    () => iptvRuntimeCache.globalSearch.totalMatchedCount,
+  );
+  const [globalScannedCount, setGlobalScannedCount] = useState<number>(
+    () => iptvRuntimeCache.globalSearch.scannedCount,
+  );
+  const [globalTargetServerCount, setGlobalTargetServerCount] = useState<number>(
+    () => iptvRuntimeCache.globalSearch.targetServerCount,
+  );
+  const [isGlobalSearching, setIsGlobalSearching] = useState(false);
+  const globalSearchAbortRef = useRef<AbortController | null>(null);
+
   // Dizi Sezon & Bolum Secim Modali
   const [activeSeriesCard, setActiveSeriesCard] = useState<IptvCatalogItem | null>(null);
+  const [activeSeriesServerName, setActiveSeriesServerName] = useState<string>('');
   const [seriesEpisodes, setSeriesEpisodes] = useState<IptvSeriesEpisode[]>([]);
   const [seriesPlot, setSeriesPlot] = useState('');
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
@@ -241,10 +283,138 @@ export function IptvHubSection({
     [browseKind, selectedServerKey],
   );
 
+  const serversByIdMap = useMemo(
+    () => new Map(servers.map((s) => [s.id, s])),
+    [servers],
+  );
+
   const favoriteKeySet = useMemo(
     () => new Set(iptvFavorites.map((f) => f.favKey)),
     [iptvFavorites],
   );
+
+  useEffect(() => {
+    iptvRuntimeCache.globalSearch = {
+      isActive: isGlobalSearchActive,
+      inputQuery: globalSearchInput,
+      submittedQuery: globalSubmittedQuery,
+      scope: globalSearchScope,
+      kindFilter: globalKindFilter,
+      serverFilterId: globalServerFilterId,
+      onlyPlayableServers: onlySearchPlayableServers,
+      results: globalRawResults,
+      totalMatchedCount: globalTotalMatchedCount,
+      scannedCount: globalScannedCount,
+      targetServerCount: globalTargetServerCount,
+    };
+  }, [
+    globalKindFilter,
+    globalRawResults,
+    globalScannedCount,
+    globalSearchInput,
+    globalSearchScope,
+    globalServerFilterId,
+    globalSubmittedQuery,
+    globalTargetServerCount,
+    globalTotalMatchedCount,
+    isGlobalSearchActive,
+    onlySearchPlayableServers,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      globalSearchAbortRef.current?.abort();
+      globalSearchAbortRef.current = null;
+    };
+  }, []);
+
+  const stopActiveGlobalSearch = useCallback(() => {
+    globalSearchAbortRef.current?.abort();
+    globalSearchAbortRef.current = null;
+    setIsGlobalSearching(false);
+  }, []);
+
+  const closeGlobalSearch = useCallback(() => {
+    globalSearchAbortRef.current?.abort();
+    globalSearchAbortRef.current = null;
+    setIsGlobalSearching(false);
+    setIsGlobalSearchActive(false);
+  }, []);
+
+  const runGlobalSearchAcrossServers = useCallback(
+    async (overrideScope?: IptvGlobalSearchScope) => {
+      const cleanQ = globalSearchInput.trim();
+      if (!cleanQ || servers.length === 0) return;
+
+      globalSearchAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      globalSearchAbortRef.current = abortCtrl;
+
+      const activeScope = overrideScope ?? globalSearchScope;
+      const filteredTargets = onlySearchPlayableServers
+        ? servers.filter(
+            (s) =>
+              s.kind === 'local-m3u' ||
+              (s.health?.active !== false && !isServerConfirmedLocked(s.health)),
+          )
+        : servers.filter((s) => s.kind === 'local-m3u' || s.health?.active !== false);
+
+      const targetServers = sortIptvServersByQuality(
+        filteredTargets.length > 0 ? filteredTargets : servers,
+      );
+
+      setIsGlobalSearchActive(true);
+      setIsGlobalSearching(true);
+      setGlobalSubmittedQuery(cleanQ);
+      setGlobalKindFilter(activeScope);
+      setGlobalServerFilterId('all');
+      setGlobalRawResults([]);
+      setGlobalTotalMatchedCount(0);
+      setGlobalScannedCount(0);
+      setGlobalTargetServerCount(targetServers.length);
+      iptvRuntimeCache.windowScrollY = 0;
+
+      const CONCURRENCY = 4;
+      let cursor = 0;
+      let finishedCount = 0;
+
+      const workerLoop = async () => {
+        while (!abortCtrl.signal.aborted) {
+          const myIdx = cursor;
+          cursor += 1;
+          if (myIdx >= targetServers.length) break;
+
+          const srv = targetServers[myIdx];
+          const res = await searchSingleIptvServer(srv, cleanQ, activeScope, abortCtrl.signal);
+          if (abortCtrl.signal.aborted) break;
+
+          finishedCount += 1;
+          setGlobalScannedCount(finishedCount);
+
+          if (res.ok && res.items.length > 0) {
+            setGlobalTotalMatchedCount((prev) => prev + res.totalMatched);
+            setGlobalRawResults((prev) => [...prev, ...res.items]);
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, targetServers.length) }, () => workerLoop()),
+      );
+
+      if (globalSearchAbortRef.current === abortCtrl) {
+        globalSearchAbortRef.current = null;
+        setIsGlobalSearching(false);
+      }
+    },
+    [globalSearchInput, globalSearchScope, onlySearchPlayableServers, servers],
+  );
+
+  function handleGlobalSearchFormSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!globalSearchInput.trim() || servers.length === 0) return;
+    void runGlobalSearchAcrossServers();
+  }
 
   // Oynaticidan "← IPTV Gezgini" ile donuldugunde hem sol sunucu havuzu hem de sayfa kaydirma konumunu geri yukle
   useEffect(() => {
@@ -1004,6 +1174,66 @@ export function IptvHubSection({
     return sortIptvItemsWithTrPriority(filtered, prioritizeTrFolders).slice(0, 300);
   }, [itemSearch, items, prioritizeTrFolders, rawM3uAllItems, selectedServer]);
 
+  const sortedGlobalResults = useMemo(
+    () =>
+      sortGlobalSearchResultsWithTrPriority(
+        globalRawResults,
+        globalSubmittedQuery,
+        serversByIdMap,
+        prioritizeTrFolders,
+      ),
+    [globalRawResults, globalSubmittedQuery, prioritizeTrFolders, serversByIdMap],
+  );
+
+  const globalKindCounts = useMemo(() => {
+    let live = 0;
+    let vod = 0;
+    let series = 0;
+    for (const it of sortedGlobalResults) {
+      if (it.serverId && globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) {
+        continue;
+      }
+      if (it.kind === 'live') live += 1;
+      else if (it.kind === 'vod') vod += 1;
+      else if (it.kind === 'series') series += 1;
+    }
+    return { all: live + vod + series, live, vod, series };
+  }, [globalServerFilterId, sortedGlobalResults]);
+
+  const globalServerBreakdown = useMemo(() => {
+    const counts = new Map<string, { id: string; name: string; count: number; trCount: number }>();
+    for (const it of sortedGlobalResults) {
+      if (globalKindFilter !== 'all' && it.kind !== globalKindFilter) continue;
+      if (!it.serverId) continue;
+      const existing = counts.get(it.serverId);
+      const isTr = isTurkishPriorityItem(it);
+      if (existing) {
+        existing.count += 1;
+        if (isTr) existing.trCount += 1;
+      } else {
+        counts.set(it.serverId, {
+          id: it.serverId,
+          name: it.serverName || 'Sunucu',
+          count: 1,
+          trCount: isTr ? 1 : 0,
+        });
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) =>
+      b.trCount !== a.trCount ? b.trCount - a.trCount : b.count - a.count,
+    );
+  }, [globalKindFilter, sortedGlobalResults]);
+
+  const visibleGlobalResults = useMemo(() => {
+    return sortedGlobalResults
+      .filter((it) => {
+        if (globalKindFilter !== 'all' && it.kind !== globalKindFilter) return false;
+        if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
+        return true;
+      })
+      .slice(0, 500);
+  }, [globalKindFilter, globalServerFilterId, sortedGlobalResults]);
+
   const seriesSeasonsMap = useMemo(() => {
     const map = new Map<number, IptvSeriesEpisode[]>();
     for (const ep of seriesEpisodes) {
@@ -1032,15 +1262,19 @@ export function IptvHubSection({
   }
 
   function handleOpenItem(item: IptvCatalogItem) {
-    if (item.kind === 'series' && item.seriesId && selectedServer?.kind === 'xtream') {
+    const owningServer =
+      (item.serverId ? serversByIdMap.get(item.serverId) : undefined) ?? selectedServer;
+
+    if (item.kind === 'series' && item.seriesId && owningServer?.kind === 'xtream') {
       snapshotScrollAndItemBeforePlay(item.id);
       setActiveSeriesCard(item);
+      setActiveSeriesServerName(owningServer.name);
       setSeriesEpisodes([]);
       setSeriesPlot(item.plot || '');
       setIsLoadingEpisodes(true);
 
       void (async () => {
-        const res = await fetchXtreamSeriesEpisodes(selectedServer, item.seriesId!);
+        const res = await fetchXtreamSeriesEpisodes(owningServer, item.seriesId!);
         setIsLoadingEpisodes(false);
         if (res.info?.plot) setSeriesPlot(res.info.plot);
         setSeriesEpisodes(res.episodes);
@@ -1117,9 +1351,73 @@ export function IptvHubSection({
             )}
           </div>
 
-          <p className="hidden text-xs text-zinc-400 lg:block">
-            5-Adayli Daginik Yayin Dogrulamali &amp; Konum Hafizali Bagimsiz M3U / Xtream Gezgini
-          </p>
+          <form
+            onSubmit={handleGlobalSearchFormSubmit}
+            className="flex min-w-[260px] flex-1 flex-wrap items-center justify-end gap-1.5 lg:max-w-3xl"
+          >
+            <div className="relative min-w-[200px] flex-1">
+              <input
+                type="text"
+                autoComplete="off"
+                value={globalSearchInput}
+                onChange={(e) => setGlobalSearchInput(e.target.value)}
+                placeholder="Tum sunucularda ara (orn: LOTR, Bein, Fenerbahce, Gladyator)..."
+                className="w-full rounded-xl border border-emerald-500/45 bg-black py-1.5 pl-3.5 pr-8 text-xs text-zinc-100 outline-none transition focus:border-emerald-400 sm:text-sm"
+              />
+              {globalSearchInput && (
+                <button
+                  type="button"
+                  onClick={() => setGlobalSearchInput('')}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-xs text-zinc-400 hover:text-white"
+                  title="Metni temizle"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+
+            <select
+              value={globalSearchScope}
+              onChange={(e) => setGlobalSearchScope(e.target.value as IptvGlobalSearchScope)}
+              className="rounded-xl border border-zinc-700 bg-black px-2.5 py-1.5 text-xs font-semibold text-zinc-200 outline-none focus:border-emerald-400"
+              title="Aranacak icerik turu"
+            >
+              <option value="all">Tumu (Canli+Film+Dizi)</option>
+              <option value="live">📺 Sadece Canli</option>
+              <option value="vod">🎬 Sadece Film</option>
+              <option value="series">📚 Sadece Dizi</option>
+            </select>
+
+            <button
+              type="submit"
+              disabled={!globalSearchInput.trim() || servers.length === 0}
+              className="rounded-xl bg-emerald-400 px-3.5 py-1.5 text-xs font-extrabold text-zinc-950 shadow-sm transition hover:bg-emerald-300 disabled:opacity-45"
+              title="Yazdiginiz kelimeyi havuzdaki tum sunucularda tarar ve TR sonuclari en uste dizer"
+            >
+              🔍 Tumunde Ara
+            </button>
+
+            {isGlobalSearching && (
+              <button
+                type="button"
+                onClick={stopActiveGlobalSearch}
+                className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-2.5 py-1.5 text-xs font-bold text-amber-200 hover:border-amber-300"
+              >
+                ⏹ Durdur
+              </button>
+            )}
+
+            {isGlobalSearchActive && !isGlobalSearching && (
+              <button
+                type="button"
+                onClick={closeGlobalSearch}
+                className="rounded-xl border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 hover:border-zinc-500 hover:text-white"
+                title="Ortak aramayi kapatip secili sunucu klasorlerine don"
+              >
+                ✕ Kapat
+              </button>
+            )}
+          </form>
         </div>
       </header>
 
@@ -1282,6 +1580,9 @@ export function IptvHubSection({
                           key={srv.id}
                           ref={isSelected ? activeServerCardRef : undefined}
                           onClick={() => {
+                            if (isGlobalSearchActive) {
+                              closeGlobalSearch();
+                            }
                             if (srv.id !== selectedServerId) {
                               selectServerAndPersist(srv, true);
                             }
@@ -1595,9 +1896,418 @@ export function IptvHubSection({
           )}
         </aside>
 
-        {/* SAG SUTUN: TIKLANABILIR KLASOR, FILM, DIZI & CANLI KANAL GEZGINI */}
+        {/* SAG SUTUN: TUM SUNUCULARDA ORTAK ARAMA SONUCLARI VEYA SECILI SUNUCU KLASOR GEZGINI */}
         <section className="min-w-0 space-y-3 rounded-2xl border border-zinc-800/90 bg-zinc-900/40 p-3 sm:p-4">
-          {!selectedServer ? (
+          {isGlobalSearchActive ? (
+            <div className="space-y-3">
+              {/* Ortak Arama Ust Bilgi & Kontrol Bari */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-800 pb-3">
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-sm font-extrabold text-white sm:text-base">
+                      🔍 Tum Sunucularda Arama: &ldquo;{globalSubmittedQuery}&rdquo;
+                    </h2>
+                    {isGlobalSearching ? (
+                      <span className="animate-pulse rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[11px] font-bold text-emerald-200">
+                        Taraniyor: {globalScannedCount}/{globalTargetServerCount} sunucu...
+                      </span>
+                    ) : (
+                      <span className="rounded-lg border border-zinc-700 bg-black px-2 py-0.5 text-[11px] font-semibold text-emerald-300">
+                        ✓ {globalScannedCount}/{globalTargetServerCount} sunucu tarandi •{' '}
+                        {sortedGlobalResults.length} sonuc listelendi
+                        {globalTotalMatchedCount > sortedGlobalResults.length
+                          ? ` (toplam ${globalTotalMatchedCount} eslesme)`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-zinc-400">
+                    🇹🇷 Turkce / TR etiketli ve TR klasorundeki yayinlar tum sunucular genelinde en
+                    basta siralanir (LOTR &harr; Yuzuklerin Efendisi gibi es anlamli aramalar aktiftir).
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPrioritizeTrFolders((v) => !v)}
+                    className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      prioritizeTrFolders
+                        ? 'border-emerald-400/70 bg-emerald-500/15 text-emerald-100'
+                        : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                    }`}
+                  >
+                    🇹🇷 TR En Basta: {prioritizeTrFolders ? 'Acik' : 'Kapali'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setOnlySearchPlayableServers((v) => !v)}
+                    className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      onlySearchPlayableServers
+                        ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                        : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                    }`}
+                    title="Acikken kapali ve yayin-kilitli (🔒) sunuculari atlayip sadece calisan sunuculari hizli tarar"
+                  >
+                    {onlySearchPlayableServers ? '⚡ Sadece Calisan Sunucular' : 'Tum Havuz'}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={closeGlobalSearch}
+                    className="rounded-xl border border-zinc-700 bg-black px-3 py-1.5 text-xs font-bold text-zinc-200 hover:border-emerald-400 hover:text-white"
+                  >
+                    ← Klasor Gezginine Don
+                  </button>
+                </div>
+              </div>
+
+              {/* Tur Filtre Sekmeleri: Tumu | Canli | Film | Dizi */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { key: 'all', label: `Tumu (${globalKindCounts.all})` },
+                    { key: 'live', label: `📺 Canli (${globalKindCounts.live})` },
+                    { key: 'vod', label: `🎬 Film (${globalKindCounts.vod})` },
+                    { key: 'series', label: `📚 Dizi (${globalKindCounts.series})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={`g-kind-${tab.key}`}
+                    type="button"
+                    onClick={() => setGlobalKindFilter(tab.key)}
+                    className={`rounded-xl border px-3 py-1.5 text-xs font-bold transition ${
+                      globalKindFilter === tab.key
+                        ? 'border-emerald-400 bg-emerald-400 text-zinc-950'
+                        : 'border-zinc-800 bg-black text-zinc-300 hover:border-zinc-600 hover:text-white'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Eslesme Bulunan Sunucu Filtre Haplari */}
+              {globalServerBreakdown.length > 1 && (
+                <div className="flex max-h-24 flex-wrap items-center gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2">
+                  <button
+                    type="button"
+                    onClick={() => setGlobalServerFilterId('all')}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-bold transition ${
+                      globalServerFilterId === 'all'
+                        ? 'border-emerald-400 bg-emerald-500/20 text-emerald-100'
+                        : 'border-zinc-800 bg-zinc-900 text-zinc-300 hover:text-white'
+                    }`}
+                  >
+                    Tum Sunucular ({globalServerBreakdown.length})
+                  </button>
+                  {globalServerBreakdown.map((sb) => (
+                    <button
+                      key={`g-srv-${sb.id}`}
+                      type="button"
+                      onClick={() =>
+                        setGlobalServerFilterId((prev) => (prev === sb.id ? 'all' : sb.id))
+                      }
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
+                        globalServerFilterId === sb.id
+                          ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                          : sb.trCount > 0
+                          ? 'border-cyan-500/35 bg-cyan-950/30 text-cyan-100 hover:border-cyan-400'
+                          : 'border-zinc-800 bg-zinc-900/80 text-zinc-300 hover:text-white'
+                      }`}
+                    >
+                      📡 {sb.name} ({sb.count}
+                      {sb.trCount > 0 ? ` • 🇹🇷${sb.trCount}` : ''})
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {/* Ortak Arama Sonuc Izgarasi */}
+              {visibleGlobalResults.length === 0 ? (
+                isGlobalSearching ? (
+                  <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
+                    {Array.from({ length: 10 }).map((_, idx) => (
+                      <div
+                        key={`g-skel-${idx}`}
+                        className="h-44 animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/60"
+                      />
+                    ))}
+                  </div>
+                ) : (
+                  <p className="py-12 text-center text-xs text-zinc-400">
+                    &ldquo;{globalSubmittedQuery}&rdquo; icin taranan sunucularda sonuc bulunamadi.
+                  </p>
+                )
+              ) : (
+                <div
+                  className={
+                    globalKindFilter === 'live' ||
+                    visibleGlobalResults.every((it) => it.kind === 'live')
+                      ? 'grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3'
+                      : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'
+                  }
+                >
+                  {visibleGlobalResults.map((item) => {
+                    const favKey = `${item.kind}:${item.streamUrl || item.id}`;
+                    const isFav = favoriteKeySet.has(favKey);
+                    const extUpper = (item.ext || 'm3u8').toUpperCase();
+                    const isTr = isTurkishPriorityItem(item);
+                    const isLastPlayed = lastPlayedItemId === item.id;
+                    const srvName = item.serverName || selectedServer?.name || 'IPTV';
+
+                    if (
+                      item.kind === 'live' &&
+                      (globalKindFilter === 'live' ||
+                        visibleGlobalResults.every((it) => it.kind === 'live'))
+                    ) {
+                      return (
+                        <div
+                          key={item.id}
+                          onClick={() => handleOpenItem(item)}
+                          className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
+                            isLastPlayed
+                              ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
+                              : isTr
+                              ? 'border-emerald-500/40 bg-black/85 hover:border-emerald-400'
+                              : 'border-zinc-800 bg-black/75 hover:border-zinc-600'
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900">
+                              {item.poster ? (
+                                <img
+                                  src={item.poster}
+                                  alt=""
+                                  loading="lazy"
+                                  className="h-full w-full object-contain"
+                                  onError={(ev) => {
+                                    (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                                  }}
+                                />
+                              ) : (
+                                <span className="text-sm">📺</span>
+                              )}
+                            </div>
+
+                            <div className="min-w-0 flex-1">
+                              <p className="line-clamp-2 text-xs font-bold text-white">
+                                {isTr ? '🇹🇷 ' : ''}
+                                {item.name}
+                              </p>
+                              <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                                <span className="max-w-[170px] truncate rounded border border-emerald-500/35 bg-emerald-950/35 px-1.5 py-0.5 font-semibold text-emerald-200">
+                                  📡 {srvName}
+                                </span>
+                                {item.group && (
+                                  <span className="max-w-[140px] truncate rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-400">
+                                    {item.group}
+                                  </span>
+                                )}
+                                {isLastPlayed && (
+                                  <span className="font-bold text-cyan-300">▶ Son Acilan</span>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div
+                            className="flex shrink-0 items-center gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setIptvFavorites(
+                                  toggleIptvFavoriteItem({
+                                    favKey,
+                                    name: item.name,
+                                    poster: item.poster,
+                                    kind: 'live',
+                                    ext: item.ext,
+                                    streamUrl: item.streamUrl,
+                                    fallbackTsUrl: item.fallbackTsUrl,
+                                    serverName: srvName,
+                                  }),
+                                )
+                              }
+                              className={`rounded px-1.5 py-1 text-xs ${
+                                isFav ? 'text-amber-400' : 'text-zinc-500 hover:text-amber-300'
+                              }`}
+                            >
+                              {isFav ? '★' : '☆'}
+                            </button>
+                            {canCastToTv && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const urls = prepareIptvStreamUrlsForPlayer(
+                                    item.streamUrl,
+                                    item.fallbackTsUrl,
+                                  );
+                                  onCastIptvStreamToTv({ urls, title: item.name });
+                                }}
+                                className="rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1 text-[11px] font-semibold text-emerald-200"
+                                title="TV ekranina gonder"
+                              >
+                                📺
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    }
+
+                    // Karisik veya VOD/Dizi Poster Karti (Canli + Film + Dizi bir aradayken uyumlu poster gorunumu)
+                    return (
+                      <article
+                        key={item.id}
+                        onClick={() => handleOpenItem(item)}
+                        className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
+                          isLastPlayed
+                            ? 'border-cyan-400 bg-cyan-950/25 ring-2 ring-cyan-400/60'
+                            : isTr
+                            ? 'border-emerald-500/45 bg-black/85 hover:border-emerald-400'
+                            : 'border-zinc-800 bg-black/80 hover:border-zinc-600'
+                        }`}
+                      >
+                        <div
+                          className={`relative aspect-[2/3] w-full overflow-hidden bg-gradient-to-br ${getPosterFallbackGradient(
+                            item.name,
+                          )}`}
+                        >
+                          {item.poster ? (
+                            <img
+                              src={item.poster}
+                              alt={item.name}
+                              loading="lazy"
+                              className={`h-full w-full transition duration-300 group-hover:scale-[1.03] ${
+                                item.kind === 'live' ? 'object-contain p-4' : 'object-cover'
+                              }`}
+                              onError={(ev) => {
+                                (ev.currentTarget as HTMLImageElement).style.display = 'none';
+                              }}
+                            />
+                          ) : (
+                            <div className="flex h-full flex-col items-center justify-center p-3 text-center">
+                              <span className="text-2xl">
+                                {item.kind === 'live'
+                                  ? '📺'
+                                  : item.kind === 'series'
+                                  ? '📚'
+                                  : '🎬'}
+                              </span>
+                              <span className="mt-2 line-clamp-4 text-xs font-bold text-white/90">
+                                {item.name}
+                              </span>
+                            </div>
+                          )}
+
+                          <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
+                            <div className="flex flex-wrap items-center gap-1">
+                              {isTr && (
+                                <span className="rounded border border-emerald-400/70 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-emerald-200">
+                                  🇹🇷 TR
+                                </span>
+                              )}
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                  item.kind === 'live'
+                                    ? 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
+                                    : item.kind === 'series'
+                                    ? 'border-purple-400/60 bg-zinc-950/90 text-purple-200'
+                                    : extUpper === 'MP4'
+                                    ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
+                                    : 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
+                                }`}
+                              >
+                                {item.kind === 'live'
+                                  ? 'CANLI'
+                                  : item.kind === 'series'
+                                  ? 'DIZI'
+                                  : extUpper}
+                              </span>
+                            </div>
+
+                            {item.kind !== 'series' && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setIptvFavorites(
+                                    toggleIptvFavoriteItem({
+                                      favKey,
+                                      name: item.name,
+                                      poster: item.poster,
+                                      kind: item.kind === 'live' ? 'live' : 'vod',
+                                      ext: item.ext,
+                                      streamUrl: item.streamUrl,
+                                      fallbackTsUrl: item.fallbackTsUrl,
+                                      serverName: srvName,
+                                    }),
+                                  );
+                                }}
+                                className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
+                                  isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
+                                }`}
+                              >
+                                {isFav ? '★' : '☆'}
+                              </button>
+                            )}
+                          </div>
+
+                          {isLastPlayed ? (
+                            <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                              ▶ Son Acilan
+                            </span>
+                          ) : (
+                            item.rating && (
+                              <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                                ★ {item.rating}
+                              </span>
+                            )
+                          )}
+
+                          {canCastToTv && item.kind !== 'series' && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const urls = prepareIptvStreamUrlsForPlayer(
+                                  item.streamUrl,
+                                  item.fallbackTsUrl,
+                                );
+                                onCastIptvStreamToTv({ urls, title: item.name });
+                              }}
+                              className="absolute bottom-2 right-2 rounded border border-emerald-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-emerald-200 hover:bg-emerald-500/20"
+                              title="TV ekraninda ac"
+                            >
+                              📺 TV
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="flex flex-1 flex-col justify-between gap-1.5 p-2.5">
+                          <p className="line-clamp-2 text-xs font-semibold leading-snug text-zinc-100 group-hover:text-white">
+                            {item.name}
+                          </p>
+                          <div className="space-y-0.5 text-[10px]">
+                            <p className="truncate font-semibold text-emerald-300">
+                              📡 {srvName}
+                            </p>
+                            {item.group && (
+                              <p className="truncate text-zinc-500">{item.group}</p>
+                            )}
+                          </div>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : !selectedServer ? (
             <div className="flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
               <p className="text-3xl">📡</p>
               <h2 className="mt-2 text-base font-bold text-white sm:text-lg">
@@ -2036,9 +2746,15 @@ export function IptvHubSection({
                 <h3 className="truncate text-base font-bold text-white">
                   📚 {activeSeriesCard.name}
                 </h3>
-                {activeSeriesCard.genre && (
-                  <p className="text-[11px] text-zinc-400">{activeSeriesCard.genre}</p>
-                )}
+                <p className="truncate text-[11px] text-zinc-400">
+                  {[
+                    activeSeriesServerName ? `📡 ${activeSeriesServerName}` : '',
+                    activeSeriesCard.group || '',
+                    activeSeriesCard.genre || '',
+                  ]
+                    .filter(Boolean)
+                    .join(' • ')}
+                </p>
               </div>
               <button
                 type="button"

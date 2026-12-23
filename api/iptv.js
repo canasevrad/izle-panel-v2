@@ -977,6 +977,236 @@ async function collectXtreamDispersedProbeCandidates(cleanHost, username, passwo
   return { liveCandidates, vodCandidates };
 }
 
+
+// Kisa sureli (2.5 dk, en fazla 6 sunucu) katalog arama onbellegi:
+// Kullanici arka arkaya "LOTR", "Bein", "Fenerbahce" arattiginda ayni sunucuyu tekrar indirmeden milisaniyede yanitlar!
+const xtreamCatalogSearchCache = new Map();
+const XTREAM_SEARCH_CACHE_TTL_MS = 150 * 1000;
+
+function foldTrSearchTextNode(input) {
+  return String(input || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+const SEARCH_ALIAS_GROUPS_NODE = [
+  {
+    shortTokens: ['lotr'],
+    phrases: ['yuzuklerin efendisi', 'lord of the rings'],
+  },
+  {
+    shortTokens: [],
+    phrases: ['hobbit'],
+  },
+  {
+    shortTokens: ['got'],
+    phrases: ['game of thrones', 'taht oyunlari'],
+  },
+  {
+    shortTokens: ['hotd'],
+    phrases: ['house of the dragon'],
+  },
+  {
+    shortTokens: ['hp'],
+    phrases: ['harry potter'],
+  },
+  {
+    shortTokens: ['sw'],
+    phrases: ['star wars', 'yildiz savaslari'],
+  },
+  {
+    shortTokens: ['potc'],
+    phrases: ['pirates of the caribbean', 'karayip korsanlari'],
+  },
+  {
+    shortTokens: ['ff'],
+    phrases: ['fast and furious', 'fast furious', 'hizli ve ofkeli'],
+  },
+  {
+    shortTokens: ['mi'],
+    phrases: ['mission impossible', 'gorevimiz tehlike'],
+  },
+  {
+    shortTokens: ['bjk'],
+    phrases: ['besiktas'],
+  },
+  {
+    shortTokens: ['gs'],
+    phrases: ['galatasaray'],
+  },
+  {
+    shortTokens: ['fb'],
+    phrases: ['fenerbahce'],
+  },
+  {
+    shortTokens: ['ucl'],
+    phrases: ['champions league', 'sampiyonlar ligi'],
+  },
+];
+
+function buildSmartSearchClausesNode(rawQuery) {
+  const folded = foldTrSearchTextNode(rawQuery);
+  if (!folded) return [];
+  const queryTokens = folded.split(/\s+/).filter(Boolean);
+
+  // 1. Tam ifade eslesmesi varsa tum es anlamlilari ekle
+  for (const grp of SEARCH_ALIAS_GROUPS_NODE) {
+    const allForms = [...grp.shortTokens, ...grp.phrases];
+    if (allForms.includes(folded)) {
+      const clauses = [];
+      for (const st of grp.shortTokens) {
+        clauses.push({ exactTokens: [st], subTokens: [] });
+      }
+      for (const ph of grp.phrases) {
+        clauses.push({ exactTokens: [], subTokens: ph.split(/\s+/).filter(Boolean) });
+      }
+      return clauses;
+    }
+  }
+
+  // 2. Cok kelimeli sorguda bir kisaltma geciyorsa (orn: "lotr 2", "lotr 4k", "bjk mac")
+  for (let i = 0; i < queryTokens.length; i += 1) {
+    const tok = queryTokens[i];
+    for (const grp of SEARCH_ALIAS_GROUPS_NODE) {
+      if (grp.shortTokens.includes(tok)) {
+        const restTokens = queryTokens.filter((_, idx) => idx !== i);
+        const clauses = [
+          { exactTokens: [tok], subTokens: restTokens },
+        ];
+        for (const ph of grp.phrases) {
+          clauses.push({
+            exactTokens: [],
+            subTokens: [...ph.split(/\s+/).filter(Boolean), ...restTokens],
+          });
+        }
+        return clauses;
+      }
+    }
+  }
+
+  return [{ exactTokens: [], subTokens: queryTokens }];
+}
+
+function scoreSmartSearchMatchNode(rawTitle, rawCategory, clauses, foldedQuery) {
+  const foldedTitle = foldTrSearchTextNode(rawTitle);
+  if (!foldedTitle) return 0;
+  const foldedCat = foldTrSearchTextNode(rawCategory);
+  const combined = foldedCat ? `${foldedTitle} ${foldedCat}` : foldedTitle;
+  const titleWords = foldedTitle.split(/\s+/).filter(Boolean);
+  const combinedWords = combined.split(/\s+/).filter(Boolean);
+
+  let matched = false;
+  let matchedInTitleOnly = false;
+
+  for (const clause of clauses) {
+    const exactOkInTitle = clause.exactTokens.every((et) => titleWords.includes(et));
+    const exactOkInCombined =
+      exactOkInTitle || clause.exactTokens.every((et) => combinedWords.includes(et));
+    if (!exactOkInCombined) continue;
+
+    const subOkInTitle = clause.subTokens.every((st) => foldedTitle.includes(st));
+    const subOkInCombined =
+      subOkInTitle || clause.subTokens.every((st) => combined.includes(st));
+
+    if (subOkInCombined) {
+      matched = true;
+      if (exactOkInTitle && subOkInTitle) {
+        matchedInTitleOnly = true;
+        break;
+      }
+    }
+  }
+
+  if (!matched) return 0;
+
+  let score = matchedInTitleOnly ? 100 : 55;
+  if (foldedTitle === foldedQuery) score += 120;
+  else if (foldedTitle.startsWith(foldedQuery)) score += 70;
+  else if (titleWords.includes(foldedQuery)) score += 45;
+
+  if (/(\b4k\b|\buhd\b|\b2160p\b)/i.test(rawTitle)) score += 12;
+  else if (/(\bfhd\b|\b1080p\b|\b50\s*fps\b)/i.test(rawTitle)) score += 8;
+  else if (/(\bhd\b|\b720p\b)/i.test(rawTitle)) score += 4;
+
+  return score;
+}
+
+const TR_CATEGORY_DETECT_RE =
+  /(?:\bTR\b|TR[:|\-_/\]•]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|S[İI]NEMA\s*TV|BEIN\s*(?:TR|T[ÜU]RK|HABER|[İI]Z|GURME)|EXXEN|TAB[İI][İI]|GA[İI]N|BLU\s*TV|\bTOD\b|T[İI]V[İI]BU|D-?SMART|KABLO\s*TV|S\s*SPORT)/i;
+
+const TR_TITLE_DETECT_RE =
+  /(?:\bTR\b|TR[:|\-_/\]•]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|[ğĞşŞıİ]|Y[ÜU]Z[ÜU]KLER[İI]N\s*EFEND[İI]S[İI]|\bTRT\b|\bATV\b|KANAL\s*D|SHOW\s*TV|STAR\s*TV|NOW\s*TV|\bTV\s*8\b|KANAL\s*7|BEYAZ\s*TV|TEVE\s*2|HABERT[ÜU]RK|CNN\s*T[ÜU]RK|\bNTV\b|A\s*HABER|HALK\s*TV|S[ÖO]ZC[ÜU]|TELE\s*1|\bKRT\b|BEIN\s*(?:SPORTS\s*)?(?:TR|T[ÜU]RK|HABER|[İI]Z|GURME)|S\s*SPORT|T[İI]V[İI]BU|TAB[İI][İI]|EXXEN|GA[İI]N|BLU\s*TV|\bTOD\b|D-?SMART)/i;
+
+function isTurkishStreamOrCategoryNode(rawTitle, rawCategory) {
+  return TR_TITLE_DETECT_RE.test(String(rawTitle || '')) || TR_CATEGORY_DETECT_RE.test(String(rawCategory || ''));
+}
+
+async function getOrFetchXtreamKindBundle(cleanHost, username, password, kind) {
+  const cacheKey = `${cleanHost}|${username}|${password}|${kind}`;
+  const now = Date.now();
+  const cached = xtreamCatalogSearchCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached;
+  }
+
+  const catAction =
+    kind === 'series'
+      ? 'get_series_categories'
+      : kind === 'live'
+      ? 'get_live_categories'
+      : 'get_vod_categories';
+  const streamAction =
+    kind === 'series'
+      ? 'get_series'
+      : kind === 'live'
+      ? 'get_live_streams'
+      : 'get_vod_streams';
+
+  const [catsRes, streamsRes] = await Promise.all([
+    fetchXtreamJson(cleanHost, username, password, `action=${catAction}`, 5500),
+    fetchXtreamJson(cleanHost, username, password, `action=${streamAction}`, 8200),
+  ]);
+
+  const catMap = new Map();
+  if (catsRes.ok && Array.isArray(catsRes.data)) {
+    for (const c of catsRes.data) {
+      const cid = String(c?.category_id ?? '').trim();
+      const cname = String(c?.category_name ?? '').trim();
+      if (cid && cname) catMap.set(cid, cname);
+    }
+  }
+
+  const list = streamsRes.ok && Array.isArray(streamsRes.data) ? streamsRes.data : [];
+  const entry = {
+    catMap,
+    list,
+    ok: streamsRes.ok && Array.isArray(streamsRes.data),
+    expiresAt: now + XTREAM_SEARCH_CACHE_TTL_MS,
+  };
+
+  // Bellek sismesini onlemek icin en fazla 15 kind-bundle tut (5 tam sunucu)
+  if (list.length <= 90000) {
+    if (xtreamCatalogSearchCache.size >= 15) {
+      const oldestKey = xtreamCatalogSearchCache.keys().next().value;
+      if (oldestKey) xtreamCatalogSearchCache.delete(oldestKey);
+    }
+    xtreamCatalogSearchCache.set(cacheKey, entry);
+  }
+
+  return entry;
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -1329,6 +1559,158 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       totalAvailable: apiRes.data.length,
+      items,
+    });
+  }
+
+  // 4b. Xtream Sunucu Geneli Akilli Arama (Canli + VOD Film + Dizi • TR Oncelikli Siralama)
+  if (action === 'xtream_search') {
+    const host = firstParam(req.query?.host);
+    const username = firstParam(req.query?.username);
+    const password = firstParam(req.query?.password);
+    const rawQuery = firstParam(req.query?.q);
+    const scope = firstParam(req.query?.scope).toLowerCase() || 'all';
+
+    const cleanHost = normalizeServerHost(host);
+    if (!cleanHost || !username || !password) {
+      return res.status(400).json({ ok: false, error: 'Eksik Xtream sunucu bilgisi.', items: [] });
+    }
+
+    const foldedQuery = foldTrSearchTextNode(rawQuery);
+    const clauses = buildSmartSearchClausesNode(rawQuery);
+    if (!foldedQuery || clauses.length === 0) {
+      return res.status(200).json({ ok: true, totalMatched: 0, items: [] });
+    }
+
+    const kindsToSearch =
+      scope === 'live'
+        ? ['live']
+        : scope === 'vod'
+        ? ['vod']
+        : scope === 'series'
+        ? ['series']
+        : ['live', 'vod', 'series'];
+
+    const bundles = await Promise.all(
+      kindsToSearch.map((k) => getOrFetchXtreamKindBundle(cleanHost, username, password, k)),
+    );
+
+    const anySucceeded = bundles.some((b) => b.ok);
+    if (!anySucceeded) {
+      return res.status(200).json({
+        ok: false,
+        error: 'Sunucu arama yaniti vermedi.',
+        items: [],
+      });
+    }
+
+    const scoredMatches = [];
+
+    for (let kIdx = 0; kIdx < kindsToSearch.length; kIdx += 1) {
+      const kind = kindsToSearch[kIdx];
+      const { catMap, list } = bundles[kIdx];
+
+      for (let i = 0; i < list.length; i += 1) {
+        const raw = list[i];
+        const title = String(raw?.name || raw?.title || '').trim();
+        if (!title || isFakeSeparatorOrBannerTitle(title)) continue;
+
+        const catId = String(raw?.category_id ?? '').trim();
+        const catName = catMap.get(catId) || '';
+        const matchScore = scoreSmartSearchMatchNode(title, catName, clauses, foldedQuery);
+        if (matchScore <= 0) continue;
+
+        const isTr = isTurkishStreamOrCategoryNode(title, catName);
+
+        if (kind === 'series') {
+          const sid = String(raw?.series_id ?? '').trim();
+          if (!sid) continue;
+          const ratingVal = Number.parseFloat(String(raw?.rating || '0'));
+          scoredMatches.push({
+            isTr,
+            matchScore,
+            item: {
+              id: `series:${sid}`,
+              seriesId: sid,
+              kind: 'series',
+              name: title,
+              poster: String(raw?.cover || '').trim(),
+              rating: ratingVal > 0 ? ratingVal.toFixed(1) : '',
+              year: String(raw?.releaseDate || raw?.year || '').slice(0, 4),
+              ext: 'series',
+              streamUrl: '',
+              group: catName,
+              plot: String(raw?.plot || '').trim(),
+              genre: String(raw?.genre || '').trim(),
+            },
+          });
+        } else if (kind === 'live') {
+          const streamId = String(raw?.stream_id ?? '').trim();
+          if (!streamId) continue;
+          scoredMatches.push({
+            isTr,
+            matchScore,
+            item: {
+              id: `live:${streamId}`,
+              kind: 'live',
+              name: title,
+              poster: String(raw?.stream_icon || '').trim(),
+              rating: '',
+              year: '',
+              ext: 'm3u8',
+              streamUrl: `${cleanHost}/live/${encodeURIComponent(username)}/${encodeURIComponent(
+                password,
+              )}/${streamId}.m3u8`,
+              fallbackTsUrl: `${cleanHost}/live/${encodeURIComponent(
+                username,
+              )}/${encodeURIComponent(password)}/${streamId}.ts`,
+              group: catName,
+            },
+          });
+        } else {
+          const streamId = String(raw?.stream_id ?? '').trim();
+          if (!streamId) continue;
+          const ext =
+            String(raw?.container_extension || 'mp4')
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9]/g, '') || 'mp4';
+          const ratingVal = Number.parseFloat(String(raw?.rating || '0'));
+          scoredMatches.push({
+            isTr,
+            matchScore,
+            item: {
+              id: `vod:${streamId}`,
+              kind: 'vod',
+              name: title,
+              poster: String(raw?.stream_icon || raw?.cover || '').trim(),
+              rating: ratingVal > 0 ? ratingVal.toFixed(1) : '',
+              year: String(raw?.year || '').slice(0, 4),
+              ext,
+              streamUrl: `${cleanHost}/movie/${encodeURIComponent(username)}/${encodeURIComponent(
+                password,
+              )}/${streamId}.${ext}`,
+              group: catName,
+            },
+          });
+        }
+      }
+    }
+
+    // KRITIK: Limit koymadan ONCE TR sonuclari en basa al ki yabanci kanallar (orn. AR/FR beIN)
+    // TR sonuclari kesmesin!
+    scoredMatches.sort((a, b) => {
+      const trDiff = (b.isTr ? 1 : 0) - (a.isTr ? 1 : 0);
+      if (trDiff !== 0) return trDiff;
+      return b.matchScore - a.matchScore;
+    });
+
+    const items = scoredMatches.slice(0, 180).map((entry) => entry.item);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      totalMatched: scoredMatches.length,
       items,
     });
   }
