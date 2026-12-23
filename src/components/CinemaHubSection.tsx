@@ -13,6 +13,7 @@ import {
 } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import { getSourceVariantLabel, isDirectMediaUrl } from '../utils/streamHelpers';
+import { isRemoteBackKey } from '../utils/tvEnvironment';
 import {
   CinemaEditorModal,
   type CinemaEditorSubmitPayload,
@@ -288,10 +289,16 @@ export function CinemaHubSection({
       if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
 
       if (detailSourceId) {
-        if (event.key === 'Escape' || event.key === 'Backspace') {
+        if (isRemoteBackKey(event)) {
           event.preventDefault();
           setDetailSourceId(null);
         }
+        return;
+      }
+
+      if (isRemoteBackKey(event)) {
+        event.preventDefault();
+        onSwitchToLiveTv();
         return;
       }
 
@@ -342,7 +349,7 @@ export function CinemaHubSection({
 
     window.addEventListener('keydown', handleKeys);
     return () => window.removeEventListener('keydown', handleKeys);
-  }, [detailSourceId, filteredSources, focusedCardIndex, isEditorOpen, isVodImportOpen]);
+  }, [detailSourceId, filteredSources, focusedCardIndex, isEditorOpen, isVodImportOpen, onSwitchToLiveTv]);
 
   async function handleEditorSubmit(payload: CinemaEditorSubmitPayload): Promise<boolean> {
     setIsSavingItem(true);
@@ -359,9 +366,9 @@ export function CinemaHubSection({
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
+    <div className={`min-h-screen text-zinc-100 ${isTvMode ? 'bg-black' : 'bg-zinc-950'}`}>
       {/* Ust Navigasyon: Canli TV | Sinema (Kisisel Arsiv) | IPTV */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 px-3 py-2.5 sm:px-6">
+      <header className={`sticky top-0 z-30 border-b border-zinc-800/90 px-3 py-2.5 sm:px-6 ${isTvMode ? 'bg-black/95' : 'bg-zinc-950/95'}`}>
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center rounded-xl border border-zinc-800 bg-black p-1">
@@ -552,7 +559,7 @@ export function CinemaHubSection({
                         <img
                           src={source.cinemaMeta.poster}
                           alt={source.name}
-                          loading="lazy"
+                          loading="lazy" decoding="async"
                           className="h-full w-full object-cover"
                         />
                       )}
@@ -641,7 +648,7 @@ export function CinemaHubSection({
                           <img
                             src={meta.poster}
                             alt={source.name}
-                            loading="lazy"
+                            loading="lazy" decoding="async"
                             className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
                             onError={(ev) => {
                               (ev.currentTarget as HTMLImageElement).style.display = 'none';

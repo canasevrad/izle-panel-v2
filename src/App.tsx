@@ -10,6 +10,7 @@ import type { BulkCinemaImportItem } from './components/CinemaVodImportModal';
 import { HuhuAutoRefresherPanel } from './components/HuhuAutoRefresherPanel';
 import {
   IptvHubSection,
+  type IptvLiveSiblingEntry,
   type IptvPlaybackLaunchRequest,
 } from './components/IptvHubSection';
 import { PlayerSection } from './components/PlayerSection';
@@ -88,6 +89,7 @@ import {
   isEphemeralSourceId,
 } from './utils/instantLinkHelpers';
 import {
+  iptvRuntimeCache,
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
 } from './utils/iptvHelpers';
@@ -101,6 +103,7 @@ import {
   getPlayerModeOverride,
   getSourceVariantLabel,
   getSourceVariantShortLabel,
+  IPTV_VAULT_PLACEHOLDER_URL,
   isDirectMediaUrl,
   isHlsUrl,
   isValidUrl,
@@ -126,6 +129,10 @@ export default function App() {
   const [isIptvPlaying, setIsIptvPlaying] = useState(false);
   const [iptvVirtualSource, setIptvVirtualSource] = useState<StreamSource | null>(null);
   const [lastIptvLaunch, setLastIptvLaunch] = useState<IptvPlaybackLaunchRequest | null>(null);
+  const [iptvZapOsd, setIptvZapOsd] = useState('');
+  const iptvLiveQueueRef = useRef<IptvLiveSiblingEntry[]>([]);
+  const iptvLiveQueueIdxRef = useRef<number>(-1);
+  const iptvZapOsdTimerRef = useRef<number | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
   const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
@@ -263,7 +270,15 @@ export default function App() {
   );
 
   const liveSources = useMemo(
-    () => sources.filter((source) => source.category !== 'cinema_vod'),
+    () =>
+      sources.filter(
+        (source) => source.category !== 'cinema_vod' && source.category !== 'iptv_vault',
+      ),
+    [sources],
+  );
+
+  const iptvVaultSource = useMemo(
+    () => sources.find((source) => source.category === 'iptv_vault') ?? null,
     [sources],
   );
 
@@ -1095,6 +1110,93 @@ export default function App() {
     visibleSources,
   ]);
 
+  const isCinemaTheaterActive =
+    canViewContent && isAdmin && workspaceMode === 'cinema' && isCinemaPlaying;
+  const isIptvTheaterActive =
+    canViewContent && isAdmin && workspaceMode === 'iptv' && isIptvPlaying;
+  const isDetachedTheaterActive = isCinemaTheaterActive || isIptvTheaterActive;
+
+  const showIptvZapBanner = useCallback((label: string) => {
+    if (iptvZapOsdTimerRef.current !== null) {
+      window.clearTimeout(iptvZapOsdTimerRef.current);
+    }
+    setIptvZapOsd(label);
+    iptvZapOsdTimerRef.current = window.setTimeout(() => {
+      setIptvZapOsd('');
+      iptvZapOsdTimerRef.current = null;
+    }, 2400);
+  }, []);
+
+  const stepIptvLiveChannel = useCallback(
+    (step: 1 | -1): boolean => {
+      if (!isIptvTheaterActive) return false;
+      const queue = iptvLiveQueueRef.current;
+      if (queue.length <= 1) return false;
+
+      const curIdx = iptvLiveQueueIdxRef.current >= 0 ? iptvLiveQueueIdxRef.current : 0;
+      const nextIdx = (curIdx + step + queue.length) % queue.length;
+      const target = queue[nextIdx];
+      if (!target || target.urls.length === 0) return false;
+
+      iptvLiveQueueIdxRef.current = nextIdx;
+      iptvRuntimeCache.lastPlayedItemId = target.itemId;
+
+      const cleanUrls = target.urls.map((u) => withFreshStreamAttemptParams(u));
+      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
+      const computedLabels = cleanUrls.map((u) => (isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS'));
+
+      const virtualSource: StreamSource = {
+        id: virtualId,
+        name: target.title,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: 'tv',
+        enabled: true,
+        cinemaMeta: {
+          ...(target.poster ? { poster: target.poster } : {}),
+          variantLabels: computedLabels,
+        },
+      };
+
+      setLastIptvLaunch({
+        title: target.title,
+        urls: target.urls,
+        isVod: false,
+        poster: target.poster,
+        liveSiblingQueue: queue,
+        liveSiblingIndex: nextIdx,
+      });
+      setIptvVirtualSource(virtualSource);
+      prevActiveSourceIdRef.current = virtualId;
+      triedInCycleRef.current = new Set([virtualId]);
+      triedVariantsInSourceRef.current = new Set([0]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+      setActiveVariantIndex(0);
+      setActiveSourceId(virtualId);
+      setReloadNonce((prev) => prev + 1);
+      showIptvZapBanner(`📡 ${nextIdx + 1}/${queue.length} • ${target.title}`);
+      return true;
+    },
+    [isIptvTheaterActive, showIptvZapBanner],
+  );
+
+  const handleReturnFromDetachedTheater = useCallback(() => {
+    setIsOledStageMode(false);
+    if (workspaceMode === 'iptv') {
+      setIsCinemaPlaying(false);
+      setIsIptvPlaying(false);
+      setIptvVirtualSource(null);
+      setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
+      setPlayerState('idle');
+      return;
+    }
+    if (workspaceMode === 'cinema') {
+      setIsIptvPlaying(false);
+      setIsCinemaPlaying(false);
+    }
+  }, [workspaceMode]);
+
   const {
     isTvMode,
     toggleTvMode,
@@ -1109,6 +1211,9 @@ export default function App() {
     channelNumberOsd,
   } = useTvNavigation({
     canViewContent,
+    workspaceMode,
+    isDetachedTheaterActive,
+    onReturnFromTheater: handleReturnFromDetachedTheater,
     isLeftPanelOpen,
     openLeftPanel,
     toggleLeftPanel,
@@ -1135,6 +1240,7 @@ export default function App() {
     },
     onReloadSource: reloadActiveSource,
     onPreviousSource: () => {
+      if (stepIptvLiveChannel(-1)) return;
       const target = computeStepTarget(-1);
       if (target) {
         selectSourceBase(target.id);
@@ -1142,6 +1248,7 @@ export default function App() {
       }
     },
     onNextSource: () => {
+      if (stepIptvLiveChannel(1)) return;
       const target = computeStepTarget(1);
       if (target) {
         selectSourceBase(target.id);
@@ -1193,6 +1300,7 @@ export default function App() {
   );
 
   const switchToNextSource = useCallback(() => {
+    if (stepIptvLiveChannel(1)) return;
     const target = computeStepTarget(1);
     if (!target) return;
     selectSourceBase(target.id);
@@ -1200,9 +1308,17 @@ export default function App() {
       setFocusedSourceId(target.id);
       setTvFocusArea('sources');
     }
-  }, [computeStepTarget, isTvMode, selectSourceBase, setFocusedSourceId, setTvFocusArea]);
+  }, [
+    computeStepTarget,
+    isTvMode,
+    selectSourceBase,
+    setFocusedSourceId,
+    setTvFocusArea,
+    stepIptvLiveChannel,
+  ]);
 
   const switchToPreviousSource = useCallback(() => {
+    if (stepIptvLiveChannel(-1)) return;
     const target = computeStepTarget(-1);
     if (!target) return;
     selectSourceBase(target.id);
@@ -1210,7 +1326,14 @@ export default function App() {
       setFocusedSourceId(target.id);
       setTvFocusArea('sources');
     }
-  }, [computeStepTarget, isTvMode, selectSourceBase, setFocusedSourceId, setTvFocusArea]);
+  }, [
+    computeStepTarget,
+    isTvMode,
+    selectSourceBase,
+    setFocusedSourceId,
+    setTvFocusArea,
+    stepIptvLiveChannel,
+  ]);
 
   const handleRemoteOpenSource = useCallback(
     (targetSourceId: string, variantIdx: number): { ok: boolean; label: string } => {
@@ -1552,7 +1675,9 @@ export default function App() {
       const applyRestoredChannel = (loadedList: StreamSource[], scope: string, adminFlag: boolean) => {
         const saved = loadLastWatchedState(scope);
         if (!saved?.sourceId) return;
-        const liveOnly = loadedList.filter((item) => item.category !== 'cinema_vod');
+        const liveOnly = loadedList.filter(
+          (item) => item.category !== 'cinema_vod' && item.category !== 'iptv_vault',
+        );
         const accessible = adminFlag
           ? liveOnly
           : liveOnly.filter(
@@ -2515,6 +2640,18 @@ export default function App() {
         setMultiViewMode('single');
       }
 
+      if (
+        !request.isVod &&
+        request.liveSiblingQueue &&
+        request.liveSiblingQueue.length > 1
+      ) {
+        iptvLiveQueueRef.current = request.liveSiblingQueue;
+        iptvLiveQueueIdxRef.current = request.liveSiblingIndex ?? 0;
+      } else {
+        iptvLiveQueueRef.current = [];
+        iptvLiveQueueIdxRef.current = -1;
+      }
+
       setLastIptvLaunch(request);
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
       const computedLabels = cleanUrls.map((u, idx) => {
@@ -2549,6 +2686,100 @@ export default function App() {
     },
     [isMultiView],
   );
+
+  const handlePersistIptvCloudVault = useCallback(
+    async (rawVaultJson: string): Promise<boolean> => {
+      if (!isAdmin || storageMode !== 'cloud' || !supabase) return false;
+
+      const existingVault = sourcesRef.current.find((s) => s.category === 'iptv_vault');
+      if (existingVault) {
+        const res = await updateCloudSource(existingVault.id, {
+          name: 'IPTV Bulut Kasasi',
+          urls: [IPTV_VAULT_PLACEHOLDER_URL],
+          category: 'iptv_vault',
+          enabled: false,
+          iptvVaultRaw: rawVaultJson,
+        });
+        if (res.errorMessage) return false;
+        setSources((prev) =>
+          prev.map((item) =>
+            item.id === existingVault.id ? { ...item, iptvVaultRaw: rawVaultJson } : item,
+          ),
+        );
+        return true;
+      }
+
+      const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
+      const inserted = await insertCloudSource(
+        {
+          name: 'IPTV Bulut Kasasi',
+          urls: [IPTV_VAULT_PLACEHOLDER_URL],
+          category: 'iptv_vault',
+          enabled: false,
+          iptvVaultRaw: rawVaultJson,
+        },
+        sortOrder,
+      );
+      if (inserted.errorMessage || !inserted.source) return false;
+      setSources((prev) => {
+        if (prev.some((s) => s.id === inserted.source!.id)) return prev;
+        return [...prev, inserted.source!];
+      });
+      return true;
+    },
+    [isAdmin, storageMode, supportsCloudOrdering],
+  );
+
+  // LG OLED55C34LA webOS Tarayici Gecmisi (popstate) Korumasi:
+  // Kumandanin Geri tusu keydown yerine history.back() tetiklerse uygulamadan cikmak yerine kademeli geri doner!
+  const backGuardActive =
+    canViewContent && (workspaceMode !== 'live' || isOledStageMode || isCinemaPlaying || isIptvPlaying);
+  const backStateLiveRef = useRef({
+    workspaceMode,
+    isOledStageMode,
+    isCinemaPlaying,
+    isIptvPlaying,
+  });
+  backStateLiveRef.current = {
+    workspaceMode,
+    isOledStageMode,
+    isCinemaPlaying,
+    isIptvPlaying,
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !backGuardActive) return;
+    if (!window.history.state?.izleBackGuard) {
+      window.history.pushState({ izleBackGuard: true }, '');
+    }
+  }, [backGuardActive, workspaceMode, isCinemaPlaying, isIptvPlaying, isOledStageMode]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const st = backStateLiveRef.current;
+      if (st.isOledStageMode) {
+        setIsOledStageMode(false);
+        window.history.pushState({ izleBackGuard: true }, '');
+        return;
+      }
+      if (st.workspaceMode === 'iptv' && st.isIptvPlaying) {
+        handleOpenIptvHub();
+        window.history.pushState({ izleBackGuard: true }, '');
+        return;
+      }
+      if (st.workspaceMode === 'cinema' && st.isCinemaPlaying) {
+        handleOpenCinemaShowcase();
+        window.history.pushState({ izleBackGuard: true }, '');
+        return;
+      }
+      if (st.workspaceMode !== 'live') {
+        handleSwitchToLiveTv();
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [handleOpenCinemaShowcase, handleOpenIptvHub, handleSwitchToLiveTv]);
 
   async function handleSaveCinemaItem(payload: CinemaEditorSubmitPayload): Promise<boolean> {
     if (!requireAdmin()) return false;
@@ -2730,6 +2961,11 @@ export default function App() {
   if (canViewContent && isAdmin && workspaceMode === 'iptv' && !isIptvPlaying) {
     return (
       <IptvHubSection
+        isTvMode={isTvMode}
+        onToggleTvMode={toggleTvMode}
+        storageMode={storageMode}
+        cloudVaultRaw={iptvVaultSource?.iptvVaultRaw}
+        onPersistCloudVault={handlePersistIptvCloudVault}
         hasActiveIptvSession={Boolean(lastIptvLaunch)}
         canCastToTv={canCastToTv}
         onCastIptvStreamToTv={({ urls, title }) => {
@@ -2749,12 +2985,6 @@ export default function App() {
       />
     );
   }
-
-  const isCinemaTheaterActive =
-    canViewContent && isAdmin && workspaceMode === 'cinema' && isCinemaPlaying;
-  const isIptvTheaterActive =
-    canViewContent && isAdmin && workspaceMode === 'iptv' && isIptvPlaying;
-  const isDetachedTheaterActive = isCinemaTheaterActive || isIptvTheaterActive;
 
   return (
     <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
@@ -3180,7 +3410,7 @@ export default function App() {
           isOledStageMode={isOledStageMode}
           onToggleOledStageMode={toggleOledStageMode}
           onOpenChannelsFromStage={handleOpenChannelsFromStage}
-          channelNumberOsd={remoteOsdMessage || channelNumberOsd}
+          channelNumberOsd={remoteOsdMessage || iptvZapOsd || channelNumberOsd}
           canCastToTv={canCastToTv}
           onCastActiveSourceToTv={() => {
             if (!activeSource) return;

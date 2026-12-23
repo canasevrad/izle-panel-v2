@@ -1,4 +1,11 @@
-export type SourceCategory = 'tv' | 'sports' | 'film' | 'music' | 'hidden' | 'cinema_vod';
+export type SourceCategory =
+  | 'tv'
+  | 'sports'
+  | 'film'
+  | 'music'
+  | 'hidden'
+  | 'cinema_vod'
+  | 'iptv_vault';
 
 export type StoredSourceCategory = 'sports' | 'tv' | 'general';
 
@@ -41,6 +48,7 @@ export type StreamSource = {
   category: SourceCategory;
   enabled: boolean;
   cinemaMeta?: CinemaMetadata;
+  iptvVaultRaw?: string;
 };
 
 export type AccessLogEventType = 'login' | 'logout';

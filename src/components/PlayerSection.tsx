@@ -1763,9 +1763,9 @@ export function PlayerSection({
                 type="button"
                 onClick={onReturnToIptvCatalog}
                 className="shrink-0 rounded-lg border border-emerald-400/70 bg-emerald-500/20 px-3 py-1.5 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/30"
-                title="IPTV klasor ve sunucu gezginine geri don"
+                title="IPTV klasor ve sunucu gezginine geri don (Kumanda: Geri Tusu)"
               >
-                ← 📡 IPTV Gezgini
+                ← 📡 IPTV Gezgini{isTvMode ? ' (Geri)' : ''}
               </button>
             ) : isCinemaWorkspace && onReturnToCinemaCatalog ? (
               <button

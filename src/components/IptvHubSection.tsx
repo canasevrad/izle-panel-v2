@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import type { StorageMode } from '../types/stream';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import {
@@ -20,6 +21,7 @@ import {
   formatIptvExpiryDate,
   getIptvAutoHuntEnabled,
   getLastAutoHuntTimestamp,
+  getLocalIptvVaultUpdatedAt,
   getServerCapacityBadge,
   getServerStreamProbeBadge,
   iptvRuntimeCache,
@@ -31,16 +33,20 @@ import {
   loadIptvHunterSources,
   loadIptvUiSession,
   loadSavedIptvServers,
+  parseIptvCloudVault,
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
   prepareIptvStreamUrlsForPlayer,
+  saveIptvFavorites,
   saveIptvHunterSources,
   saveIptvServers,
   saveIptvUiSession,
   scrapeIptvHunterSource,
   searchSingleIptvServer,
+  serializeIptvCloudVault,
   setIptvAutoHuntEnabled,
   setLastAutoHuntTimestamp,
+  setLocalIptvVaultUpdatedAt,
   sortGlobalSearchResultsWithTrPriority,
   sortIptvFoldersWithTrPriority,
   sortIptvItemsWithTrPriority,
@@ -57,14 +63,33 @@ import {
   type IptvServerEntry,
 } from '../utils/iptvHelpers';
 
+import { isRemoteBackKey } from '../utils/tvEnvironment';
+
+const TV_PAGE_RENDER_BATCH = 60;
+const TV_QUICK_SEARCH_TERMS = ['beIN', 'S Sport', 'TRT', 'Ulusal', 'LOTR', '4K', 'Dublaj'] as const;
+
+export type IptvLiveSiblingEntry = {
+  itemId: string;
+  title: string;
+  urls: string[];
+  poster?: string;
+};
+
 export type IptvPlaybackLaunchRequest = {
   title: string;
   urls: string[];
   isVod: boolean;
   poster?: string;
+  liveSiblingQueue?: IptvLiveSiblingEntry[];
+  liveSiblingIndex?: number;
 };
 
 type IptvHubSectionProps = {
+  isTvMode: boolean;
+  onToggleTvMode: () => void;
+  storageMode: StorageMode;
+  cloudVaultRaw?: string;
+  onPersistCloudVault?: (rawVaultJson: string) => Promise<boolean>;
   hasActiveIptvSession: boolean;
   canCastToTv: boolean;
   onCastIptvStreamToTv: (params: { urls: string[]; title: string }) => void;
@@ -151,6 +176,11 @@ function resolveInitialSnapshot() {
 }
 
 export function IptvHubSection({
+  isTvMode,
+  onToggleTvMode,
+  storageMode,
+  cloudVaultRaw,
+  onPersistCloudVault,
   hasActiveIptvSession,
   canCastToTv,
   onCastIptvStreamToTv,
@@ -263,8 +293,19 @@ export function IptvHubSection({
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
 
+  const [renderLimit, setRenderLimit] = useState<number>(TV_PAGE_RENDER_BATCH);
+  const [focusedCardIndex, setFocusedCardIndex] = useState<number>(-1);
+  const [focusedEpisodeIndex, setFocusedEpisodeIndex] = useState<number>(0);
+  const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'saving' | 'synced'>('idle');
+
   const poolScrollRef = useRef<HTMLDivElement | null>(null);
   const activeServerCardRef = useRef<HTMLDivElement | null>(null);
+  const itemCardRefs = useRef<Record<string, HTMLElement | null>>({});
+  const episodeRowRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const lastAppliedVaultTsRef = useRef<number>(getLocalIptvVaultUpdatedAt());
+  const cloudPushTimerRef = useRef<number | null>(null);
+  const initialCloudSeedDoneRef = useRef<boolean>(false);
 
   const selectedServer = useMemo(
     () => servers.find((s) => s.id === selectedServerId) ?? null,
@@ -292,6 +333,122 @@ export function IptvHubSection({
     () => new Set(iptvFavorites.map((f) => f.favKey)),
     [iptvFavorites],
   );
+
+  const serversLatestRef = useRef(servers);
+  serversLatestRef.current = servers;
+  const hunterLatestRef = useRef(hunterSources);
+  hunterLatestRef.current = hunterSources;
+  const favoritesLatestRef = useRef(iptvFavorites);
+  favoritesLatestRef.current = iptvFavorites;
+  const persistCloudVaultRef = useRef(onPersistCloudVault);
+  persistCloudVaultRef.current = onPersistCloudVault;
+
+  const scheduleCloudVaultPush = useCallback(
+    (nextData?: {
+      servers?: IptvServerEntry[];
+      hunterSources?: IptvHunterSource[];
+      favorites?: IptvFavoriteItem[];
+    }) => {
+      const ts = Date.now();
+      lastAppliedVaultTsRef.current = ts;
+      setLocalIptvVaultUpdatedAt(ts);
+
+      if (storageMode !== 'cloud' || !persistCloudVaultRef.current) return;
+
+      const sList = nextData?.servers ?? serversLatestRef.current;
+      const hList = nextData?.hunterSources ?? hunterLatestRef.current;
+      const fList = nextData?.favorites ?? favoritesLatestRef.current;
+
+      if (cloudPushTimerRef.current !== null) {
+        window.clearTimeout(cloudPushTimerRef.current);
+      }
+      setCloudSyncState('saving');
+      cloudPushTimerRef.current = window.setTimeout(() => {
+        cloudPushTimerRef.current = null;
+        const serialized = serializeIptvCloudVault({
+          servers: sList,
+          hunterSources: hList,
+          favorites: fList,
+          updatedAt: ts,
+        });
+        void persistCloudVaultRef.current?.(serialized).then((ok) => {
+          setCloudSyncState(ok ? 'synced' : 'idle');
+        });
+      }, 650);
+    },
+    [storageMode],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (cloudPushTimerRef.current !== null) {
+        window.clearTimeout(cloudPushTimerRef.current);
+      }
+    };
+  }, []);
+
+  // PC / S23 Ultra <-> LG OLED55C34LA Bulut IPTV Kasasi Senkronu
+  useEffect(() => {
+    if (storageMode !== 'cloud') return;
+
+    const incomingVault = parseIptvCloudVault(cloudVaultRaw);
+    if (!incomingVault) {
+      // Bulutta henuz kasa yoksa ve bu cihazda (PC) kayitli uzak sunucu / kaynak varsa bir kez otomatik buluta yukle!
+      if (!initialCloudSeedDoneRef.current && persistCloudVaultRef.current) {
+        const hasLocalRemoteData =
+          serversLatestRef.current.some((s) => s.kind !== 'local-m3u') ||
+          hunterLatestRef.current.length > 0 ||
+          favoritesLatestRef.current.length > 0;
+        if (hasLocalRemoteData) {
+          initialCloudSeedDoneRef.current = true;
+          scheduleCloudVaultPush();
+        }
+      }
+      return;
+    }
+
+    const localHasNoRemoteServers = !serversLatestRef.current.some((s) => s.kind !== 'local-m3u');
+    const isNewerVault =
+      incomingVault.updatedAt > lastAppliedVaultTsRef.current ||
+      (localHasNoRemoteServers && incomingVault.servers.length > 0);
+
+    if (!isNewerVault) {
+      setCloudSyncState('synced');
+      return;
+    }
+
+    lastAppliedVaultTsRef.current = incomingVault.updatedAt;
+    setLocalIptvVaultUpdatedAt(incomingVault.updatedAt);
+
+    // Yerel .m3u dosyalarini koruyarak buluttaki tum Xtream & uzak M3U sunucularini uygula
+    const localOnlyFiles = serversLatestRef.current.filter((s) => s.kind === 'local-m3u');
+    const mergedServers = sortIptvServersByQuality([
+      ...localOnlyFiles,
+      ...incomingVault.servers,
+    ]);
+
+    saveIptvServers(mergedServers);
+    saveIptvHunterSources(incomingVault.hunterSources);
+    saveIptvFavorites(incomingVault.favorites);
+
+    setServers(mergedServers);
+    setHunterSources(incomingVault.hunterSources);
+    setIptvFavorites(incomingVault.favorites);
+    setCloudSyncState('synced');
+
+    setSelectedServerIdState((prevId) => {
+      if (prevId && mergedServers.some((s) => s.id === prevId)) return prevId;
+      const bestFirst = mergedServers[0] ?? null;
+      if (bestFirst) {
+        saveIptvUiSession({
+          selectedServerId: bestFirst.id,
+          selectedServerKey: buildIptvServerKey(bestFirst),
+        });
+        return bestFirst.id;
+      }
+      return '';
+    });
+  }, [cloudVaultRaw, scheduleCloudVaultPush, storageMode]);
 
   useEffect(() => {
     iptvRuntimeCache.globalSearch = {
@@ -342,9 +499,12 @@ export function IptvHubSection({
   }, []);
 
   const runGlobalSearchAcrossServers = useCallback(
-    async (overrideScope?: IptvGlobalSearchScope) => {
-      const cleanQ = globalSearchInput.trim();
+    async (overrideScope?: IptvGlobalSearchScope, overrideQuery?: string) => {
+      const cleanQ = (overrideQuery ?? globalSearchInput).trim();
       if (!cleanQ || servers.length === 0) return;
+      if (typeof overrideQuery === 'string') {
+        setGlobalSearchInput(overrideQuery);
+      }
 
       globalSearchAbortRef.current?.abort();
       const abortCtrl = new AbortController();
@@ -514,10 +674,29 @@ export function IptvHubSection({
       setServers((prev) => {
         const next = sortIptvServersByQuality(updater(prev));
         saveIptvServers(next);
+        scheduleCloudVaultPush({ servers: next });
         return next;
       });
     },
-    [],
+    [scheduleCloudVaultPush],
+  );
+
+  const persistAndSetHunterSources = useCallback(
+    (nextList: IptvHunterSource[]) => {
+      setHunterSources(nextList);
+      saveIptvHunterSources(nextList);
+      scheduleCloudVaultPush({ hunterSources: nextList });
+    },
+    [scheduleCloudVaultPush],
+  );
+
+  const handleToggleFavoriteAndSync = useCallback(
+    (item: Omit<IptvFavoriteItem, 'addedAt'>) => {
+      const nextFavs = toggleIptvFavoriteItem(item);
+      setIptvFavorites(nextFavs);
+      scheduleCloudVaultPush({ favorites: nextFavs });
+    },
+    [scheduleCloudVaultPush],
   );
 
   // Hizli API kontrolu (probeStreams=false) veya 5-Adayli Daginik Gercek Yayin Dogrulamasi (probeStreams=true)
@@ -706,8 +885,7 @@ export function IptvHubSection({
       },
       ...hunterSources,
     ];
-    setHunterSources(next);
-    saveIptvHunterSources(next);
+    persistAndSetHunterSources(next);
     setNewSourceTarget('');
     setNewSourceLabel('');
     setHunterFeedback(`✓ "${cleanLabel}" kaynak listesine eklendi. Simdi tarayabilirsiniz.`);
@@ -760,8 +938,7 @@ export function IptvHubSection({
         }
       }
 
-      setHunterSources(updatedHunterList);
-      saveIptvHunterSources(updatedHunterList);
+      persistAndSetHunterSources(updatedHunterList);
       setLastAutoHuntTimestamp(Date.now());
 
       if (allDiscovered.length === 0) {
@@ -840,7 +1017,7 @@ export function IptvHubSection({
           : `Tarama bitti: API'si acik ${apiActiveCandidates.length} sunucu bulundu fakat denenen canli/VOD yayinlarinin hicbiri video verisi vermedi (🔒 kilitli).`,
       );
     },
-    [batchVerifyServers, hunterSources, mergeDiscoveredServers, selectedServerId],
+    [batchVerifyServers, hunterSources, mergeDiscoveredServers, persistAndSetHunterSources, selectedServerId],
   );
 
   useEffect(() => {
@@ -1234,6 +1411,38 @@ export function IptvHubSection({
       .slice(0, 500);
   }, [globalKindFilter, globalServerFilterId, sortedGlobalResults]);
 
+  // Katalog veya arama filtresi degistiginde 60 kartlik webOS bellek koruma penceresini ve TV odagini sifirla
+  useEffect(() => {
+    setRenderLimit(TV_PAGE_RENDER_BATCH);
+    setFocusedCardIndex(-1);
+  }, [
+    browseKind,
+    globalKindFilter,
+    globalServerFilterId,
+    globalSubmittedQuery,
+    isGlobalSearchActive,
+    itemSearch,
+    selectedFolderId,
+    selectedServerKey,
+  ]);
+
+  const activeFullGridList = isGlobalSearchActive ? visibleGlobalResults : visibleItems;
+  const renderedGlobalResults = useMemo(
+    () => visibleGlobalResults.slice(0, renderLimit),
+    [renderLimit, visibleGlobalResults],
+  );
+  const renderedFolderItems = useMemo(
+    () => visibleItems.slice(0, renderLimit),
+    [renderLimit, visibleItems],
+  );
+  const activeRenderedList = isGlobalSearchActive ? renderedGlobalResults : renderedFolderItems;
+
+  const isCompactLiveGridActive = isGlobalSearchActive
+    ? globalKindFilter === 'live' ||
+      (renderedGlobalResults.length > 0 &&
+        renderedGlobalResults.every((it) => it.kind === 'live'))
+    : browseKind === 'live' && selectedServer?.kind === 'xtream';
+
   const seriesSeasonsMap = useMemo(() => {
     const map = new Map<number, IptvSeriesEpisode[]>();
     for (const ep of seriesEpisodes) {
@@ -1243,6 +1452,17 @@ export function IptvHubSection({
     }
     return Array.from(map.entries()).sort((a, b) => a[0] - b[0]);
   }, [seriesEpisodes]);
+
+  const activeSeasonEpisodes = useMemo(() => {
+    if (seriesSeasonsMap.length === 0) return [];
+    return (
+      seriesSeasonsMap.find(([sNum]) => sNum === selectedSeason)?.[1] ?? seriesSeasonsMap[0][1]
+    );
+  }, [selectedSeason, seriesSeasonsMap]);
+
+  useEffect(() => {
+    setFocusedEpisodeIndex(0);
+  }, [activeSeriesCard?.id, selectedSeason]);
 
   function snapshotScrollAndItemBeforePlay(itemId: string) {
     iptvRuntimeCache.windowScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
@@ -1261,41 +1481,242 @@ export function IptvHubSection({
     }
   }
 
-  function handleOpenItem(item: IptvCatalogItem) {
-    const owningServer =
-      (item.serverId ? serversByIdMap.get(item.serverId) : undefined) ?? selectedServer;
+  const handleOpenItem = useCallback(
+    (item: IptvCatalogItem, sourceListContext?: IptvCatalogItem[]) => {
+      const owningServer =
+        (item.serverId ? serversByIdMap.get(item.serverId) : undefined) ?? selectedServer;
 
-    if (item.kind === 'series' && item.seriesId && owningServer?.kind === 'xtream') {
-      snapshotScrollAndItemBeforePlay(item.id);
-      setActiveSeriesCard(item);
-      setActiveSeriesServerName(owningServer.name);
-      setSeriesEpisodes([]);
-      setSeriesPlot(item.plot || '');
-      setIsLoadingEpisodes(true);
+      if (item.kind === 'series' && item.seriesId && owningServer?.kind === 'xtream') {
+        snapshotScrollAndItemBeforePlay(item.id);
+        setActiveSeriesCard(item);
+        setActiveSeriesServerName(owningServer.name);
+        setSeriesEpisodes([]);
+        setSeriesPlot(item.plot || '');
+        setIsLoadingEpisodes(true);
 
-      void (async () => {
-        const res = await fetchXtreamSeriesEpisodes(owningServer, item.seriesId!);
-        setIsLoadingEpisodes(false);
-        if (res.info?.plot) setSeriesPlot(res.info.plot);
-        setSeriesEpisodes(res.episodes);
-        if (res.episodes[0]) {
-          setSelectedSeason(res.episodes[0].season);
+        void (async () => {
+          const res = await fetchXtreamSeriesEpisodes(owningServer, item.seriesId!);
+          setIsLoadingEpisodes(false);
+          if (res.info?.plot) setSeriesPlot(res.info.plot);
+          setSeriesEpisodes(res.episodes);
+          if (res.episodes[0]) {
+            setSelectedSeason(res.episodes[0].season);
+          }
+        })();
+        return;
+      }
+
+      const playableUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
+      if (playableUrls.length === 0) return;
+
+      // Canli kanal aciliyorsa LG Kumanda CH+ / CH- tuslariyla dogrudan bu klasor/arama icinde
+      // zap yapabilmek icin kardes canli kanal listesini hazirla:
+      let liveSiblingQueue: IptvLiveSiblingEntry[] | undefined;
+      let liveSiblingIndex: number | undefined;
+
+      if (item.kind === 'live') {
+        const rawPool = sourceListContext ?? activeFullGridList;
+        const liveOnly = rawPool.filter(
+          (cand) => cand.kind === 'live' && !isFakeSeparatorItemTitle(cand.name),
+        );
+        const foundIdx = liveOnly.findIndex((cand) => cand.id === item.id);
+        if (foundIdx >= 0 && liveOnly.length > 1) {
+          const windowStart = Math.max(0, foundIdx - 100);
+          const windowEnd = Math.min(liveOnly.length, windowStart + 220);
+          const sliced = liveOnly.slice(windowStart, windowEnd);
+          liveSiblingQueue = sliced
+            .map((cand) => ({
+              itemId: cand.id,
+              title: cand.name,
+              urls: prepareIptvStreamUrlsForPlayer(cand.streamUrl, cand.fallbackTsUrl),
+              poster: cand.poster || undefined,
+            }))
+            .filter((entry) => entry.urls.length > 0);
+          const mappedIdx = liveSiblingQueue.findIndex((entry) => entry.itemId === item.id);
+          liveSiblingIndex = mappedIdx >= 0 ? mappedIdx : 0;
         }
-      })();
-      return;
+      }
+
+      snapshotScrollAndItemBeforePlay(item.id);
+      onLaunchIptvPlayback({
+        title: item.name,
+        urls: playableUrls,
+        isVod: item.kind === 'vod',
+        poster: item.poster || undefined,
+        liveSiblingQueue,
+        liveSiblingIndex,
+      });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      activeFullGridList,
+      browseKind,
+      contextKey,
+      onLaunchIptvPlayback,
+      selectedFolderId,
+      selectedServer,
+      serversByIdMap,
+    ],
+  );
+
+  // LG OLED55C34LA webOS Sihirli Kumanda (Yön Tuslari + OK + 461 Geri Tusu) Destegi
+  useEffect(() => {
+    function handleIptvTvKeys(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
+
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      const isInputFocused =
+        tag === 'input' || tag === 'textarea' || tag === 'select' || target?.isContentEditable;
+
+      if (isInputFocused) {
+        // LG webOS kumandasinda Geri (461 / Escape) tusuna basildiginda sanal klavyeden cik
+        if (isRemoteBackKey(event) && event.key !== 'Backspace') {
+          event.preventDefault();
+          target?.blur();
+        }
+        return;
+      }
+
+      // 1. Dizi Bolum Secim Modali Aciksa: Yukari/Asagi + Enter + Geri (461)
+      if (activeSeriesCard) {
+        if (isRemoteBackKey(event)) {
+          event.preventDefault();
+          setActiveSeriesCard(null);
+          return;
+        }
+        if (activeSeasonEpisodes.length === 0) return;
+
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          setFocusedEpisodeIndex((prev) => {
+            const next =
+              event.key === 'ArrowDown'
+                ? Math.min(activeSeasonEpisodes.length - 1, prev + 1)
+                : Math.max(0, prev - 1);
+            const ep = activeSeasonEpisodes[next];
+            if (ep) {
+              episodeRowRefs.current[ep.id]?.scrollIntoView({
+                block: 'nearest',
+                behavior: 'smooth',
+              });
+            }
+            return next;
+          });
+          return;
+        }
+
+        if (event.key === 'Enter') {
+          const ep = activeSeasonEpisodes[focusedEpisodeIndex];
+          if (ep) {
+            event.preventDefault();
+            const urls = prepareIptvStreamUrlsForPlayer(ep.streamUrl);
+            const fullTitle = `${activeSeriesCard.name} • S${String(ep.season).padStart(
+              2,
+              '0',
+            )}E${String(ep.episode).padStart(2, '0')}`;
+            const poster = activeSeriesCard.poster || undefined;
+            setActiveSeriesCard(null);
+            onLaunchIptvPlayback({
+              title: fullTitle,
+              urls,
+              isVod: true,
+              poster,
+            });
+          }
+        }
+        return;
+      }
+
+      // 2. Kademeli Geri Tusu (461): Ortak Arama Aciksa Klasore Don, Degilse Canli TV'ye Don!
+      if (isRemoteBackKey(event)) {
+        event.preventDefault();
+        if (isGlobalSearchActive) {
+          closeGlobalSearch();
+        } else {
+          onSwitchToLiveTv();
+        }
+        return;
+      }
+
+      if (activeRenderedList.length === 0) return;
+
+      // 3. Katalog / Ortak Arama Izgarasinda D-Pad Gezinmesi
+      if (
+        event.key === 'ArrowRight' ||
+        event.key === 'ArrowLeft' ||
+        event.key === 'ArrowDown' ||
+        event.key === 'ArrowUp'
+      ) {
+        event.preventDefault();
+        const w = window.innerWidth;
+        const cols = isCompactLiveGridActive
+          ? w >= 1280
+            ? 3
+            : w >= 640
+            ? 2
+            : 1
+          : w >= 1280
+          ? 5
+          : w >= 768
+          ? 4
+          : w >= 640
+          ? 3
+          : 2;
+
+        setFocusedCardIndex((prev) => {
+          const base = prev < 0 ? 0 : Math.min(prev, activeRenderedList.length - 1);
+          let next = base;
+          if (event.key === 'ArrowRight') next = Math.min(activeRenderedList.length - 1, base + 1);
+          if (event.key === 'ArrowLeft') next = Math.max(0, base - 1);
+          if (event.key === 'ArrowDown')
+            next = Math.min(activeRenderedList.length - 1, base + cols);
+          if (event.key === 'ArrowUp') next = Math.max(0, base - cols);
+
+          if (
+            next >= activeRenderedList.length - cols * 2 &&
+            activeFullGridList.length > activeRenderedList.length
+          ) {
+            setRenderLimit((lim) => lim + TV_PAGE_RENDER_BATCH);
+          }
+
+          const picked = activeRenderedList[next];
+          if (picked) {
+            itemCardRefs.current[picked.id]?.scrollIntoView({
+              block: 'nearest',
+              behavior: 'smooth',
+            });
+          }
+          return next;
+        });
+        return;
+      }
+
+      if (event.key === 'Enter' && focusedCardIndex >= 0) {
+        const picked = activeRenderedList[focusedCardIndex];
+        if (picked) {
+          event.preventDefault();
+          handleOpenItem(picked, activeFullGridList);
+        }
+      }
     }
 
-    const playableUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
-    if (playableUrls.length === 0) return;
-
-    snapshotScrollAndItemBeforePlay(item.id);
-    onLaunchIptvPlayback({
-      title: item.name,
-      urls: playableUrls,
-      isVod: item.kind === 'vod',
-      poster: item.poster || undefined,
-    });
-  }
+    window.addEventListener('keydown', handleIptvTvKeys);
+    return () => window.removeEventListener('keydown', handleIptvTvKeys);
+  }, [
+    activeFullGridList,
+    activeRenderedList,
+    activeSeasonEpisodes,
+    activeSeriesCard,
+    closeGlobalSearch,
+    focusedCardIndex,
+    focusedEpisodeIndex,
+    handleOpenItem,
+    isCompactLiveGridActive,
+    isGlobalSearchActive,
+    onLaunchIptvPlayback,
+    onSwitchToLiveTv,
+  ]);
 
   function handleForceReloadActiveCatalog() {
     if (!selectedServerKey) return;
@@ -1312,9 +1733,13 @@ export function IptvHubSection({
   }
 
   return (
-    <div className="min-h-screen bg-zinc-950 text-zinc-100">
-      {/* Ust Navigasyon: Canli TV | Sinema | IPTV (Tamamen Ayri 3 Ekran) */}
-      <header className="sticky top-0 z-30 border-b border-zinc-800/90 bg-zinc-950/95 px-3 py-2.5 sm:px-6">
+    <div className={`min-h-screen text-zinc-100 ${isTvMode ? 'bg-black' : 'bg-zinc-950'}`}>
+      {/* Ust Navigasyon: Canli TV | Sinema | IPTV (Tamamen Ayri 3 Ekran + LG OLED TV Uyumlu) */}
+      <header
+        className={`sticky top-0 z-30 border-b border-zinc-800/90 px-3 py-2.5 sm:px-6 ${
+          isTvMode ? 'bg-black/95' : 'bg-zinc-950/95'
+        }`}
+      >
         <div className="mx-auto flex max-w-[1650px] flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex items-center rounded-xl border border-zinc-800 bg-black p-1">
@@ -1348,6 +1773,32 @@ export function IptvHubSection({
               >
                 ▶ Oynaticiya Don
               </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onToggleTvMode}
+              className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                isTvMode
+                  ? 'border-emerald-400/75 bg-emerald-500/15 text-emerald-100'
+                  : 'border-zinc-800 bg-black text-zinc-400 hover:border-zinc-600 hover:text-zinc-200'
+              }`}
+              title="LG OLED webOS TV kumanda (D-Pad + Geri Tusu + Saf Siyah) modunu ac/kapat"
+            >
+              📺 TV Modu: {isTvMode ? 'Acik' : 'Kapali'}
+            </button>
+
+            {storageMode === 'cloud' && (
+              <span
+                className={`rounded-xl border px-2.5 py-1 text-[11px] font-medium ${
+                  cloudSyncState === 'saving'
+                    ? 'border-amber-500/40 bg-amber-500/10 text-amber-200'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-200'
+                }`}
+                title="PC, Telefon ve LG OLED TV arasinda IPTV sunucu havuzu ve favoriler bulutta otomatik esitlenir"
+              >
+                {cloudSyncState === 'saving' ? '☁️ Kaydediliyor...' : '☁️ TV & Bulut Esit'}
+              </span>
             )}
           </div>
 
@@ -1419,6 +1870,39 @@ export function IptvHubSection({
             )}
           </form>
         </div>
+
+        {servers.length > 0 && (
+          <div className="mx-auto mt-2 flex max-w-[1650px] flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-semibold text-zinc-500">⚡ Tek Tik Ara:</span>
+              {TV_QUICK_SEARCH_TERMS.map((term) => {
+                const activeChip =
+                  isGlobalSearchActive &&
+                  globalSubmittedQuery.trim().toLowerCase() === term.toLowerCase();
+                return (
+                  <button
+                    key={`quick-q-${term}`}
+                    type="button"
+                    onClick={() => void runGlobalSearchAcrossServers(globalSearchScope, term)}
+                    className={`rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold transition ${
+                      activeChip
+                        ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
+                        : 'border-zinc-800 bg-black/80 text-zinc-300 hover:border-emerald-400/60 hover:text-white'
+                    }`}
+                  >
+                    {term}
+                  </button>
+                );
+              })}
+            </div>
+
+            {isTvMode && (
+              <span className="text-[11px] text-emerald-300/90">
+                Kumanda: Ok Tuslari + OK secim • Geri: Onceki ekran • Oynaticida CH+/CH- kanal
+              </span>
+            )}
+          </div>
+        )}
       </header>
 
       {/* Ana Govde: Sol Sunucu & Avci Paneli + Sag Klasor/Katalog Gezgini */}
@@ -1810,8 +2294,7 @@ export function IptvHubSection({
                             const next = hunterSources.map((x) =>
                               x.id === src.id ? { ...x, enabled: !x.enabled } : x,
                             );
-                            setHunterSources(next);
-                            saveIptvHunterSources(next);
+                            persistAndSetHunterSources(next);
                           }}
                           className={`rounded border px-2 py-0.5 text-[10px] ${
                             src.enabled
@@ -1825,8 +2308,7 @@ export function IptvHubSection({
                           type="button"
                           onClick={() => {
                             const next = hunterSources.filter((x) => x.id !== src.id);
-                            setHunterSources(next);
-                            saveIptvHunterSources(next);
+                            persistAndSetHunterSources(next);
                           }}
                           className="rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400 hover:border-rose-400 hover:text-rose-300"
                         >
@@ -1882,7 +2364,7 @@ export function IptvHubSection({
                       </div>
                       <button
                         type="button"
-                        onClick={() => setIptvFavorites(toggleIptvFavoriteItem(fav))}
+                        onClick={() => handleToggleFavoriteAndSync(fav))}
                         className="rounded px-1.5 py-0.5 text-xs text-amber-300 hover:bg-zinc-900"
                         title="Favorilerden cikar"
                       >
@@ -2024,8 +2506,8 @@ export function IptvHubSection({
                 </div>
               )}
 
-              {/* Ortak Arama Sonuc Izgarasi */}
-              {visibleGlobalResults.length === 0 ? (
+              {/* Ortak Arama Sonuc Izgarasi (webOS 60-Kart Bellek Korumali + Kumanda Odakli) */}
+              {renderedGlobalResults.length === 0 ? (
                 isGlobalSearching ? (
                   <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5">
                     {Array.from({ length: 10 }).map((_, idx) => (
@@ -2041,15 +2523,16 @@ export function IptvHubSection({
                   </p>
                 )
               ) : (
+                <>
                 <div
                   className={
-                    globalKindFilter === 'live' ||
-                    visibleGlobalResults.every((it) => it.kind === 'live')
+                    isCompactLiveGridActive
                       ? 'grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3'
                       : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'
                   }
                 >
-                  {visibleGlobalResults.map((item) => {
+                  {renderedGlobalResults.map((item, cardIdx) => {
+                    const isTvFocused = focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const isFav = favoriteKeySet.has(favKey);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
@@ -2057,17 +2540,18 @@ export function IptvHubSection({
                     const isLastPlayed = lastPlayedItemId === item.id;
                     const srvName = item.serverName || selectedServer?.name || 'IPTV';
 
-                    if (
-                      item.kind === 'live' &&
-                      (globalKindFilter === 'live' ||
-                        visibleGlobalResults.every((it) => it.kind === 'live'))
-                    ) {
+                    if (item.kind === 'live' && isCompactLiveGridActive) {
                       return (
                         <div
                           key={item.id}
-                          onClick={() => handleOpenItem(item)}
+                          ref={(node) => {
+                            itemCardRefs.current[item.id] = node;
+                          }}
+                          onClick={() => handleOpenItem(item, visibleGlobalResults)}
                           className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
-                            isLastPlayed
+                            isTvFocused
+                              ? 'border-emerald-400 bg-emerald-950/35 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
+                              : isLastPlayed
                               ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
                               : isTr
                               ? 'border-emerald-500/40 bg-black/85 hover:border-emerald-400'
@@ -2080,7 +2564,7 @@ export function IptvHubSection({
                                 <img
                                   src={item.poster}
                                   alt=""
-                                  loading="lazy"
+                                  loading="lazy" decoding="async"
                                   className="h-full w-full object-contain"
                                   onError={(ev) => {
                                     (ev.currentTarget as HTMLImageElement).style.display = 'none';
@@ -2119,8 +2603,8 @@ export function IptvHubSection({
                             <button
                               type="button"
                               onClick={() =>
-                                setIptvFavorites(
-                                  toggleIptvFavoriteItem({
+                                handleToggleFavoriteAndSync(
+                                  ({
                                     favKey,
                                     name: item.name,
                                     poster: item.poster,
@@ -2163,9 +2647,14 @@ export function IptvHubSection({
                     return (
                       <article
                         key={item.id}
-                        onClick={() => handleOpenItem(item)}
+                        ref={(node) => {
+                          itemCardRefs.current[item.id] = node;
+                        }}
+                        onClick={() => handleOpenItem(item, visibleGlobalResults)}
                         className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
-                          isLastPlayed
+                          isTvFocused
+                            ? 'border-emerald-400 bg-emerald-950/25 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
+                            : isLastPlayed
                             ? 'border-cyan-400 bg-cyan-950/25 ring-2 ring-cyan-400/60'
                             : isTr
                             ? 'border-emerald-500/45 bg-black/85 hover:border-emerald-400'
@@ -2181,7 +2670,7 @@ export function IptvHubSection({
                             <img
                               src={item.poster}
                               alt={item.name}
-                              loading="lazy"
+                              loading="lazy" decoding="async"
                               className={`h-full w-full transition duration-300 group-hover:scale-[1.03] ${
                                 item.kind === 'live' ? 'object-contain p-4' : 'object-cover'
                               }`}
@@ -2235,8 +2724,8 @@ export function IptvHubSection({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setIptvFavorites(
-                                    toggleIptvFavoriteItem({
+                                  handleToggleFavoriteAndSync(
+                                    ({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -2305,6 +2794,20 @@ export function IptvHubSection({
                     );
                   })}
                 </div>
+
+                {visibleGlobalResults.length > renderedGlobalResults.length && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setRenderLimit((prev) => prev + TV_PAGE_RENDER_BATCH)}
+                      className="rounded-xl border border-emerald-400/60 bg-emerald-500/15 px-5 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
+                    >
+                      Daha Fazla Sonuc Goster (+{TV_PAGE_RENDER_BATCH} • Kalan:{' '}
+                      {visibleGlobalResults.length - renderedGlobalResults.length})
+                    </button>
+                  </div>
+                )}
+                </>
               )}
             </div>
           ) : !selectedServer ? (
@@ -2468,11 +2971,12 @@ export function IptvHubSection({
                     />
                   ))}
                 </div>
-              ) : visibleItems.length === 0 ? (
+              ) : renderedFolderItems.length === 0 ? (
                 <p className="py-10 text-center text-xs text-zinc-500">
                   Bu klasorde gosterilecek icerik bulunamadi.
                 </p>
               ) : (
+                <>
                 <div
                   className={
                     browseKind === 'live' && selectedServer.kind === 'xtream'
@@ -2480,7 +2984,8 @@ export function IptvHubSection({
                       : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'
                   }
                 >
-                  {visibleItems.map((item) => {
+                  {renderedFolderItems.map((item, cardIdx) => {
+                    const isTvFocused = focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const isFav = favoriteKeySet.has(favKey);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
@@ -2492,9 +2997,14 @@ export function IptvHubSection({
                       return (
                         <div
                           key={item.id}
-                          onClick={() => handleOpenItem(item)}
+                          ref={(node) => {
+                            itemCardRefs.current[item.id] = node;
+                          }}
+                          onClick={() => handleOpenItem(item, visibleItems)}
                           className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
-                            isLastPlayed
+                            isTvFocused
+                              ? 'border-emerald-400 bg-emerald-950/35 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
+                              : isLastPlayed
                               ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
                               : isSeparatorRow
                               ? 'border-amber-500/45 bg-amber-950/20 hover:border-amber-400'
@@ -2513,7 +3023,7 @@ export function IptvHubSection({
                                 <img
                                   src={item.poster}
                                   alt=""
-                                  loading="lazy"
+                                  loading="lazy" decoding="async"
                                   className="h-full w-full object-contain"
                                   onError={(ev) => {
                                     (ev.currentTarget as HTMLImageElement).style.display = 'none';
@@ -2554,8 +3064,8 @@ export function IptvHubSection({
                             <button
                               type="button"
                               onClick={() =>
-                                setIptvFavorites(
-                                  toggleIptvFavoriteItem({
+                                handleToggleFavoriteAndSync(
+                                  ({
                                     favKey,
                                     name: item.name,
                                     poster: item.poster,
@@ -2598,9 +3108,14 @@ export function IptvHubSection({
                     return (
                       <article
                         key={item.id}
-                        onClick={() => handleOpenItem(item)}
+                        ref={(node) => {
+                          itemCardRefs.current[item.id] = node;
+                        }}
+                        onClick={() => handleOpenItem(item, visibleItems)}
                         className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
-                          isLastPlayed
+                          isTvFocused
+                            ? 'border-emerald-400 bg-emerald-950/25 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
+                            : isLastPlayed
                             ? 'border-cyan-400 bg-cyan-950/25 ring-2 ring-cyan-400/60'
                             : isSeparatorRow
                             ? 'border-amber-500/50 bg-amber-950/20 hover:border-amber-400'
@@ -2616,7 +3131,7 @@ export function IptvHubSection({
                             <img
                               src={item.poster}
                               alt={item.name}
-                              loading="lazy"
+                              loading="lazy" decoding="async"
                               className="h-full w-full object-cover transition duration-300 group-hover:scale-[1.03]"
                               onError={(ev) => {
                                 (ev.currentTarget as HTMLImageElement).style.display = 'none';
@@ -2661,8 +3176,8 @@ export function IptvHubSection({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setIptvFavorites(
-                                    toggleIptvFavoriteItem({
+                                  handleToggleFavoriteAndSync(
+                                    ({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -2725,6 +3240,20 @@ export function IptvHubSection({
                     );
                   })}
                 </div>
+
+                {visibleItems.length > renderedFolderItems.length && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      type="button"
+                      onClick={() => setRenderLimit((prev) => prev + TV_PAGE_RENDER_BATCH)}
+                      className="rounded-xl border border-emerald-400/60 bg-emerald-500/15 px-5 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
+                    >
+                      Daha Fazla Icerik Goster (+{TV_PAGE_RENDER_BATCH} • Kalan:{' '}
+                      {visibleItems.length - renderedFolderItems.length})
+                    </button>
+                  </div>
+                )}
+                </>
               )}
             </>
           )}
@@ -2792,13 +3321,17 @@ export function IptvHubSection({
                   </div>
 
                   <div className="space-y-1.5">
-                    {(
-                      seriesSeasonsMap.find(([sNum]) => sNum === selectedSeason)?.[1] ??
-                      seriesSeasonsMap[0][1]
-                    ).map((ep) => (
+                    {activeSeasonEpisodes.map((ep, epIdx) => (
                       <div
                         key={ep.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-zinc-900/70 px-3 py-2 hover:border-emerald-400/60"
+                        ref={(node) => {
+                          episodeRowRefs.current[ep.id] = node;
+                        }}
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 transition ${
+                          focusedEpisodeIndex === epIdx
+                            ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400'
+                            : 'border-zinc-800 bg-zinc-900/70 hover:border-emerald-400/60'
+                        }`}
                       >
                         <div className="min-w-0 flex-1">
                           <span className="font-bold text-white">

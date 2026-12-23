@@ -14,7 +14,10 @@ export const LEGACY_FILM_PREFIX = '[FILM] ';
 export const MUSIC_CATEGORY_PREFIX = '[MUZIK] ';
 export const HIDDEN_CATEGORY_PREFIX = '[GIZLI] ';
 export const CINEMA_VOD_PREFIX = '[SINEMA_VOD] ';
+export const IPTV_VAULT_PREFIX = '[IPTV_VAULT] ';
+export const IPTV_VAULT_PLACEHOLDER_URL = 'https://iptv-vault.izle.local/v1';
 export const IZLE_META_LINE_PREFIX = '#IZLE_META:';
+export const IZLE_IPTV_VAULT_LINE_PREFIX = '#IZLE_IPTV_VAULT:';
 
 export const AUTO_SWITCH_MIN_SOURCE_WAIT_MS = 3500;
 export const AUTO_HEALTH_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -168,12 +171,28 @@ export function extractCinemaMetaFromRawUrl(rawUrl: unknown): CinemaMetadata | u
   return undefined;
 }
 
+export function extractIptvVaultFromRawUrl(rawUrl: unknown): string | undefined {
+  if (typeof rawUrl !== 'string' || !rawUrl.includes(IZLE_IPTV_VAULT_LINE_PREFIX)) {
+    return undefined;
+  }
+  const lines = rawUrl.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (trimmed.startsWith(IZLE_IPTV_VAULT_LINE_PREFIX)) {
+      const jsonStr = trimmed.slice(IZLE_IPTV_VAULT_LINE_PREFIX.length).trim();
+      if (jsonStr) return jsonStr;
+    }
+  }
+  return undefined;
+}
+
 export function areCinemaMetaListsEqual(a: StreamSource[], b: StreamSource[]): boolean {
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
     const metaA = a[i].cinemaMeta ? JSON.stringify(a[i].cinemaMeta) : '';
     const metaB = b[i].cinemaMeta ? JSON.stringify(b[i].cinemaMeta) : '';
     if (metaA !== metaB) return false;
+    if ((a[i].iptvVaultRaw ?? '') !== (b[i].iptvVaultRaw ?? '')) return false;
   }
   return true;
 }
@@ -214,14 +233,22 @@ export function parseSourceUrlList(rawUrl: unknown, rawUrls?: unknown): string[]
   return validUrls;
 }
 
-export function serializeSourceUrls(urls: string[], cinemaMeta?: CinemaMetadata): string {
+export function serializeSourceUrls(
+  urls: string[],
+  cinemaMeta?: CinemaMetadata,
+  iptvVaultRaw?: string,
+): string {
   const cleanUrls = parseSourceUrlList('', urls);
   if (cleanUrls.length === 0) return '';
+  const lines = [cleanUrls.join('\n')];
   const sanitizedMeta = sanitizeCinemaMetadata(cinemaMeta);
-  if (!sanitizedMeta) {
-    return cleanUrls.join('\n');
+  if (sanitizedMeta) {
+    lines.push(`${IZLE_META_LINE_PREFIX}${JSON.stringify(sanitizedMeta)}`);
   }
-  return `${cleanUrls.join('\n')}\n${IZLE_META_LINE_PREFIX}${JSON.stringify(sanitizedMeta)}`;
+  if (typeof iptvVaultRaw === 'string' && iptvVaultRaw.trim()) {
+    lines.push(`${IZLE_IPTV_VAULT_LINE_PREFIX}${iptvVaultRaw.trim()}`);
+  }
+  return lines.join('\n');
 }
 
 export function getSourceVariantLabel(
@@ -253,6 +280,7 @@ export function categoryLabel(category: SourceCategory): string {
   if (category === 'sports') return 'Mac Yayinlari';
   if (category === 'film') return 'Film';
   if (category === 'cinema_vod') return 'Sinema';
+  if (category === 'iptv_vault') return 'IPTV Kasasi';
   if (category === 'tv') return 'TV';
   if (category === 'hidden') return 'Gizli';
   return 'Muzik';
@@ -265,7 +293,8 @@ export function isSourceCategory(value: string): value is SourceCategory {
     value === 'film' ||
     value === 'music' ||
     value === 'hidden' ||
-    value === 'cinema_vod'
+    value === 'cinema_vod' ||
+    value === 'iptv_vault'
   );
 }
 
@@ -285,14 +314,24 @@ export function stripCinemaVodPrefix(name: string): string {
   return name.startsWith(CINEMA_VOD_PREFIX) ? name.slice(CINEMA_VOD_PREFIX.length) : name;
 }
 
+export function stripIptvVaultPrefix(name: string): string {
+  return name.startsWith(IPTV_VAULT_PREFIX) ? name.slice(IPTV_VAULT_PREFIX.length) : name;
+}
+
 export function stripCategoryPrefixes(name: string): string {
-  return stripCinemaVodPrefix(stripHiddenPrefix(stripMusicPrefix(stripLegacyFilmPrefix(name))));
+  return stripIptvVaultPrefix(
+    stripCinemaVodPrefix(stripHiddenPrefix(stripMusicPrefix(stripLegacyFilmPrefix(name)))),
+  );
 }
 
 export function getDisplayCategoryFromStored(
   storedCategory: string,
   storedName: string,
 ): SourceCategory | null {
+  if (storedCategory === 'iptv_vault') return 'iptv_vault';
+  if (storedCategory === 'general' && storedName.startsWith(IPTV_VAULT_PREFIX)) {
+    return 'iptv_vault';
+  }
   if (storedCategory === 'cinema_vod') return 'cinema_vod';
   if (storedCategory === 'general' && storedName.startsWith(CINEMA_VOD_PREFIX)) {
     return 'cinema_vod';
@@ -312,6 +351,12 @@ export function toStoredSourcePayload(
 ): { name: string; category: StoredSourceCategory } {
   const sanitizedName = stripCategoryPrefixes(name.trim());
 
+  if (category === 'iptv_vault') {
+    return {
+      name: `${IPTV_VAULT_PREFIX}${sanitizedName || 'IPTV Bulut Kasasi'}`,
+      category: 'general',
+    };
+  }
   if (category === 'cinema_vod') {
     return { name: `${CINEMA_VOD_PREFIX}${sanitizedName}`, category: 'general' };
   }
@@ -613,6 +658,9 @@ export function sanitizeSources(input: unknown): StreamSource[] {
 
       const parsedMeta =
         sanitizeCinemaMetadata(source.cinemaMeta) ?? extractCinemaMetaFromRawUrl(source.url);
+      const parsedVaultRaw =
+        (typeof source.iptvVaultRaw === 'string' && source.iptvVaultRaw.trim()) ||
+        extractIptvVaultFromRawUrl(source.url);
 
       return {
         id: source.id && source.id.trim() ? source.id : crypto.randomUUID(),
@@ -622,6 +670,7 @@ export function sanitizeSources(input: unknown): StreamSource[] {
         category: displayCategory,
         enabled: source.enabled ?? true,
         ...(parsedMeta ? { cinemaMeta: parsedMeta } : {}),
+        ...(parsedVaultRaw ? { iptvVaultRaw: parsedVaultRaw } : {}),
       } satisfies StreamSource;
     })
     .filter((item): item is StreamSource => Boolean(item));

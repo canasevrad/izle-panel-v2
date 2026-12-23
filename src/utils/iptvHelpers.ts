@@ -1614,3 +1614,125 @@ export async function searchSingleIptvServer(
     totalMatched: scored.length,
   };
 }
+
+// -------------------------------------------------------------------------
+// Bulut IPTV Kasasi (PC / Galaxy S23 Ultra <-> LG OLED55C34LA webOS Senkronu)
+// Ek SQL tablosu gerektirmeden stream_sources tablosunda tek bir gizli satirda saklanir!
+// -------------------------------------------------------------------------
+const IPTV_VAULT_LOCAL_UPDATED_AT_KEY = 'stream-hub-iptv-vault-updated-at-v1';
+
+export type IptvCloudVaultPayload = {
+  version: 1;
+  updatedAt: number;
+  servers: IptvServerEntry[];
+  hunterSources: IptvHunterSource[];
+  favorites: IptvFavoriteItem[];
+};
+
+export function getLocalIptvVaultUpdatedAt(): number {
+  if (typeof window === 'undefined') return 0;
+  try {
+    return Number.parseInt(localStorage.getItem(IPTV_VAULT_LOCAL_UPDATED_AT_KEY) || '0', 10) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function setLocalIptvVaultUpdatedAt(ts: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(IPTV_VAULT_LOCAL_UPDATED_AT_KEY, String(ts));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function saveIptvFavorites(favorites: IptvFavoriteItem[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(IPTV_FAVORITES_STORAGE_KEY, JSON.stringify(favorites.slice(0, 200)));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function serializeIptvCloudVault(input: {
+  servers: IptvServerEntry[];
+  hunterSources: IptvHunterSource[];
+  favorites: IptvFavoriteItem[];
+  updatedAt?: number;
+}): string {
+  // Yerel .m3u dosyalarini (local-m3u) veritabanini sisirmemek icin bulut kasasina koyma;
+  // uzaktan erisilebilen tum Xtream ve uzak .M3U sunucularini saglik rozetleriyle birlikte esitle!
+  const remoteServers = sortIptvServersByQuality(
+    input.servers.filter((s) => s.kind !== 'local-m3u'),
+  )
+    .slice(0, 65)
+    .map((s) => ({
+      id: s.id,
+      kind: s.kind,
+      name: s.name,
+      ...(s.host ? { host: s.host } : {}),
+      ...(s.username ? { username: s.username } : {}),
+      ...(s.password ? { password: s.password } : {}),
+      ...(s.m3uUrl ? { m3uUrl: s.m3uUrl } : {}),
+      ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+      addedAt: s.addedAt,
+      ...(s.pinned ? { pinned: true } : {}),
+      ...(s.health ? { health: s.health } : {}),
+    }));
+
+  const payload: IptvCloudVaultPayload = {
+    version: 1,
+    updatedAt: input.updatedAt ?? Date.now(),
+    servers: remoteServers,
+    hunterSources: input.hunterSources.slice(0, 40),
+    favorites: input.favorites.slice(0, 150),
+  };
+
+  return JSON.stringify(payload);
+}
+
+export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayload | null {
+  if (!rawJson || typeof rawJson !== 'string' || !rawJson.trim()) return null;
+  try {
+    const parsed = JSON.parse(rawJson) as Partial<IptvCloudVaultPayload>;
+    if (!parsed || typeof parsed !== 'object') return null;
+
+    const servers = Array.isArray(parsed.servers)
+      ? parsed.servers.filter(
+          (x): x is IptvServerEntry =>
+            Boolean(x && typeof x === 'object' && typeof (x as IptvServerEntry).id === 'string'),
+        )
+      : [];
+    const hunterSources = Array.isArray(parsed.hunterSources)
+      ? parsed.hunterSources.filter(
+          (x): x is IptvHunterSource =>
+            Boolean(
+              x &&
+                typeof x === 'object' &&
+                typeof (x as IptvHunterSource).id === 'string' &&
+                typeof (x as IptvHunterSource).rawTarget === 'string',
+            ),
+        )
+      : [];
+    const favorites = Array.isArray(parsed.favorites)
+      ? parsed.favorites.filter(
+          (x): x is IptvFavoriteItem =>
+            Boolean(
+              x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
+            ),
+        )
+      : [];
+
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 1,
+      servers: sortIptvServersByQuality(servers),
+      hunterSources,
+      favorites,
+    };
+  } catch {
+    return null;
+  }
+}

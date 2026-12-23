@@ -4,15 +4,23 @@ import type {
   StreamSource,
   TvFocusArea,
   TvPlayerControl,
+  WorkspaceMode,
 } from '../types/stream';
 import {
   getRemoteColorAction,
+  getRemoteMediaTransportAction,
   isRemoteBackKey,
-  isSmartTvBrowser,
+  isRemoteChannelDownKey,
+  isRemoteChannelUpKey,
+  loadTvModePreference,
+  saveTvModePreference,
 } from '../utils/tvEnvironment';
 
 type UseTvNavigationParams = {
   canViewContent: boolean;
+  workspaceMode: WorkspaceMode;
+  isDetachedTheaterActive: boolean;
+  onReturnFromTheater?: () => void;
   isLeftPanelOpen: boolean;
   openLeftPanel: () => void;
   toggleLeftPanel: () => void;
@@ -59,6 +67,9 @@ const DIGIT_BUFFER_COMMIT_MS = 1150;
 
 export function useTvNavigation({
   canViewContent,
+  workspaceMode,
+  isDetachedTheaterActive,
+  onReturnFromTheater,
   isLeftPanelOpen,
   openLeftPanel,
   toggleLeftPanel,
@@ -86,7 +97,7 @@ export function useTvNavigation({
   onNextSource,
   onToggleFullscreen,
 }: UseTvNavigationParams): UseTvNavigationResult {
-  const [isTvMode, setIsTvMode] = useState<boolean>(() => isSmartTvBrowser());
+  const [isTvMode, setIsTvMode] = useState<boolean>(() => loadTvModePreference());
   const [focusedSourceId, setFocusedSourceId] = useState('');
   const [tvFocusArea, setTvFocusArea] = useState<TvFocusArea>('sources');
   const [tvCategoryIndex, setTvCategoryIndex] = useState(0);
@@ -121,6 +132,31 @@ export function useTvNavigation({
     }, durationMs);
   }, []);
 
+  const seekVideoBySeconds = useCallback(
+    (deltaSec: number): boolean => {
+      const video = videoRef.current;
+      if (!video || playbackMode !== 'video') return false;
+
+      const isFiniteVod =
+        Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3;
+      const target = Math.max(0, video.currentTime + deltaSec);
+      try {
+        if (isFiniteVod) {
+          video.currentTime = Math.min(target, video.duration);
+        } else if (video.buffered && video.buffered.length > 0) {
+          const maxEdge = Math.max(0, video.buffered.end(video.buffered.length - 1) - 1.0);
+          video.currentTime = deltaSec > 0 ? Math.min(target, maxEdge) : target;
+        } else {
+          video.currentTime = target;
+        }
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [playbackMode, videoRef],
+  );
+
   const commitDigitChannelJump = useCallback(
     (rawDigits: string) => {
       digitBufferRef.current = '';
@@ -136,7 +172,10 @@ export function useTvNavigation({
       }
 
       if (channelNumber > tvNavigableSources.length) {
-        showTemporaryOsd(`Kanal ${channelNumber} bulunamadi (1-${tvNavigableSources.length})`, 2000);
+        showTemporaryOsd(
+          `Kanal ${channelNumber} bulunamadi (1-${tvNavigableSources.length})`,
+          2000,
+        );
         return;
       }
 
@@ -153,6 +192,7 @@ export function useTvNavigation({
   const toggleTvMode = useCallback(() => {
     setIsTvMode((prev) => {
       const next = !prev;
+      saveTvModePreference(next);
       if (next) {
         setShowSourceList(true);
         setTvFocusArea('categories');
@@ -168,10 +208,13 @@ export function useTvNavigation({
   }, [tvPlayerControlIndex, tvPlayerControls.length]);
 
   useEffect(() => {
-    if ((!isLeftPanelOpen || isOledStageMode) && tvFocusArea !== 'playerControls') {
+    if (
+      (!isLeftPanelOpen || isOledStageMode || isDetachedTheaterActive) &&
+      tvFocusArea !== 'playerControls'
+    ) {
       setTvFocusArea('playerControls');
     }
-  }, [isLeftPanelOpen, isOledStageMode, tvFocusArea]);
+  }, [isDetachedTheaterActive, isLeftPanelOpen, isOledStageMode, tvFocusArea]);
 
   useEffect(() => {
     if (!isTvMode) {
@@ -210,8 +253,11 @@ export function useTvNavigation({
     }
   }, [isTvMode, tvFocusArea, tvNavigableSources.length]);
 
+  // Sinema veya IPTV vitrinindeyken (oynatici acik degilken) klavye/kumanda tuslarini vitrin bilesenine birak!
+  const isPlayerWorkspaceActive = workspaceMode === 'live' || isDetachedTheaterActive;
+
   useEffect(() => {
-    if (!canViewContent) return;
+    if (!canViewContent || !isPlayerWorkspaceActive) return;
 
     function handleGlobalRemoteAndNumericKeys(event: KeyboardEvent) {
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
@@ -237,10 +283,15 @@ export function useTvNavigation({
       if (colorAction === 'green') {
         event.preventDefault();
         onCycleVariant();
+        showTemporaryOsd('🔀 Alternatif akis / yedek gecisi', 1600);
         return;
       }
       if (colorAction === 'yellow') {
         event.preventDefault();
+        if (isDetachedTheaterActive && onReturnFromTheater) {
+          onReturnFromTheater();
+          return;
+        }
         if (isOledStageMode) {
           exitOledStageMode();
           openLeftPanel();
@@ -255,6 +306,48 @@ export function useTvNavigation({
         return;
       }
 
+      // LG webOS Medya Oynatma Tuslari (Play / Pause / Stop / Rewind / FastForward)
+      const transport = getRemoteMediaTransportAction(event);
+      if (transport) {
+        const video = videoRef.current;
+        if (transport === 'stop' && isDetachedTheaterActive && onReturnFromTheater) {
+          event.preventDefault();
+          onReturnFromTheater();
+          return;
+        }
+        if (video && playbackMode === 'video') {
+          event.preventDefault();
+          const isFiniteVod =
+            Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3;
+          const jumpSec = isFiniteVod ? 15 : 5;
+          if (transport === 'play') {
+            void video.play().catch(() => undefined);
+            showTemporaryOsd('▶ Oynatiliyor', 1300);
+          } else if (transport === 'pause' || transport === 'stop') {
+            video.pause();
+            showTemporaryOsd('⏸ Duraklatildi', 1300);
+          } else if (transport === 'playPause') {
+            if (video.paused) {
+              void video.play().catch(() => undefined);
+              showTemporaryOsd('▶ Oynatiliyor', 1300);
+            } else {
+              video.pause();
+              showTemporaryOsd('⏸ Duraklatildi', 1300);
+            }
+          } else if (transport === 'rewind') {
+            if (seekVideoBySeconds(-jumpSec)) {
+              showTemporaryOsd(`⏪ -${jumpSec} sn`, 1200);
+            }
+          } else if (transport === 'fastForward') {
+            if (seekVideoBySeconds(jumpSec)) {
+              showTemporaryOsd(`⏩ +${jumpSec} sn`, 1200);
+            }
+          }
+          return;
+        }
+      }
+
+      // LG webOS Geri Tusu (461 / Escape / GoBack): Kademeli Guvenli Geri Donus!
       if (isRemoteBackKey(event)) {
         if (digitBufferRef.current) {
           event.preventDefault();
@@ -267,6 +360,11 @@ export function useTvNavigation({
           exitOledStageMode();
           return;
         }
+        if (isDetachedTheaterActive && onReturnFromTheater) {
+          event.preventDefault();
+          onReturnFromTheater();
+          return;
+        }
         if (isTvMode && isLeftPanelOpen) {
           event.preventDefault();
           closeLeftPanel();
@@ -274,24 +372,19 @@ export function useTvNavigation({
         }
       }
 
-      if (
-        event.key === 'ChannelUp' ||
-        event.key === 'MediaTrackNext' ||
-        event.key === 'ChannelDown' ||
-        event.key === 'MediaTrackPrevious'
-      ) {
+      // LG webOS CH+ (427) / CH- (428) Kanal Gecis Tuslari (Canli TV ve IPTV Canli Oynatici Destekli!)
+      if (isRemoteChannelUpKey(event) || isRemoteChannelDownKey(event)) {
         event.preventDefault();
-        if (tvNavigableSources.length > 0) {
-          if (event.key === 'ChannelUp' || event.key === 'MediaTrackNext') {
-            onNextSource();
-          } else {
-            onPreviousSource();
-          }
+        if (isRemoteChannelUpKey(event)) {
+          onNextSource();
+        } else {
+          onPreviousSource();
         }
         return;
       }
 
-      if (/^[0-9]$/.test(event.key)) {
+      // Rakam Tuslari (yalnizca Canli TV calisma alaninda)
+      if (!isDetachedTheaterActive && /^[0-9]$/.test(event.key)) {
         event.preventDefault();
 
         if (event.key === '0' && digitBufferRef.current === '') {
@@ -322,7 +415,7 @@ export function useTvNavigation({
         return;
       }
 
-      if (event.key === 'Enter' && digitBufferRef.current !== '') {
+      if (!isDetachedTheaterActive && event.key === 'Enter' && digitBufferRef.current !== '') {
         event.preventDefault();
         commitDigitChannelJump(digitBufferRef.current);
       }
@@ -335,25 +428,35 @@ export function useTvNavigation({
     closeLeftPanel,
     commitDigitChannelJump,
     exitOledStageMode,
+    isDetachedTheaterActive,
     isLeftPanelOpen,
     isOledStageMode,
+    isPlayerWorkspaceActive,
     isTvMode,
     onCycleVariant,
     onNextSource,
     onPreviousSource,
     onReloadSource,
+    onReturnFromTheater,
     onZapPreviousChannel,
     openLeftPanel,
+    playbackMode,
+    seekVideoBySeconds,
     showTemporaryOsd,
     toggleLeftPanel,
     toggleOledStageMode,
     tvNavigableSources,
+    videoRef,
   ]);
 
   useEffect(() => {
-    if (!isTvMode || !canViewContent) return;
+    if (!isTvMode || !canViewContent || !isPlayerWorkspaceActive) return;
 
     function focusLeftPanel() {
+      if (isDetachedTheaterActive) {
+        setTvFocusArea('playerControls');
+        return;
+      }
       if (isOledStageMode) {
         exitOledStageMode();
       }
@@ -370,6 +473,10 @@ export function useTvNavigation({
     }
 
     function moveArea(direction: 1 | -1) {
+      if (isDetachedTheaterActive) {
+        setTvFocusArea('playerControls');
+        return;
+      }
       const areas: TvFocusArea[] = ['categories', 'sources', 'playerControls'];
       const activeAreas = areas.filter((area) =>
         area !== 'sources' ? true : tvNavigableSources.length > 0,
@@ -406,26 +513,6 @@ export function useTvNavigation({
       }
     }
 
-    function seekVideoBy(seconds: number) {
-      const video = videoRef.current;
-      if (!video || playbackMode !== 'video') return false;
-
-      const target = Math.max(0, video.currentTime + seconds);
-      try {
-        if (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3) {
-          video.currentTime = Math.min(target, video.duration);
-        } else if (video.buffered && video.buffered.length > 0) {
-          const maxEdge = Math.max(0, video.buffered.end(video.buffered.length - 1) - 1.0);
-          video.currentTime = seconds > 0 ? Math.min(target, maxEdge) : target;
-        } else {
-          video.currentTime = target;
-        }
-        return true;
-      } catch {
-        return false;
-      }
-    }
-
     function handleTvKeyNavigation(event: KeyboardEvent) {
       if (event.defaultPrevented) return;
 
@@ -437,32 +524,6 @@ export function useTvNavigation({
         tagName === 'select' ||
         target?.isContentEditable
       ) {
-        return;
-      }
-
-      const isNextChannelKey = event.key === 'PageUp';
-      const isPreviousChannelKey = event.key === 'PageDown';
-      const isSeekForwardKey = event.key === 'MediaFastForward';
-      const isSeekBackwardKey = event.key === 'MediaRewind';
-
-      if (isNextChannelKey || isPreviousChannelKey) {
-        event.preventDefault();
-        if (tvNavigableSources.length > 0) {
-          if (isNextChannelKey) {
-            onNextSource();
-          } else {
-            onPreviousSource();
-          }
-          if (!isOledStageMode) {
-            setTvFocusArea('sources');
-          }
-        }
-        return;
-      }
-
-      if (isSeekForwardKey || isSeekBackwardKey) {
-        event.preventDefault();
-        seekVideoBy(isSeekForwardKey ? 5 : -5);
         return;
       }
 
@@ -517,7 +578,15 @@ export function useTvNavigation({
 
       if (event.key === 'ArrowRight') {
         event.preventDefault();
-        if (tvFocusArea === 'playerControls' && seekVideoBy(5)) {
+        const video = videoRef.current;
+        const isVod =
+          video &&
+          Number.isFinite(video.duration) &&
+          video.duration > 0 &&
+          video.duration < 86400 * 3;
+        const stepSec = isVod ? 15 : 5;
+        if ((tvFocusArea === 'playerControls' || isDetachedTheaterActive) && seekVideoBySeconds(stepSec)) {
+          showTemporaryOsd(`⏩ +${stepSec} sn`, 1100);
           return;
         }
         focusRightPanel();
@@ -525,7 +594,15 @@ export function useTvNavigation({
 
       if (event.key === 'ArrowLeft') {
         event.preventDefault();
-        if (tvFocusArea === 'playerControls' && seekVideoBy(-5)) {
+        const video = videoRef.current;
+        const isVod =
+          video &&
+          Number.isFinite(video.duration) &&
+          video.duration > 0 &&
+          video.duration < 86400 * 3;
+        const stepSec = isVod ? 15 : 5;
+        if ((tvFocusArea === 'playerControls' || isDetachedTheaterActive) && seekVideoBySeconds(-stepSec)) {
+          showTemporaryOsd(`⏪ -${stepSec} sn`, 1100);
           return;
         }
         focusLeftPanel();
@@ -533,6 +610,19 @@ export function useTvNavigation({
 
       if (event.key === 'Enter' || event.key === ' ') {
         if (digitBufferRef.current !== '') return;
+        if (isDetachedTheaterActive && playbackMode === 'video' && videoRef.current) {
+          event.preventDefault();
+          const v = videoRef.current;
+          if (v.paused) {
+            void v.play().catch(() => undefined);
+            showTemporaryOsd('▶ Oynatiliyor', 1200);
+          } else {
+            v.pause();
+            showTemporaryOsd('⏸ Duraklatildi', 1200);
+          }
+          return;
+        }
+
         event.preventDefault();
         if (tvFocusArea === 'categories') {
           const option = tvCategoryOptions[tvCategoryIndex];
@@ -566,6 +656,8 @@ export function useTvNavigation({
   }, [
     isTvMode,
     canViewContent,
+    isPlayerWorkspaceActive,
+    isDetachedTheaterActive,
     isOledStageMode,
     exitOledStageMode,
     toggleOledStageMode,
@@ -578,11 +670,14 @@ export function useTvNavigation({
     tvPlayerControlIndex,
     playbackMode,
     videoRef,
+    seekVideoBySeconds,
+    showTemporaryOsd,
     openLeftPanel,
     onSelectCategoryFilter,
     onSelectSource,
     onToggleAutoSwitch,
     onCycleVariant,
+    onSeekToLive,
     onReloadSource,
     onNextSource,
     onPreviousSource,

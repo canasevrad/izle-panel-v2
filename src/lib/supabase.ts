@@ -432,6 +432,7 @@ export async function insertCloudSource(
     category: SourceCategory;
     enabled: boolean;
     cinemaMeta?: CinemaMetadata;
+    iptvVaultRaw?: string;
   },
   sortOrder?: number,
 ): Promise<{ source: StreamSource | null; errorMessage: string | null }> {
@@ -439,7 +440,7 @@ export async function insertCloudSource(
     return { source: null, errorMessage: 'Supabase baglantisi yok.' };
   }
 
-  const serializedUrl = serializeSourceUrls(draft.urls, draft.cinemaMeta);
+  const serializedUrl = serializeSourceUrls(draft.urls, draft.cinemaMeta, draft.iptvVaultRaw);
   if (!serializedUrl) {
     return { source: null, errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
@@ -478,13 +479,18 @@ export async function updateCloudSource(
     category: SourceCategory;
     enabled?: boolean;
     cinemaMeta?: CinemaMetadata;
+    iptvVaultRaw?: string;
   },
 ): Promise<{ errorMessage: string | null }> {
   if (!supabase) {
     return { errorMessage: 'Supabase baglantisi yok.' };
   }
 
-  const serializedUrl = serializeSourceUrls(updates.urls, updates.cinemaMeta);
+  const serializedUrl = serializeSourceUrls(
+    updates.urls,
+    updates.cinemaMeta,
+    updates.iptvVaultRaw,
+  );
   if (!serializedUrl) {
     return { errorMessage: 'Gecerli bir URL bulunamadi.' };
   }
@@ -532,7 +538,7 @@ export async function persistCloudSourceOrder(
     return {
       id: source.id,
       name: stored.name,
-      url: serializeSourceUrls(urls, source.cinemaMeta),
+      url: serializeSourceUrls(urls, source.cinemaMeta, source.iptvVaultRaw),
       category: stored.category,
       enabled: source.enabled,
       sort_order: index + 1,
