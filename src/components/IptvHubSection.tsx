@@ -40,6 +40,7 @@ import {
   setIptvAutoHuntEnabled,
   setLastAutoHuntTimestamp,
   sortIptvFoldersWithTrPriority,
+  sortIptvItemsWithTrPriority,
   sortIptvServersByQuality,
   toggleIptvFavoriteItem,
   type IptvBrowseKind,
@@ -96,11 +97,15 @@ function resolveInitialSnapshot() {
     const cachedFolders = iptvRuntimeCache.foldersByContext.get(ctxKey);
     if (cachedFolders && cachedFolders.length > 0) {
       initialFolders = cachedFolders;
+      const orderedInit = sortIptvFoldersWithTrPriority(
+        cachedFolders,
+        session.prioritizeTrFolders,
+      );
       const rememberedFolder = session.selectedFolderByContext[ctxKey];
       const validRemembered =
         rememberedFolder && cachedFolders.some((f) => f.id === rememberedFolder)
           ? rememberedFolder
-          : cachedFolders[0].id;
+          : orderedInit[0]?.id ?? cachedFolders[0].id;
       initialFolderId = validRemembered;
       initialItems =
         iptvRuntimeCache.itemsByContextFolder.get(`${ctxKey}::${validRemembered}`) ?? [];
@@ -111,12 +116,16 @@ function resolveInitialSnapshot() {
       initialFolders = cachedM3u.folders;
       initialM3uByFolder = cachedM3u.itemsByFolder;
       initialM3uAll = cachedM3u.allItems;
+      const orderedInitM3u = sortIptvFoldersWithTrPriority(
+        cachedM3u.folders,
+        session.prioritizeTrFolders,
+      );
       const rememberedFolder = session.selectedFolderByContext[ctxKey];
       const validRemembered =
         rememberedFolder === '__all__' ||
         (rememberedFolder && cachedM3u.folders.some((f) => f.id === rememberedFolder))
           ? rememberedFolder
-          : cachedM3u.folders[0]?.id ?? '';
+          : orderedInitM3u[0]?.id ?? cachedM3u.folders[0]?.id ?? '';
       initialFolderId = validRemembered;
       initialItems =
         validRemembered === '__all__'
@@ -762,11 +771,15 @@ export function IptvHubSection({
 
       if (cachedFolders && cachedFolders.length > 0) {
         setFolders(cachedFolders);
+        const orderedCached = sortIptvFoldersWithTrPriority(
+          cachedFolders,
+          loadIptvUiSession().prioritizeTrFolders,
+        );
         setSelectedFolderIdState((prevId) => {
-          if (prevId && cachedFolders.some((f) => f.id === prevId)) return prevId;
           const remembered = savedFolderMap[contextKey];
           if (remembered && cachedFolders.some((f) => f.id === remembered)) return remembered;
-          return cachedFolders[0].id;
+          if (prevId && cachedFolders.some((f) => f.id === prevId)) return prevId;
+          return orderedCached[0]?.id ?? cachedFolders[0].id;
         });
         return;
       }
@@ -788,17 +801,17 @@ export function IptvHubSection({
         iptvRuntimeCache.foldersByContext.set(contextKey, tagged);
         setFolders(tagged);
 
-        const remembered = loadIptvUiSession().selectedFolderByContext[contextKey];
+        const curSess = loadIptvUiSession();
+        const orderedForDefault = sortIptvFoldersWithTrPriority(
+          tagged,
+          curSess.prioritizeTrFolders,
+        );
+        const remembered = curSess.selectedFolderByContext[contextKey];
         const targetFolder =
           remembered && tagged.some((f) => f.id === remembered)
             ? remembered
-            : tagged[0]?.id ?? '';
+            : orderedForDefault[0]?.id ?? tagged[0]?.id ?? '';
         setSelectedFolderIdState(targetFolder);
-        if (targetFolder) {
-          saveIptvUiSession({
-            selectedFolderByContext: { [contextKey]: targetFolder },
-          });
-        }
       })();
 
       return () => {
@@ -815,13 +828,11 @@ export function IptvHubSection({
       setFolders(cachedM3u.folders);
       setRawM3uItemsByFolder(cachedM3u.itemsByFolder);
       setRawM3uAllItems(cachedM3u.allItems);
+      const orderedCachedM3u = sortIptvFoldersWithTrPriority(
+        cachedM3u.folders,
+        loadIptvUiSession().prioritizeTrFolders,
+      );
       setSelectedFolderIdState((prevId) => {
-        if (
-          prevId === '__all__' ||
-          (prevId && cachedM3u.folders.some((f) => f.id === prevId))
-        ) {
-          return prevId;
-        }
         const remembered = savedFolderMap[contextKey];
         if (
           remembered === '__all__' ||
@@ -829,7 +840,13 @@ export function IptvHubSection({
         ) {
           return remembered;
         }
-        return cachedM3u.folders[0]?.id ?? '';
+        if (
+          prevId === '__all__' ||
+          (prevId && cachedM3u.folders.some((f) => f.id === prevId))
+        ) {
+          return prevId;
+        }
+        return orderedCachedM3u[0]?.id ?? cachedM3u.folders[0]?.id ?? '';
       });
       return;
     }
@@ -859,18 +876,18 @@ export function IptvHubSection({
       setRawM3uItemsByFolder(parsed.itemsByFolder);
       setRawM3uAllItems(parsed.allItems);
 
-      const remembered = loadIptvUiSession().selectedFolderByContext[contextKey];
+      const curSess = loadIptvUiSession();
+      const orderedM3uDefault = sortIptvFoldersWithTrPriority(
+        parsed.folders,
+        curSess.prioritizeTrFolders,
+      );
+      const remembered = curSess.selectedFolderByContext[contextKey];
       const targetFolder =
         remembered === '__all__' ||
         (remembered && parsed.folders.some((f) => f.id === remembered))
           ? remembered
-          : parsed.folders[0]?.id ?? '';
+          : orderedM3uDefault[0]?.id ?? parsed.folders[0]?.id ?? '';
       setSelectedFolderIdState(targetFolder);
-      if (targetFolder) {
-        saveIptvUiSession({
-          selectedFolderByContext: { [contextKey]: targetFolder },
-        });
-      }
     })();
 
     return () => {
@@ -888,7 +905,8 @@ export function IptvHubSection({
 
     if (srv.kind !== 'xtream') {
       if (selectedFolderId === '__all__') {
-        setItems(rawM3uAllItems.slice(0, 500));
+        const orderedAll = sortIptvItemsWithTrPriority(rawM3uAllItems, prioritizeTrFolders);
+        setItems(orderedAll.slice(0, 500));
       } else {
         setItems(rawM3uItemsByFolder[selectedFolderId] ?? []);
       }
@@ -934,6 +952,7 @@ export function IptvHubSection({
     browseKind,
     catalogRefreshNonce,
     contextKey,
+    prioritizeTrFolders,
     rawM3uAllItems,
     rawM3uItemsByFolder,
     selectedFolderId,
@@ -975,14 +994,15 @@ export function IptvHubSection({
   const visibleItems = useMemo(() => {
     const q = normalizeSearchText(itemSearch);
     if (!q) {
-      return items;
+      return sortIptvItemsWithTrPriority(items, prioritizeTrFolders);
     }
     const pool =
       selectedServer && selectedServer.kind !== 'xtream' && rawM3uAllItems.length > 0
         ? rawM3uAllItems
         : items;
-    return pool.filter((item) => normalizeSearchText(item.name).includes(q)).slice(0, 300);
-  }, [itemSearch, items, rawM3uAllItems, selectedServer]);
+    const filtered = pool.filter((item) => normalizeSearchText(item.name).includes(q));
+    return sortIptvItemsWithTrPriority(filtered, prioritizeTrFolders).slice(0, 300);
+  }, [itemSearch, items, prioritizeTrFolders, rawM3uAllItems, selectedServer]);
 
   const seriesSeasonsMap = useMemo(() => {
     const map = new Map<number, IptvSeriesEpisode[]>();

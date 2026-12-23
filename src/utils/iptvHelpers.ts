@@ -112,6 +112,7 @@ export type IptvUiSessionState = {
   leftTab: IptvLeftDeckTab;
   hideDeadServers: boolean;
   prioritizeTrFolders: boolean;
+  trPriorityV2?: boolean;
   selectedFolderByContext: Record<string, string>;
 };
 
@@ -140,7 +141,8 @@ const DEFAULT_UI_SESSION: IptvUiSessionState = {
   browseKind: 'vod',
   leftTab: 'pool',
   hideDeadServers: false,
-  prioritizeTrFolders: false,
+  prioritizeTrFolders: true,
+  trPriorityV2: true,
   selectedFolderByContext: {},
 };
 
@@ -162,8 +164,15 @@ export function loadIptvUiSession(): IptvUiSessionState {
         ? parsed.leftTab
         : 'pool';
 
+    // v20/v21'de prioritizeTrFolders varsayilan false kaydedildigi icin trPriorityV2 ile otomatik true'ya gecir!
+    const hasV2Flag = typeof parsed.trPriorityV2 === 'boolean';
+    const effectiveTrPriority = hasV2Flag ? Boolean(parsed.trPriorityV2) : true;
+
+    // Ilk v22 gecisinde eski otomatik secilmis yabanci ilk klasorleri temizle ki dogrudan TR klasoru acilsin
     const folderMap =
-      parsed.selectedFolderByContext && typeof parsed.selectedFolderByContext === 'object'
+      hasV2Flag &&
+      parsed.selectedFolderByContext &&
+      typeof parsed.selectedFolderByContext === 'object'
         ? parsed.selectedFolderByContext
         : {};
 
@@ -175,7 +184,8 @@ export function loadIptvUiSession(): IptvUiSessionState {
       browseKind,
       leftTab,
       hideDeadServers: Boolean(parsed.hideDeadServers),
-      prioritizeTrFolders: Boolean(parsed.prioritizeTrFolders),
+      prioritizeTrFolders: effectiveTrPriority,
+      trPriorityV2: effectiveTrPriority,
       selectedFolderByContext: folderMap,
     };
   } catch {
@@ -196,9 +206,18 @@ export function saveIptvUiSession(patch: Partial<IptvUiSessionState>): IptvUiSes
       ? Object.fromEntries(folderEntries.slice(folderEntries.length - 120))
       : mergedFolders;
 
+  const syncedTr =
+    typeof patch.prioritizeTrFolders === 'boolean'
+      ? patch.prioritizeTrFolders
+      : typeof patch.trPriorityV2 === 'boolean'
+      ? patch.trPriorityV2
+      : current.prioritizeTrFolders;
+
   const next: IptvUiSessionState = {
     ...current,
     ...patch,
+    prioritizeTrFolders: syncedTr,
+    trPriorityV2: syncedTr,
     selectedFolderByContext: trimmedFolders,
   };
 
@@ -213,10 +232,17 @@ export function saveIptvUiSession(patch: Partial<IptvUiSessionState>): IptvUiSes
 }
 
 const TR_FOLDER_REGEX =
-  /(?:\bTR\b|TÜRK|TURK|DUBLAJ|YERL[İI]|ULUSAL|S[İI]NEMA\s*TV|BEIN|EXXEN|TABII|GAIN|BLU\s*TV)/i;
+  /(?:\bTR\b|TR[:|\-_/\]]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|S[İI]NEMA\s*TV|BEIN|EXXEN|TAB[İI][İI]|GA[İI]N|BLU\s*TV|\bTOD\b|T[İI]V[İI]BU|D-?SMART|KABLO\s*TV|S\s*SPORT)/i;
+
+const TR_ITEM_REGEX =
+  /(?:\bTR\b|TR[:|\-_/\]]|[\[(|]TR[\])|]|TÜRK|TURK|DUBLAJ|ALTYAZI|YERL[İI]|ULUSAL|YE[ŞS][İI]L[ÇC]AM|\bTRT\b|\bATV\b|KANAL\s*D|SHOW\s*TV|STAR\s*TV|NOW\s*TV|\bTV\s*8\b|KANAL\s*7|BEYAZ\s*TV|TEVE\s*2|HABERT[ÜU]RK|CNN\s*T[ÜU]RK|\bNTV\b|A\s*HABER|HALK\s*TV|S[ÖO]ZC[ÜU]|TELE\s*1|\bKRT\b|BEIN\s*SPORTS|S\s*SPORT|T[İI]V[İI]BU|TAB[İI][İI]|EXXEN|GA[İI]N|BLU\s*TV|\bTOD\b|D-?SMART)/i;
 
 export function isTurkishPriorityFolder(name: string): boolean {
   return TR_FOLDER_REGEX.test(name);
+}
+
+export function isTurkishPriorityItem(item: Pick<IptvCatalogItem, 'name' | 'group'>): boolean {
+  return TR_ITEM_REGEX.test(item.name) || (Boolean(item.group) && TR_FOLDER_REGEX.test(item.group!));
 }
 
 // Katalogda GIZLENMEZ; yalnizca kullanicinin kategori ayrimi oldugunu daha rahat gormesi icin
@@ -249,6 +275,69 @@ export function sortIptvFoldersWithTrPriority(
     if (bTr !== aTr) return bTr - aTr;
     return 0;
   });
+}
+
+// Secili kategori / klasor ICINDEKI yayinlari da TR oncelikli siralar!
+// Eger klasor icinde ##### KATEGORI ##### gibi sahte ayrac satirlari varsa, her ayraci altindaki
+// kanallarla birlikte tek bir blok olarak korur ve TR bloklarini bozmadan en basa tasir.
+export function sortIptvItemsWithTrPriority(
+  items: IptvCatalogItem[],
+  prioritizeTr: boolean,
+): IptvCatalogItem[] {
+  if (!prioritizeTr || items.length <= 1) return items;
+
+  const hasSeparators = items.some((it) => isFakeSeparatorItemTitle(it.name));
+  if (!hasSeparators) {
+    return [...items].sort((a, b) => {
+      const aTr = isTurkishPriorityItem(a) ? 1 : 0;
+      const bTr = isTurkishPriorityItem(b) ? 1 : 0;
+      if (bTr !== aTr) return bTr - aTr;
+      return 0;
+    });
+  }
+
+  type ItemSectionBlock = {
+    isTrBlock: boolean;
+    rows: IptvCatalogItem[];
+  };
+
+  const blocks: ItemSectionBlock[] = [];
+  let currentRows: IptvCatalogItem[] = [];
+  let currentHeaderTr = false;
+  let currentTrHits = 0;
+
+  const flushBlock = () => {
+    if (currentRows.length === 0) return;
+    blocks.push({
+      isTrBlock: currentHeaderTr || currentTrHits > 0,
+      rows: currentRows,
+    });
+    currentRows = [];
+    currentHeaderTr = false;
+    currentTrHits = 0;
+  };
+
+  for (const row of items) {
+    if (isFakeSeparatorItemTitle(row.name)) {
+      flushBlock();
+      currentRows.push(row);
+      currentHeaderTr = isTurkishPriorityItem(row);
+    } else {
+      currentRows.push(row);
+      if (isTurkishPriorityItem(row)) {
+        currentTrHits += 1;
+      }
+    }
+  }
+  flushBlock();
+
+  blocks.sort((a, b) => {
+    const aScore = a.isTrBlock ? 1 : 0;
+    const bScore = b.isTrBlock ? 1 : 0;
+    return bScore - aScore;
+  });
+
+  return blocks.flatMap((b) => b.rows);
 }
 
 export function buildIptvServerKey(entry: {

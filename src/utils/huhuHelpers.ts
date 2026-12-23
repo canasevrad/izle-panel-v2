@@ -174,6 +174,8 @@ export function fromBase64UrlUtf8(b64url: string): string {
   return new TextDecoder().decode(bytes);
 }
 
+let streamSessionSeq = 0;
+
 export function withFreshStreamAttemptParams(rawUrl: string): string {
   if (!rawUrl || !isAlreadyProxiedStreamUrl(rawUrl)) {
     return rawUrl;
@@ -185,8 +187,13 @@ export function withFreshStreamAttemptParams(rawUrl: string): string {
         : 'https://localhost';
     const isRelative = rawUrl.startsWith('/');
     const parsed = new URL(rawUrl, baseOrigin);
-    parsed.searchParams.set('fresh', '1');
-    parsed.searchParams.set('_t', String(Date.now()));
+    // KRITIK: URL icine ASLA kalici fresh=1 yazma (hls.js ayni URL'yi her 3 sn'de bir yeniledigi icin
+    // fresh=1 her 3 sn'de aktif IPTV oturumunu silip 1. dakikada sunucu engelini tetikliyordu!).
+    // Bunun yerine benzersiz oturum kimligi (sid) ata: ilk istek taze oturum acar, sonraki 3 sn yenilemeleri ayni sid'i korur!
+    parsed.searchParams.delete('fresh');
+    parsed.searchParams.delete('_t');
+    streamSessionSeq = (streamSessionSeq + 1) % 100000;
+    parsed.searchParams.set('sid', `${Date.now().toString(36)}-${streamSessionSeq}`);
     return isRelative ? `${parsed.pathname}${parsed.search}${parsed.hash}` : parsed.href;
   } catch {
     return rawUrl;

@@ -229,7 +229,7 @@ type StartEngineOptions = {
 
 const MAX_LIVE_RECONNECT_ATTEMPTS = 3;
 const INITIAL_FALLBACK_TIMEOUT_MS = 4500;
-const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000;
+const RECONNECT_ATTEMPT_TIMEOUT_MS = 14000;
 const WATCHDOG_INTERVAL_MS = 2000;
 const LIVE_MONITOR_INTERVAL_MS = 1000;
 const STALL_THRESHOLD_MS = 8000;
@@ -315,6 +315,7 @@ export function attachStreamToVideo(
 
   let disposed = false;
   let hasMediaLoaded = false;
+  let hasPlayableData = false;
   let fallbackPending = false;
   let recovering = false;
   let reconnectAttempt = 0;
@@ -634,6 +635,7 @@ export function attachStreamToVideo(
   };
 
   const handleCanPlayDuringRecovery = () => {
+    hasPlayableData = true;
     markMediaLoaded();
     if (!recovering || disposed) return;
 
@@ -646,6 +648,7 @@ export function attachStreamToVideo(
   };
 
   const handlePlaying = () => {
+    hasPlayableData = true;
     markMediaLoaded();
     stalledMs = 0;
     lastObservedTime = video.currentTime;
@@ -700,12 +703,14 @@ export function attachStreamToVideo(
   };
 
   let isGracefulTsSliceReconnect = false;
+  let frozenHlsPlaylistDetected = false;
 
   const canNativeVodRetryOrFailover = (): boolean => {
     const activeKind = engineOrder[currentStepIndex];
-    if (activeKind !== 'native' || hasMediaLoaded) return false;
-    // Tunellenmemis VOD icin 1 tunel gecisi + 2 koltuk bosalma tekrari; zaten tunelli VOD icin 2 koltuk bosalma tekrari!
-    return reconnectAttempt < 2;
+    // MKV basligi (ilk 64 KB) okundugunda loadedmetadata erken tetiklenebilir ama asil canplay gelmeden
+    // ikinci Range istegi duserse otomatik olarak 3 kez (Yayin Yenile'ye basmaya gerek kalmadan) tekrar dene!
+    if (activeKind !== 'native' || hasPlayableData) return false;
+    return reconnectAttempt < 3;
   };
 
   const handleNativeVideoError = () => {
@@ -767,7 +772,11 @@ export function attachStreamToVideo(
       !triedVercelTunnelFailover &&
       (Boolean(unwrapWorkerProxiedStreamUrl(activeStreamUrl)) || !isProxiedStream);
 
-    const maxAttempts = hasMediaLoaded
+    const maxAttempts = frozenHlsPlaylistDetected
+      ? 1
+      : isStaticVod && !hasPlayableData
+      ? 3
+      : hasMediaLoaded
       ? MAX_LIVE_RECONNECT_ATTEMPTS
       : canTryWorkerProxyOnCors || isProxiedStream
       ? 3
@@ -811,8 +820,10 @@ export function attachStreamToVideo(
     // uyuyan (On-Demand) kanallarin uyanmasi 1.5 - 3 sn surdugu icin akilli bekleme uygula:
     const delayMs = isGracefulTsSliceReconnect
       ? reconnectAttempt === 1
-        ? 320
-        : 1850
+        ? 750
+        : 1950
+      : isStaticVod && !hasPlayableData
+      ? 1100 + reconnectAttempt * 900
       : !hasMediaLoaded
       ? canTryWorkerProxyOnCors && reconnectAttempt === 1
         ? 450
@@ -820,8 +831,8 @@ export function attachStreamToVideo(
         ? 1550
         : 2600
       : reason.toLowerCase().includes('dondu')
-      ? 900
-      : Math.min(3600, reconnectAttempt * 1450);
+      ? 1450
+      : Math.min(3800, reconnectAttempt * 1500);
     const targetKind = hasMediaLoaded ? engineOrder[currentStepIndex] : engineOrder[0];
     if (!hasMediaLoaded) {
       currentStepIndex = 0;
@@ -866,7 +877,7 @@ export function attachStreamToVideo(
             currentStepIndex = 0;
             nextKind = engineOrder[0];
           }
-        } else if (!hasMediaLoaded && isStaticVod) {
+        } else if (isStaticVod && !hasPlayableData) {
           if (!triedVercelTunnelFailover && !activeStreamUrl.includes('/api/stream?')) {
             triedVercelTunnelFailover = true;
             triedWorkerProxyFailover = true;
@@ -956,16 +967,19 @@ export function attachStreamToVideo(
         callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
         const hls = new Hls({
           enableWorker: true,
-          lowLatencyMode: !isTv,
-          liveSyncDurationCount: isTv ? 2.5 : 2.2,
-          liveMaxLatencyDurationCount: 8,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 10,
+          maxLiveSyncPlaybackRate: 1,
           backBufferLength: isTv ? 25 : 60,
-          maxBufferLength: isTv ? 30 : 45,
-          maxMaxBufferLength: isTv ? 60 : 90,
+          maxBufferLength: isTv ? 35 : 50,
+          maxMaxBufferLength: isTv ? 65 : 95,
           capLevelToPlayerSize: false,
-          manifestLoadingMaxRetry: isAlreadyProxiedStreamUrl(activeStreamUrl) ? 2 : 1,
-          levelLoadingMaxRetry: 2,
-          fragLoadingMaxRetry: 4,
+          manifestLoadingMaxRetry: isAlreadyProxiedStreamUrl(activeStreamUrl) ? 3 : 1,
+          levelLoadingMaxRetry: 4,
+          levelLoadingRetryDelay: 1000,
+          fragLoadingMaxRetry: 5,
+          fragLoadingRetryDelay: 850,
         });
         hlsInstance = hls;
         hls.loadSource(activeStreamUrl);
@@ -991,11 +1005,33 @@ export function attachStreamToVideo(
           syncTracks();
           syncLevelsAndApply();
         });
+        let lastObservedEndSn = -1;
+        let unchangedEndSnPolls = 0;
+
         hls.on(Hls.Events.LEVEL_LOADED, (_event, data) => {
           if (disposed || hlsInstance !== hls) return;
-          hlsDetailsLive = Boolean(data.details?.live);
+          const isLiveManifest = Boolean(data.details?.live);
+          hlsDetailsLive = isLiveManifest;
           if (data.details?.targetduration && data.details.targetduration > 0) {
             hlsTargetDuration = data.details.targetduration;
+          }
+          if (isLiveManifest && typeof data.details?.endSN === 'number') {
+            if (data.details.endSN === lastObservedEndSn) {
+              unchangedEndSnPolls += 1;
+              const remainingBuf = Math.max(0, getBufferedEnd(video) - video.currentTime);
+              if (unchangedEndSnPolls >= 5 && remainingBuf < 6) {
+                unchangedEndSnPolls = 0;
+                frozenHlsPlaylistDetected = true;
+                scheduleAutoReconnect(
+                  'HLS akisi sunucuda ilerlemiyor, taze oturum / Direkt TS deneniyor',
+                  'Bu kanalin HLS (.m3u8) listesi sunucuda sabit kaldi. Yedek Direkt TS akisina geciliyor.',
+                );
+              }
+            } else {
+              lastObservedEndSn = data.details.endSN;
+              unchangedEndSnPolls = 0;
+              frozenHlsPlaylistDetected = false;
+            }
           }
         });
         hls.on(Hls.Events.LEVEL_UPDATED, (_event, data) => {
@@ -1535,7 +1571,7 @@ export function attachStreamToVideo(
         );
       }
     },
-    isFallbackPending: () => (fallbackPending || canNativeVodRetryOrFailover()) && !hasMediaLoaded,
+    isFallbackPending: () => (fallbackPending && !hasMediaLoaded) || canNativeVodRetryOrFailover(),
     isRecovering: () => recovering || reconnectDelayTimerId !== null,
   };
 }

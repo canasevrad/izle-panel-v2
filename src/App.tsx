@@ -1765,10 +1765,19 @@ export default function App() {
   useEffect(() => {
     if (isMultiView || playerState !== 'loading') return;
 
-    const waitMs =
-      isHuhuPlayUrl(activeSourceUrl) || Boolean(parseWorkerBackedHuhuUrl(activeSourceUrl))
-        ? 18000
-        : 12000;
+    const isTunneledOrIptvOrVod =
+      isIptvVirtualSourceId(activeSourceId) ||
+      isCinemaVirtualSourceId(activeSourceId) ||
+      activeSourceUrl.includes('/api/stream?') ||
+      activeSourceUrl.includes('/proxy.m3u8?') ||
+      activeSourceUrl.includes('/seg?u=') ||
+      playbackMode === 'video';
+
+    const waitMs = isTunneledOrIptvOrVod
+      ? 32000
+      : isHuhuPlayUrl(activeSourceUrl) || Boolean(parseWorkerBackedHuhuUrl(activeSourceUrl))
+      ? 20000
+      : 12000;
     const timeoutId = window.setTimeout(() => {
       setPlayerState('failed');
       setPlayerMessage(

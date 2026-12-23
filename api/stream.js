@@ -40,11 +40,14 @@ const VLC_USER_AGENT = 'VLC/3.0.20 LibVLC/3.0.20';
 const tokenCache = new Map();
 const probeCache = new Map();
 const liveSessionCache = new Map();
+const prefetchedPlaylistCache = new Map();
+const consumedFreshSidSet = new Set();
 const PROBE_CACHE_TTL_MS = 45 * 1000;
 const PROBE_MAX_TS_BYTES = 420 * 1024;
 const PROBE_TARGET_PTS_SAMPLES = 20;
-const MAX_VOD_RANGE_CHUNK_BYTES = 8 * 1024 * 1024;
-const LIVE_TS_GRACEFUL_SLICE_MS = 46 * 1000;
+const INITIAL_VOD_PROBE_CHUNK_BYTES = 1024 * 1024;
+const STREAM_VOD_RANGE_CHUNK_BYTES = 6 * 1024 * 1024;
+const LIVE_TS_GRACEFUL_SLICE_MS = 47 * 1000;
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -507,8 +510,8 @@ async function fetchHopByHopTextPlaylist(
   }
 }
 
-async function fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFresh = false) {
-  const sessKey = `m3u8:${targetUrl}`;
+async function fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFresh = false, sid = '') {
+  const sessKey = `m3u8:${sid}:${targetUrl}`;
   if (forceFresh) {
     liveSessionCache.delete(sessKey);
   }
@@ -523,7 +526,7 @@ async function fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFresh = fal
       cached.cookie,
     );
     if (fromSess.ok) {
-      cached.expiresAt = Date.now() + 55000;
+      cached.expiresAt = Date.now() + 65000;
       if (fromSess.cookie) cached.cookie = fromSess.cookie;
       return {
         ...fromSess,
@@ -603,7 +606,7 @@ async function fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFresh = fal
       origin: effectiveOrigin,
       referer: effectiveReferer,
       customRefUrl: effectiveCustomRefUrl,
-      expiresAt: Date.now() + 45000,
+      expiresAt: Date.now() + 65000,
     });
   }
 
@@ -628,12 +631,16 @@ function rewritePlaylistForVercelTunnel(
   const customRefUrl = extraMeta?.customRefUrl || refHeaders.customRefUrl || '';
   const cookieStr = extraMeta?.cookie ?? refHeaders.cookie ?? '';
   const uaStr = extraMeta?.ua || refHeaders.userAgent || USER_AGENT;
+  const sidStr = extraMeta?.sid || '';
 
   const suffixParts = [];
   if (customRefUrl) {
     suffixParts.push(`r=${toB64Url(customRefUrl)}`);
   } else if (refHeaders.huhuDomain) {
     suffixParts.push(`d=${encodeURIComponent(refHeaders.huhuDomain)}`);
+  }
+  if (sidStr) {
+    suffixParts.push(`sid=${encodeURIComponent(sidStr)}`);
   }
   if (uaStr === VLC_USER_AGENT) {
     suffixParts.push('ua=vlc');
@@ -663,7 +670,7 @@ function rewritePlaylistForVercelTunnel(
 
     const encoded = toB64Url(absUrl);
     if (isPlaylist) {
-      return `${prefix}?mode=m3u8&u=${encoded}${refSuffix}&type=m3u8`;
+      return `${prefix}?mode=m3u8&u=${encoded}&child=1${refSuffix}&type=m3u8`;
     }
     return `${prefix}?mode=seg&u=${encoded}${refSuffix}`;
   };
@@ -1334,7 +1341,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.4.0',
+      version: '1.5.0',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
@@ -1501,10 +1508,62 @@ export default async function handler(req, res) {
 
   const refHeaders = resolveRefHeaders(req.query, targetUrl);
 
-  // 4. Evrensel HTTP / :8008 / IPTV Oturum Onbellekli HLS (.m3u8) Tuneli (?mode=m3u8&u=...)
+  // 4. Evrensel HTTP / :8008 / Sentetik Master HLS Token Sabitleyici (.m3u8) Tuneli (?mode=m3u8&u=...)
   if (mode === 'm3u8') {
-    const forceFreshM3u8 = firstQueryParam(req.query?.fresh) === '1';
-    const playlistRes = await fetchUpstreamTextPlaylist(targetUrl, refHeaders, forceFreshM3u8);
+    const sid = firstQueryParam(req.query?.sid);
+    const isChildPlaylist = firstQueryParam(req.query?.child) === '1';
+    const origB64 = firstQueryParam(req.query?.orig);
+
+    const prefetchKey = `${sid}|${targetUrl}`;
+    const prefetched = prefetchedPlaylistCache.get(prefetchKey);
+    if (prefetched) {
+      prefetchedPlaylistCache.delete(prefetchKey);
+      if (prefetched.expiresAt > Date.now()) {
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        return res.status(200).send(prefetched.body);
+      }
+    }
+
+    const rawFreshFlag = firstQueryParam(req.query?.fresh) === '1';
+    const freshOnceToken = `${sid || firstQueryParam(req.query?._t) || ''}|${targetUrl}`;
+    let shouldEvictOnce = false;
+    if (rawFreshFlag && !consumedFreshSidSet.has(freshOnceToken)) {
+      if (consumedFreshSidSet.size > 400) consumedFreshSidSet.clear();
+      consumedFreshSidSet.add(freshOnceToken);
+      shouldEvictOnce = true;
+    }
+
+    let playlistRes = await fetchUpstreamTextPlaylist(
+      targetUrl,
+      refHeaders,
+      shouldEvictOnce,
+      sid,
+    );
+
+    // Sabitlenmis (child=1 & orig=...) kenar token 30-60 dk sonra suresi bittiginde orijinal giristen yenile
+    if (
+      !playlistRes.ok &&
+      isChildPlaylist &&
+      origB64 &&
+      (playlistRes.status === 401 ||
+        playlistRes.status === 403 ||
+        playlistRes.status === 404 ||
+        playlistRes.status === 410)
+    ) {
+      try {
+        const origUrl = fromB64Url(origB64).trim();
+        if (origUrl && origUrl !== targetUrl && isPublicFetchableUrl(origUrl)) {
+          const renewed = await fetchUpstreamTextPlaylist(origUrl, refHeaders, true, sid);
+          if (renewed.ok) {
+            playlistRes = renewed;
+          }
+        }
+      } catch {
+        // Ignore malformed orig
+      }
+    }
+
     if (!playlistRes.ok) {
       return res.status(playlistRes.status || 502).json({
         ok: false,
@@ -1512,7 +1571,7 @@ export default async function handler(req, res) {
       });
     }
 
-    const body = rewritePlaylistForVercelTunnel(
+    const rewrittenMediaBody = rewritePlaylistForVercelTunnel(
       playlistRes.text,
       playlistRes.finalUrl,
       selfOrigin,
@@ -1521,19 +1580,58 @@ export default async function handler(req, res) {
         customRefUrl: playlistRes.effectiveCustomRefUrl,
         cookie: playlistRes.cookie,
         ua: playlistRes.ua,
+        sid,
       },
     );
 
+    // SENTETIK MASTER PLAYLIST SABITLEME:
+    // Giris istegi (child !== '1') 302 ile kenar token URL'sine yonlendiyse ve donen icerik bir Medya Listesi ise:
+    // hls.js LevelLoader'i dogrudan sabitlenmis token URL'sine kilitle ki /live/user/pass/ her 3 sn'de bir vurulmasin!
+    if (
+      !isChildPlaylist &&
+      !refHeaders.huhuDomain &&
+      playlistRes.finalUrl !== targetUrl &&
+      !playlistRes.text.includes('#EXT-X-STREAM-INF')
+    ) {
+      if (prefetchedPlaylistCache.size > 120) {
+        prefetchedPlaylistCache.clear();
+      }
+      prefetchedPlaylistCache.set(`${sid}|${playlistRes.finalUrl}`, {
+        body: rewrittenMediaBody,
+        expiresAt: Date.now() + 3500,
+      });
+
+      const prefix = selfOrigin ? `${selfOrigin}/api/stream` : '/api/stream';
+      const extraParts = [];
+      if (playlistRes.effectiveCustomRefUrl) {
+        extraParts.push(`r=${toB64Url(playlistRes.effectiveCustomRefUrl)}`);
+      }
+      if (sid) extraParts.push(`sid=${encodeURIComponent(sid)}`);
+      if (playlistRes.ua === VLC_USER_AGENT) extraParts.push('ua=vlc');
+      if (playlistRes.cookie) extraParts.push(`c=${toB64Url(playlistRes.cookie)}`);
+      const extraSuffix = extraParts.length > 0 ? `&${extraParts.join('&')}` : '';
+
+      const pinnedChildUrl = `${prefix}?mode=m3u8&u=${toB64Url(
+        playlistRes.finalUrl,
+      )}&child=1&orig=${toB64Url(targetUrl)}${extraSuffix}&type=m3u8`;
+
+      const syntheticMaster = `#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-STREAM-INF:BANDWIDTH=5000000
+${pinnedChildUrl}
+`;
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      return res.status(200).send(syntheticMaster);
+    }
+
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
-    return res.status(200).send(body);
+    return res.status(200).send(rewrittenMediaBody);
   }
 
-  // 5. Video Parcasi (.ts / .m4s / key) ve 8MB Pencereli VOD (.mp4 / .mkv) Akis Borusu (?mode=seg&u=...)
+  // 5. Video Parcasi (.ts / .m4s / key) ve Akilli 1MB/6MB Pencereli + Oto-Tekrarli VOD (.mp4 / .mkv) Borusu
   if (mode === 'seg') {
-    const controller = new AbortController();
-    const connectTimer = setTimeout(() => controller.abort(), 13000);
-
     const extHintParam = firstQueryParam(req.query?.ext).toLowerCase();
     const cleanTargetPath = targetUrl.split('?')[0].toLowerCase();
     const isVodTarget =
@@ -1541,13 +1639,17 @@ export default async function handler(req, res) {
       /\.(mp4|mkv|m4v|mov|webm|avi|mpg|mpeg|flv)$/.test(cleanTargetPath) ||
       /\/(?:movie|series)\/[^/]+\/[^/]+\//i.test(cleanTargetPath);
 
+    const controller = new AbortController();
+    // Soguk rclone / arsiv diskinden uyanan IPTV VOD filmleri ilk istekte 14-20 sn surebildigi icin VOD'a 22 sn tani!
+    const connectTimer = setTimeout(() => controller.abort(), isVodTarget ? 22000 : 12000);
+
     const rawRangeHeader = req.headers.range || req.headers.Range;
     const rawRange = typeof rawRangeHeader === 'string' ? rawRangeHeader.trim() : '';
     const hasRange = Boolean(rawRange);
 
-    // KRITIK 1: VOD (.mkv / .mp4) dosyalarinda ucu acik "Range: bytes=0-" istegini 8 MB pencerelere bol!
-    // Boylece her 8 MB parca ~0.3 saniyede biter ve IPTV sunucusundaki 1/1 aktif baglanti koltugu aninda bosalir;
-    // hem .mkv dosya sonu (Cues) okumasinda 2/1 cakismasi yasanmaz hem de 60 sn Vercel suresine HIC takilmaz!
+    // KRITIK 1: VOD (.mkv / .mp4) ilk baslik yoklamasinda (bytes=0-) 1 MB, devam akisinda 6 MB pencere kullan!
+    // 1 MB ilk parca ~60ms icinde bitip 1/1 Xtream koltugunu aninda bosalttigi icin tarayicinin hemen pesinden
+    // gonderdigi dosya-sonu indeks (MKV Cues / MP4 moov) istegi HIC 1/1 koltuk cakismasina takilmaz!
     let effectiveRange = rawRange;
     let wasVodRangeClamped = false;
     if (isVodTarget && hasRange) {
@@ -1555,11 +1657,13 @@ export default async function handler(req, res) {
       if (rm) {
         const startByte = Number.parseInt(rm[1], 10);
         const endByte = rm[2] ? Number.parseInt(rm[2], 10) : null;
+        const windowBytes =
+          startByte === 0 ? INITIAL_VOD_PROBE_CHUNK_BYTES : STREAM_VOD_RANGE_CHUNK_BYTES;
         if (
           Number.isFinite(startByte) &&
-          (endByte === null || endByte - startByte >= MAX_VOD_RANGE_CHUNK_BYTES)
+          (endByte === null || endByte - startByte >= windowBytes)
         ) {
-          effectiveRange = `bytes=${startByte}-${startByte + MAX_VOD_RANGE_CHUNK_BYTES - 1}`;
+          effectiveRange = `bytes=${startByte}-${startByte + windowBytes - 1}`;
           wasVodRangeClamped = true;
         }
       }
@@ -1691,6 +1795,30 @@ export default async function handler(req, res) {
           effectiveRange,
           hopOut.cookie,
         );
+      }
+
+      // KRITIK VOD KURTARICI: Tarayici <video> ard arda Range (baslik -> dosya sonu Cues -> akis) attiginda
+      // 1/1 IPTV sunucusu onceki soketi dusurmekte 0.8-1.5 sn gecikirse veya rclone diski uyaniyorsa (403/429/458/502/503/504),
+      // <video>'ya hata dondurup yayini bozmak yerine sunucu icinde 2 kez bekleyerek seffaf tekrar dene!
+      if (isVodTarget && !aborted) {
+        const retryableStatuses = new Set([403, 404, 429, 458, 500, 502, 503, 504]);
+        for (let vodRetry = 0; vodRetry < 2 && !aborted; vodRetry += 1) {
+          const curSt = hopOut.res ? hopOut.res.status : 502;
+          if (!retryableStatuses.has(curSt)) break;
+          try {
+            await hopOut.res?.body?.cancel();
+          } catch {
+            // Ignore
+          }
+          await sleep(vodRetry === 0 ? 900 : 1750);
+          if (aborted) break;
+          hopOut = await fetchSegHopByHop(
+            targetUrl,
+            vodRetry === 1 ? VLC_USER_AGENT : initialUa,
+            effectiveRange,
+            refHeaders.cookie || '',
+          );
+        }
       }
 
       clearTimeout(connectTimer);
