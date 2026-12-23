@@ -2416,7 +2416,7 @@ export function IptvHubSection({
                       </div>
                       <button
                         type="button"
-                        onClick={() => handleToggleFavoriteAndSync(fav))}
+                        onClick={() => handleToggleFavoriteAndSync(fav)}
                         className="rounded px-1.5 py-0.5 text-xs text-amber-300 hover:bg-zinc-900"
                         title="Favorilerden cikar"
                       >
@@ -2655,8 +2655,7 @@ export function IptvHubSection({
                             <button
                               type="button"
                               onClick={() =>
-                                handleToggleFavoriteAndSync(
-                                  ({
+                                handleToggleFavoriteAndSync({
                                     favKey,
                                     name: item.name,
                                     poster: item.poster,
@@ -2665,8 +2664,7 @@ export function IptvHubSection({
                                     streamUrl: item.streamUrl,
                                     fallbackTsUrl: item.fallbackTsUrl,
                                     serverName: srvName,
-                                  }),
-                                )
+                                  })
                               }
                               className={`rounded px-1.5 py-1 text-xs ${
                                 isFav ? 'text-amber-400' : 'text-zinc-500 hover:text-amber-300'
@@ -2776,8 +2774,7 @@ export function IptvHubSection({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleToggleFavoriteAndSync(
-                                    ({
+                                  handleToggleFavoriteAndSync({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -2786,8 +2783,7 @@ export function IptvHubSection({
                                       streamUrl: item.streamUrl,
                                       fallbackTsUrl: item.fallbackTsUrl,
                                       serverName: srvName,
-                                    }),
-                                  );
+                                    });
                                 }}
                                 className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
                                   isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
@@ -3116,8 +3112,7 @@ export function IptvHubSection({
                             <button
                               type="button"
                               onClick={() =>
-                                handleToggleFavoriteAndSync(
-                                  ({
+                                handleToggleFavoriteAndSync({
                                     favKey,
                                     name: item.name,
                                     poster: item.poster,
@@ -3126,8 +3121,7 @@ export function IptvHubSection({
                                     streamUrl: item.streamUrl,
                                     fallbackTsUrl: item.fallbackTsUrl,
                                     serverName: selectedServer.name,
-                                  }),
-                                )
+                                  })
                               }
                               className={`rounded px-1.5 py-1 text-xs ${
                                 isFav ? 'text-amber-400' : 'text-zinc-500 hover:text-amber-300'
@@ -3228,8 +3222,7 @@ export function IptvHubSection({
                                 type="button"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  handleToggleFavoriteAndSync(
-                                    ({
+                                  handleToggleFavoriteAndSync({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -3237,8 +3230,7 @@ export function IptvHubSection({
                                       ext: item.ext,
                                       streamUrl: item.streamUrl,
                                       serverName: selectedServer.name,
-                                    }),
-                                  );
+                                    });
                                 }}
                                 className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
                                   isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
