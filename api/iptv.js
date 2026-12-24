@@ -192,6 +192,398 @@ function cleanCredentialToken(raw) {
     .trim();
 }
 
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function formatShortTrDateNode(tsMs) {
+  if (!tsMs || !Number.isFinite(tsMs)) return '';
+  try {
+    return new Date(tsMs).toLocaleDateString('tr-TR', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    });
+  } catch {
+    return new Date(tsMs).toISOString().slice(0, 10);
+  }
+}
+
+// Metin blogunda acikca gecmis bir yila (orn. Exp: 2021 / Bitis: 12.05.2023) ait bitis tarihi varsa atla
+function hasExplicitPastExpiryYear(blockText) {
+  const curYear = new Date().getUTCFullYear();
+  const lines = String(blockText || '').split(/\r?\n/);
+  const expKeywordRe = /\b(exp(?:iry|ires|iration|_date)?|bit[iı][sş]|son\s*kullanma|valid\s*until|ge[cç]erlilik)\b/i;
+
+  for (const line of lines) {
+    if (!expKeywordRe.test(line)) continue;
+    const years = line.match(/\b(202[0-9])\b/g);
+    if (!years || years.length === 0) continue;
+    const maxYearInLine = Math.max(...years.map((y) => Number.parseInt(y, 10)));
+    if (maxYearInLine >= 2020 && maxYearInLine < curYear) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Telegram t.me/s/<kanal> HTML sayfasini mesaj bloklarina ayirir, <time datetime="..."> damgasini okur,
+// maxAgeDays'den eski (2021-2025 vb.) mesajlari eler ve EN YENI mesajdan EN ESKIYE dogru ters cevirir!
+function parseTelegramPublicChannelHtml(rawHtml, sourceLabel, maxAgeDays = 14) {
+  const html = String(rawHtml || '');
+  const hasMessageWrap =
+    html.includes('tgme_widget_message_wrap') || html.includes('tgme_widget_message_text');
+
+  if (!hasMessageWrap) {
+    return {
+      ok: false,
+      autoDisableRecommended: true,
+      latestPostAtMs: null,
+      freshMessageCount: 0,
+      totalMessageCount: 0,
+      error:
+        'Bu Telegram kanali mevcut degil, gizli gruba donusmus veya web onizlemesi (t.me/s/) kapali.',
+      xtreamServers: [],
+      m3uPlaylists: [],
+    };
+  }
+
+  const rawBlocks = html.split(/<div[^>]+class="[^"]*tgme_widget_message_wrap[^"]*"[^>]*>/i);
+  const messageBlocks = rawBlocks.length > 1 ? rawBlocks.slice(1) : [html];
+
+  const now = Date.now();
+  const cutoffMs = now - Math.max(1, maxAgeDays) * DAY_MS;
+
+  let latestPostAtMs = 0;
+  let datedBlockCount = 0;
+  const parsedBlocks = [];
+
+  for (const blockHtml of messageBlocks) {
+    const timeMatches = Array.from(
+      blockHtml.matchAll(/<time[^>]*datetime="([^"]+)"[^>]*>/gi),
+    );
+    let postTs = 0;
+    for (const tm of timeMatches) {
+      const parsedTs = Date.parse(tm[1]);
+      if (Number.isFinite(parsedTs) && parsedTs > postTs) {
+        postTs = parsedTs;
+      }
+    }
+    if (postTs > 0) {
+      datedBlockCount += 1;
+      if (postTs > latestPostAtMs) {
+        latestPostAtMs = postTs;
+      }
+    }
+    parsedBlocks.push({ blockHtml, postTs });
+  }
+
+  if (datedBlockCount > 0 && latestPostAtMs < cutoffMs) {
+    const lastDateLabel = formatShortTrDateNode(latestPostAtMs);
+    return {
+      ok: false,
+      abandoned: true,
+      autoDisableRecommended: true,
+      latestPostAtMs,
+      freshMessageCount: 0,
+      totalMessageCount: parsedBlocks.length,
+      error: `Terk edilmis kanal (Son paylasim: ${lastDateLabel} • Son ${maxAgeDays} gunde guncel paylasim yok). Otomatik pasife alindi.`,
+      xtreamServers: [],
+      m3uPlaylists: [],
+    };
+  }
+
+  // Yalnizca cutoffMs sonrasi taze mesajlari tut ve EN YENI mesaj (sayfanin en alti) ilk siraya gelecek sekilde TERS CEVIR!
+  const freshBlocks = parsedBlocks
+    .filter((b) => (b.postTs > 0 ? b.postTs >= cutoffMs : latestPostAtMs >= cutoffMs))
+    .reverse();
+
+  const xtreamMap = new Map();
+  const m3uMap = new Map();
+  const mentionedHandles = new Set();
+
+  for (const fb of freshBlocks) {
+    // Mesaj icinde gecen diger @telegram veya t.me/kanal referanslarini kesif havuzu icin topla
+    for (const hm of fb.blockHtml.matchAll(/(?:t\.me\/(?:s\/)?|@)([a-zA-Z][a-zA-Z0-9_]{4,31})\b/gi)) {
+      const h = hm[1].toLowerCase();
+      if (
+        h !== 'share' &&
+        h !== 'iv' &&
+        h !== 'joinchat' &&
+        h !== 'addstickers' &&
+        h !== 'proxy' &&
+        h !== 'socks' &&
+        `@${h}` !== sourceLabel.toLowerCase()
+      ) {
+        mentionedHandles.add(h);
+      }
+    }
+
+    const plainBlock = htmlToLinePreservedText(fb.blockHtml);
+    if (hasExplicitPastExpiryYear(plainBlock)) {
+      continue;
+    }
+
+    const part = extractAccountsAndPlaylistsFromText(plainBlock, sourceLabel);
+    for (const x of part.xtreamServers) {
+      const k = `${x.host.toLowerCase()}|${x.username}|${x.password}`;
+      if (!xtreamMap.has(k) && xtreamMap.size < 60) {
+        xtreamMap.set(k, x);
+      }
+    }
+    for (const m of part.m3uPlaylists) {
+      if (!m3uMap.has(m.m3uUrl) && m3uMap.size < 30) {
+        m3uMap.set(m.m3uUrl, m);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    abandoned: false,
+    autoDisableRecommended: false,
+    latestPostAtMs: latestPostAtMs > 0 ? latestPostAtMs : null,
+    freshMessageCount: freshBlocks.length,
+    totalMessageCount: parsedBlocks.length,
+    mentionedHandles: Array.from(mentionedHandles).slice(0, 15),
+    xtreamServers: Array.from(xtreamMap.values()),
+    m3uPlaylists: Array.from(m3uMap.values()),
+  };
+}
+
+function checkWebPageStaleness(rawText, maxAgeDays = 14) {
+  const text = String(rawText || '');
+  const curYear = new Date().getUTCFullYear();
+  const cutoffMs = Date.now() - Math.max(1, maxAgeDays) * DAY_MS;
+
+  // Blog / makale sayfalarinda JSON-LD veya <time datetime="..."> veya <meta property="article:modified_time"> kontrolu
+  const dateAttrMatches = Array.from(
+    text.matchAll(
+      /(?:datetime|dateModified|datePublished|article:modified_time|article:published_time)["'\s:=]+["'](\d{4}-\d{2}-\d{2}T[^"']+)["']/gi,
+    ),
+  );
+
+  let newestPageTs = 0;
+  for (const m of dateAttrMatches) {
+    const ts = Date.parse(m[1]);
+    if (Number.isFinite(ts) && ts > newestPageTs && ts <= Date.now() + DAY_MS) {
+      newestPageTs = ts;
+    }
+  }
+
+  if (newestPageTs > 0 && newestPageTs < cutoffMs) {
+    return {
+      isStale: true,
+      latestPostAtMs: newestPageTs,
+      reason: `Eski web paylasimi (Son guncelleme: ${formatShortTrDateNode(
+        newestPageTs,
+      )} • ${maxAgeDays} gunden eski).`,
+    };
+  }
+
+  // Tarih etiketi olmayan duz metin/paste sayfalarinda: metinde curYear/curYear+1 HIC gecmiyor ama 2020-2025 yillari geciyorsa uyar
+  const hasCurrentOrNextYear =
+    text.includes(String(curYear)) || text.includes(String(curYear + 1));
+  if (!hasCurrentOrNextYear) {
+    const oldYearMatch = text.match(/\b(202[0-4])\b/);
+    if (oldYearMatch && hasExplicitPastExpiryYear(text)) {
+      return {
+        isStale: true,
+        latestPostAtMs: null,
+        reason: `Metin icindeki hesap bitis tarihleri eski yillara (${oldYearMatch[1]}) ait gorunuyor.`,
+      };
+    }
+  }
+
+  return {
+    isStale: false,
+    latestPostAtMs: newestPageTs > 0 ? newestPageTs : null,
+    reason: '',
+  };
+}
+
+// -------------------------------------------------------------------------
+// Canli Guncel Kaynak Kesif Motoru (discover_fresh_sources)
+// 1) Son N gunde guncellenen GitHub IPTV M3U depolari
+// 2) Bing RSS & DuckDuckGo HTML uzerinden guncel yil filtreli t.me/s/, rentry.co, pastebin.com kesfi
+// 3) Kullanicinin mevcut kanallarindaki kardes Telegram kanal referanslari (Snowball)
+// Tum adaylar canli indirilip <time datetime> + gercek hesap/M3U icerigi dogrulandiktan sonra doner!
+// -------------------------------------------------------------------------
+async function discoverFreshGitHubM3uSources(maxAgeDays = 14) {
+  const sinceIsoDate = new Date(Date.now() - Math.max(7, maxAgeDays) * DAY_MS)
+    .toISOString()
+    .slice(0, 10);
+
+  const queries = [
+    `iptv m3u pushed:>=${sinceIsoDate}`,
+    `turkish iptv m3u pushed:>=${sinceIsoDate}`,
+  ];
+
+  const candidateRepos = [];
+  const seenRepoNames = new Set();
+
+  await Promise.all(
+    queries.map(async (q) => {
+      const apiUrl = `https://api.github.com/search/repositories?q=${encodeURIComponent(
+        q,
+      )}&sort=updated&order=desc&per_page=8`;
+      const res = await fetchTextWithLimit(apiUrl, 350000, 5000, USER_AGENT);
+      if (!res.ok || !res.text) return;
+      try {
+        const parsed = JSON.parse(res.text);
+        if (!Array.isArray(parsed?.items)) return;
+        for (const repo of parsed.items) {
+          const fullName = String(repo?.full_name || '').trim();
+          const branch = String(repo?.default_branch || 'main').trim();
+          const pushedAtMs = Date.parse(String(repo?.pushed_at || '')) || Date.now();
+          if (!fullName || seenRepoNames.has(fullName.toLowerCase())) continue;
+          seenRepoNames.add(fullName.toLowerCase());
+          candidateRepos.push({ fullName, branch, pushedAtMs });
+        }
+      } catch {
+        // Ignore GitHub rate-limit or parse error
+      }
+    }),
+  );
+
+  const verifiedM3uSources = [];
+  const topRepos = candidateRepos.slice(0, 8);
+
+  await Promise.all(
+    topRepos.map(async (repo) => {
+      const treeUrl = `https://api.github.com/repos/${repo.fullName}/git/trees/${encodeURIComponent(
+        repo.branch,
+      )}`;
+      const treeRes = await fetchTextWithLimit(treeUrl, 350000, 4500, USER_AGENT);
+      if (!treeRes.ok || !treeRes.text) return;
+      try {
+        const treeData = JSON.parse(treeRes.text);
+        if (!Array.isArray(treeData?.tree)) return;
+        const m3uFiles = treeData.tree
+          .filter(
+            (node) =>
+              node?.type === 'blob' &&
+              typeof node?.path === 'string' &&
+              /\.(m3u|m3u8)$/i.test(node.path) &&
+              Number(node?.size ?? 0) > 400 &&
+              Number(node?.size ?? 0) < 4500000,
+          )
+          .sort((a, b) => {
+            const aTr = /(?:^|[/_-])(tr|turk|tur|all|playlist|iptv|free)\./i.test(a.path) ? 1 : 0;
+            const bTr = /(?:^|[/_-])(tr|turk|tur|all|playlist|iptv|free)\./i.test(b.path) ? 1 : 0;
+            return bTr - aTr;
+          })
+          .slice(0, 2);
+
+        for (const f of m3uFiles) {
+          const rawUrl = `https://raw.githubusercontent.com/${repo.fullName}/${repo.branch}/${f.path}`;
+          const headCheck = await fetchTextWithLimit(rawUrl, 32000, 3800, IPTV_PLAYER_UA);
+          if (
+            headCheck.ok &&
+            headCheck.text &&
+            (headCheck.text.includes('#EXTM3U') || headCheck.text.includes('#EXTINF'))
+          ) {
+            const streamMatches = headCheck.text.match(/https?:\/\/[^\s"'<>]+/gi) || [];
+            if (streamMatches.length >= 3) {
+              verifiedM3uSources.push({
+                rawTarget: rawUrl,
+                label: `GitHub: ${repo.fullName.split('/')[1]}/${f.path}`,
+                sourceKind: 'github-m3u',
+                latestPostAtMs: repo.pushedAtMs,
+                candidateCount: streamMatches.length,
+              });
+            }
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }),
+  );
+
+  return verifiedM3uSources;
+}
+
+function extractCandidateTargetsFromSearchHtml(rawHtmlOrXml) {
+  const decoded = decodeBasicHtmlEntities(String(rawHtmlOrXml || '')).replace(
+    /%2F/gi,
+    '/',
+  ).replace(/%3A/gi, ':');
+
+  const telegramHandles = new Set();
+  const webTargets = new Set();
+
+  for (const tm of decoded.matchAll(/https?:\/\/t\.me\/(?:s\/)?([a-zA-Z][a-zA-Z0-9_]{4,31})\b/gi)) {
+    const h = tm[1].toLowerCase();
+    if (!['share', 'iv', 'joinchat', 'addstickers', 'proxy', 'socks', 'telegram'].includes(h)) {
+      telegramHandles.add(h);
+    }
+  }
+
+  for (const rm of decoded.matchAll(/https?:\/\/rentry\.(?:co|org)\/([a-zA-Z0-9_-]{3,40})\b/gi)) {
+    const slug = rm[1];
+    if (slug.toLowerCase() !== 'raw' && slug.toLowerCase() !== 'new') {
+      webTargets.add(`https://rentry.co/${slug}`);
+    }
+  }
+
+  for (const pm of decoded.matchAll(/https?:\/\/pastebin\.com\/(?:raw\/)?([a-zA-Z0-9]{6,14})\b/gi)) {
+    const pid = pm[1];
+    if (!['archive', 'languages', 'faq', 'tools', 'login', 'signup', 'doc_api'].includes(pid.toLowerCase())) {
+      webTargets.add(`https://pastebin.com/raw/${pid}`);
+    }
+  }
+
+  return {
+    telegramHandles: Array.from(telegramHandles),
+    webTargets: Array.from(webTargets),
+  };
+}
+
+async function discoverWebIndexedTargets(seedHandles = []) {
+  const curYear = new Date().getUTCFullYear();
+  const nextYear = curYear + 1;
+
+  const searchUrls = [
+    `https://www.bing.com/search?q=${encodeURIComponent(
+      `site:t.me/s/ "get.php?username=" "${nextYear}"`,
+    )}&format=rss`,
+    `https://www.bing.com/search?q=${encodeURIComponent(
+      `site:t.me/s/ "m3u_plus" "${curYear}"`,
+    )}&format=rss`,
+    `https://www.bing.com/search?q=${encodeURIComponent(
+      `site:rentry.co "get.php?username="`,
+    )}&format=rss`,
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(
+      `site:t.me/s/ "get.php?username=" "${nextYear}"`,
+    )}&df=m`,
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(
+      `site:rentry.co "get.php?username=" "m3u_plus"`,
+    )}&df=m`,
+  ];
+
+  const allHandles = new Set(
+    seedHandles
+      .map((s) => s.replace(/^@/, '').trim().toLowerCase())
+      .filter((s) => /^[a-z][a-z0-9_]{4,31}$/.test(s)),
+  );
+  const allWebTargets = new Set();
+
+  await Promise.all(
+    searchUrls.map(async (sUrl) => {
+      const res = await fetchTextWithLimit(sUrl, 450000, 5000, USER_AGENT);
+      if (!res.ok || !res.text) return;
+      const found = extractCandidateTargetsFromSearchHtml(res.text);
+      found.telegramHandles.forEach((h) => allHandles.add(h));
+      found.webTargets.forEach((w) => allWebTargets.add(w));
+    }),
+  );
+
+  return {
+    telegramHandles: Array.from(allHandles).slice(0, 18),
+    webTargets: Array.from(allWebTargets).slice(0, 10),
+  };
+}
+
 function extractAccountsAndPlaylistsFromText(rawContent, sourceLabel = '') {
   const plainText = rawContent.includes('<') ? htmlToLinePreservedText(rawContent) : decodeBasicHtmlEntities(rawContent);
 
@@ -1222,9 +1614,15 @@ export default async function handler(req, res) {
 
   const action = firstParam(req.query?.action).toLowerCase();
 
-  // 1. Telegram Kanali / Forum / Pastebin / Rentry / GitHub Raw Tarayici
+  // 1. Telegram Kanali / Forum / Pastebin / Rentry / GitHub Raw Tarayici (Tarih Kalkanli & En Yeniden Eskiye!)
   if (action === 'scrape_source') {
     const rawTarget = firstParam(req.query?.url);
+    const maxAgeDaysRaw = Number.parseInt(firstParam(req.query?.maxAgeDays) || '14', 10);
+    const maxAgeDays =
+      Number.isFinite(maxAgeDaysRaw) && maxAgeDaysRaw > 0
+        ? Math.min(365, maxAgeDaysRaw)
+        : 14;
+
     const normalizedTarget = normalizeScrapeTargetUrl(rawTarget);
     if (!normalizedTarget) {
       return res.status(400).json({
@@ -1237,25 +1635,72 @@ export default async function handler(req, res) {
     if (!fetched.ok || !fetched.text) {
       return res.status(200).json({
         ok: false,
+        autoDisableRecommended: fetched.status === 404 || fetched.status === 410,
         error: `Kaynak okunamadi (${fetched.error || `HTTP ${fetched.status}`}). Kapali veya Cloudflare korumali bir sayfa olabilir.`,
       });
     }
 
-    // Eger hedef dogrudan #EXTM3U iceren ham bir M3U dosyasiysa tek bir M3U listesi olarak dondur
-    if (fetched.text.trimStart().startsWith('#EXTM3U')) {
+    res.setHeader('Cache-Control', 'no-store');
+
+    // A) Telegram t.me/s/ kanaliysa <time datetime="..."> damgalarini kontrol et (2021-2025 eski kanallari ele!)
+    if (normalizedTarget.sourceKind === 'telegram') {
+      const tgParsed = parseTelegramPublicChannelHtml(
+        fetched.text,
+        normalizedTarget.sourceLabel,
+        maxAgeDays,
+      );
+      if (!tgParsed.ok) {
+        return res.status(200).json({
+          ok: false,
+          abandoned: Boolean(tgParsed.abandoned),
+          autoDisableRecommended: Boolean(tgParsed.autoDisableRecommended),
+          latestPostAtMs: tgParsed.latestPostAtMs,
+          error: tgParsed.error,
+        });
+      }
       return res.status(200).json({
         ok: true,
         sourceLabel: normalizedTarget.sourceLabel,
         sourceKind: normalizedTarget.sourceKind,
+        latestPostAtMs: tgParsed.latestPostAtMs,
+        freshMessageCount: tgParsed.freshMessageCount,
+        mentionedHandles: tgParsed.mentionedHandles,
+        xtreamServers: tgParsed.xtreamServers,
+        m3uPlaylists: tgParsed.m3uPlaylists,
+      });
+    }
+
+    // B) Dogrudan #EXTM3U iceren ham bir M3U dosyasiysa tek bir M3U listesi olarak dondur
+    if (fetched.text.trimStart().startsWith('#EXTM3U')) {
+      const fileSlug =
+        normalizedTarget.fetchUrl.split('?')[0].split('/').filter(Boolean).pop()?.slice(0, 28) ||
+        normalizedTarget.sourceLabel;
+      return res.status(200).json({
+        ok: true,
+        sourceLabel: normalizedTarget.sourceLabel,
+        sourceKind: normalizedTarget.sourceKind,
+        latestPostAtMs: Date.now(),
         xtreamServers: [],
         m3uPlaylists: [
           {
             kind: 'm3u',
-            name: `M3U Liste (${normalizedTarget.sourceLabel})`,
+            name: `${normalizedTarget.sourceLabel} • ${fileSlug}`,
             m3uUrl: normalizedTarget.fetchUrl,
             sourceLabel: normalizedTarget.sourceLabel,
           },
         ],
+      });
+    }
+
+    // C) Web / Pastebin / Rentry sayfasi tarih kontrolu
+    const webFreshCheck = checkWebPageStaleness(fetched.text, maxAgeDays);
+    if (webFreshCheck.isStale) {
+      return res.status(200).json({
+        ok: false,
+        abandoned: true,
+        autoDisableRecommended: true,
+        latestPostAtMs: webFreshCheck.latestPostAtMs,
+        error: webFreshCheck.reason,
       });
     }
 
@@ -1264,13 +1709,121 @@ export default async function handler(req, res) {
       normalizedTarget.sourceLabel,
     );
 
-    res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
       ok: true,
       sourceLabel: normalizedTarget.sourceLabel,
       sourceKind: normalizedTarget.sourceKind,
+      latestPostAtMs: webFreshCheck.latestPostAtMs,
       xtreamServers: extracted.xtreamServers,
       m3uPlaylists: extracted.m3uPlaylists,
+    });
+  }
+
+  // 1b. Otomatik Guncel Kaynak Kesfi (Son N Gunde Aktif Paylasim Yapan GitHub M3U, Telegram, Rentry & Pastebin)
+  if (action === 'discover_fresh_sources') {
+    const maxAgeDaysRaw = Number.parseInt(firstParam(req.query?.maxAgeDays) || '14', 10);
+    const maxAgeDays =
+      Number.isFinite(maxAgeDaysRaw) && maxAgeDaysRaw > 0
+        ? Math.min(90, maxAgeDaysRaw)
+        : 14;
+    const rawSeeds = firstParam(req.query?.seeds);
+    const seedList = rawSeeds
+      ? rawSeeds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+          .slice(0, 12)
+      : [];
+
+    // 1. Mevcut aktif Telegram kanallarindaki kardes kanal (@handle) referanslarini topla
+    const snowballHandles = new Set();
+    await Promise.all(
+      seedList.slice(0, 5).map(async (seed) => {
+        const norm = normalizeScrapeTargetUrl(seed);
+        if (!norm || norm.sourceKind !== 'telegram') return;
+        const f = await fetchTextWithLimit(norm.fetchUrl, 900000, 4500, USER_AGENT);
+        if (!f.ok || !f.text) return;
+        const parsed = parseTelegramPublicChannelHtml(f.text, norm.sourceLabel, maxAgeDays);
+        if (parsed.ok && Array.isArray(parsed.mentionedHandles)) {
+          parsed.mentionedHandles.forEach((h) => snowballHandles.add(h));
+        }
+      }),
+    );
+
+    // 2. Paralel olarak GitHub son N gun M3U depolari + Web indekslerindeki guncel t.me/s/ & rentry hedeflerini kesfet
+    const [githubVerified, webCandidates] = await Promise.all([
+      discoverFreshGitHubM3uSources(maxAgeDays),
+      discoverWebIndexedTargets(Array.from(snowballHandles)),
+    ]);
+
+    const seedLowerSet = new Set(seedList.map((s) => s.replace(/^@/, '').toLowerCase()));
+    const handlesToVerify = webCandidates.telegramHandles
+      .filter((h) => !seedLowerSet.has(h.toLowerCase()))
+      .slice(0, 14);
+
+    const verifiedSources = [...githubVerified];
+
+    // 3. Bulunan her Telegram kanalini canli indir, <time datetime="..."> son N gun icinde mi ve gercek IPTV hesabi var mi dogrula!
+    const TG_CONCURRENCY = 5;
+    for (let i = 0; i < handlesToVerify.length; i += TG_CONCURRENCY) {
+      const chunk = handlesToVerify.slice(i, i + TG_CONCURRENCY);
+      await Promise.all(
+        chunk.map(async (handle) => {
+          const fetchUrl = `https://t.me/s/${handle}`;
+          const f = await fetchTextWithLimit(fetchUrl, 1200000, 4500, USER_AGENT);
+          if (!f.ok || !f.text) return;
+          const parsed = parseTelegramPublicChannelHtml(f.text, `@${handle}`, maxAgeDays);
+          const count =
+            (parsed.xtreamServers?.length || 0) + (parsed.m3uPlaylists?.length || 0);
+          if (parsed.ok && count > 0) {
+            verifiedSources.push({
+              rawTarget: `@${handle}`,
+              label: `@${handle} (${count} taze aday)`,
+              sourceKind: 'telegram',
+              latestPostAtMs: parsed.latestPostAtMs,
+              candidateCount: count,
+            });
+          }
+        }),
+      );
+    }
+
+    // 4. Bulunan Rentry / Pastebin sayfalarini canli indir, eskiligini ve IPTV icerigini dogrula!
+    await Promise.all(
+      webCandidates.webTargets.slice(0, 8).map(async (wUrl) => {
+        const norm = normalizeScrapeTargetUrl(wUrl);
+        if (!norm) return;
+        const f = await fetchTextWithLimit(norm.fetchUrl, 900000, 4500, USER_AGENT);
+        if (!f.ok || !f.text) return;
+        const stale = checkWebPageStaleness(f.text, maxAgeDays);
+        if (stale.isStale) return;
+        const ext = extractAccountsAndPlaylistsFromText(f.text, norm.sourceLabel);
+        const count = ext.xtreamServers.length + ext.m3uPlaylists.length;
+        if (count > 0) {
+          verifiedSources.push({
+            rawTarget: wUrl,
+            label: `${norm.sourceLabel} (${count} aday)`,
+            sourceKind: 'web',
+            latestPostAtMs: stale.latestPostAtMs,
+            candidateCount: count,
+          });
+        }
+      }),
+    );
+
+    // En guncel ve en cok aday iceren kaynaklari en uste diz
+    verifiedSources.sort((a, b) => {
+      const tsA = a.latestPostAtMs || 0;
+      const tsB = b.latestPostAtMs || 0;
+      if (tsB !== tsA) return tsB - tsA;
+      return (b.candidateCount || 0) - (a.candidateCount || 0);
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      maxAgeDays,
+      sources: verifiedSources.slice(0, 20),
     });
   }
 

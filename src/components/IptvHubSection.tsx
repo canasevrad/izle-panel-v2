@@ -14,6 +14,7 @@ import {
   buildIptvServerKey,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
+  discoverFreshIptvHunterSources,
   fetchRemoteRawM3uText,
   fetchXtreamCategories,
   fetchXtreamCategoryItems,
@@ -33,6 +34,7 @@ import {
   loadIptvHunterSources,
   loadIptvUiSession,
   loadSavedIptvServers,
+  parseBulkHunterTargetsInput,
   parseIptvCloudVault,
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
@@ -215,6 +217,10 @@ export function IptvHubSection({
   const [autoHuntEnabled, setAutoHuntEnabledState] = useState<boolean>(() =>
     getIptvAutoHuntEnabled(),
   );
+  const [hunterMaxAgeDays, setHunterMaxAgeDaysState] = useState<number>(
+    snap.session.hunterMaxAgeDays ?? 14,
+  );
+  const [isDiscoveringSources, setIsDiscoveringSources] = useState(false);
   const [isHunting, setIsHunting] = useState(false);
   const [isTestingPool, setIsTestingPool] = useState(false);
   const [testingSingleServerId, setTestingSingleServerId] = useState('');
@@ -857,48 +863,62 @@ export function IptvHubSection({
     }
   }
 
-  // 2. Telegram & Forum Otomatik Kaynak Avcisi (Sadece Gercekten Yayin Acanlari Havuza Ekler!)
+  const handleChangeHunterMaxAgeDays = useCallback((days: number) => {
+    setHunterMaxAgeDaysState(days);
+    saveIptvUiSession({ hunterMaxAgeDays: days });
+  }, []);
+
+  // 2. Telegram & Forum Otomatik Kaynak Avcisi (Tarih Kalkanli: 2021-2025 Eski Paylasimlari Eler!)
   function handleAddHunterSource(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const raw = newSourceTarget.trim();
     if (!raw) return;
 
-    const cleanLabel =
-      newSourceLabel.trim() ||
-      (raw.startsWith('@')
-        ? raw
-        : raw.replace(/^https?:\/\/(www\.)?/i, '').slice(0, 28));
-
-    const exists = hunterSources.some(
-      (s) => s.rawTarget.trim().toLowerCase() === raw.toLowerCase(),
-    );
-    if (exists) {
-      setHunterFeedback('Bu kaynak zaten takip listenizde ekli.');
+    const parsedTargets = parseBulkHunterTargetsInput(raw, newSourceLabel);
+    if (parsedTargets.length === 0) {
+      setHunterFeedback(
+        'Gecerli bir @telegram_kanali, https://t.me/..., rentry.co/... veya .m3u linki girin.',
+      );
       return;
     }
 
-    const next: IptvHunterSource[] = [
-      {
+    const existingLower = new Set(hunterSources.map((s) => s.rawTarget.trim().toLowerCase()));
+    const freshEntries: IptvHunterSource[] = [];
+
+    for (const item of parsedTargets) {
+      if (existingLower.has(item.rawTarget.toLowerCase())) continue;
+      existingLower.add(item.rawTarget.toLowerCase());
+      freshEntries.push({
         id: crypto.randomUUID(),
-        label: cleanLabel,
-        rawTarget: raw,
+        label: item.label,
+        rawTarget: item.rawTarget,
         enabled: true,
-      },
-      ...hunterSources,
-    ];
-    persistAndSetHunterSources(next);
+      });
+    }
+
+    if (freshEntries.length === 0) {
+      setHunterFeedback('Girdiginiz kaynaklar zaten takip listenizde ekli.');
+      return;
+    }
+
+    persistAndSetHunterSources([...freshEntries, ...hunterSources]);
     setNewSourceTarget('');
     setNewSourceLabel('');
-    setHunterFeedback(`✓ "${cleanLabel}" kaynak listesine eklendi. Simdi tarayabilirsiniz.`);
+    setHunterFeedback(
+      freshEntries.length === 1
+        ? `✓ "${freshEntries[0].label}" eklendi. Simdi tarayabilirsiniz.`
+        : `✓ ${freshEntries.length} kaynak topluca eklendi. Simdi tarayabilirsiniz.`,
+    );
   }
 
   const runHunterScanAll = useCallback(
-    async (origin: 'manual' | 'auto') => {
-      const activeSources = hunterSources.filter((s) => s.enabled);
+    async (origin: 'manual' | 'auto', overrideSourcePool?: IptvHunterSource[]) => {
+      const currentPool = overrideSourcePool ?? hunterSources;
+      const activeSources = currentPool.filter((s) => s.enabled);
       if (activeSources.length === 0) {
         if (origin === 'manual') {
           setHunterFeedback(
-            'Once taranacak bir Telegram kanali (@kanal) veya forum/raw linki ekleyin.',
+            'Aktif kaynak yok. "🌐 Guncel Kaynaklari Kesfet" butonuna basabilir veya yeni @kanal / link ekleyebilirsiniz.',
           );
         }
         return;
@@ -906,22 +926,35 @@ export function IptvHubSection({
 
       setIsHunting(true);
       if (origin === 'manual') {
-        setHunterFeedback(`Kaynaklar taraniyor (0/${activeSources.length})...`);
+        setHunterFeedback(
+          `Kaynaklar son ${hunterMaxAgeDays} gun filtresiyle taraniyor (0/${activeSources.length})...`,
+        );
       }
 
-      const updatedHunterList = [...hunterSources];
+      const updatedHunterList = [...currentPool];
       const allDiscovered: IptvServerEntry[] = [];
+      let autoPausedStaleCount = 0;
 
       for (let i = 0; i < activeSources.length; i += 1) {
         const src = activeSources[i];
-        const res = await scrapeIptvHunterSource(src.rawTarget);
+        const res = await scrapeIptvHunterSource(src.rawTarget, hunterMaxAgeDays);
         const idxInFull = updatedHunterList.findIndex((x) => x.id === src.id);
 
         if (idxInFull >= 0) {
+          const shouldPause = Boolean(!res.ok && res.autoDisableRecommended);
+          if (shouldPause) {
+            autoPausedStaleCount += 1;
+          }
           updatedHunterList[idxInFull] = {
             ...updatedHunterList[idxInFull],
+            enabled: shouldPause ? false : updatedHunterList[idxInFull].enabled,
             lastScannedAt: Date.now(),
             lastFoundCount: res.servers.length,
+            latestPostAt:
+              typeof res.latestPostAtMs === 'number'
+                ? res.latestPostAtMs
+                : updatedHunterList[idxInFull].latestPostAt,
+            autoDisabledReason: shouldPause ? res.error : undefined,
             lastError: res.ok ? undefined : res.error,
           };
         }
@@ -932,9 +965,9 @@ export function IptvHubSection({
 
         if (origin === 'manual') {
           setHunterFeedback(
-            `Kaynaklar taraniyor (${i + 1}/${activeSources.length}) • Bulunan aday: ${
+            `Kaynaklar taraniyor (${i + 1}/${activeSources.length}) • Son ${hunterMaxAgeDays} gunden taze aday: ${
               allDiscovered.length
-            }...`,
+            }${autoPausedStaleCount > 0 ? ` • Eski/kapali elenen: ${autoPausedStaleCount}` : ''}...`,
           );
         }
       }
@@ -945,7 +978,11 @@ export function IptvHubSection({
       if (allDiscovered.length === 0) {
         setIsHunting(false);
         if (origin === 'manual') {
-          setHunterFeedback('Taranan kaynaklarda yeni M3U veya Xtream hesabi bulunamadi.');
+          setHunterFeedback(
+            autoPausedStaleCount > 0
+              ? `Tarama bitti: ${autoPausedStaleCount} eski/kapali kaynak (2021-2025 vb.) otomatik pasife alindi. "🌐 Guncel Kaynaklari Kesfet" ile son ${hunterMaxAgeDays} gunun aktif kaynaklarini cekebilirsiniz.`
+              : `Son ${hunterMaxAgeDays} gun icinde paylasilmis yeni M3U veya Xtream hesabi bulunamadi.`,
+          );
         }
         return;
       }
@@ -963,11 +1000,10 @@ export function IptvHubSection({
 
       if (origin === 'manual') {
         setHunterFeedback(
-          `1/2: ${uniqueCandidates.length} aday hesabin uyelik ve kapasite durumu kontrol ediliyor...`,
+          `1/2: Son ${hunterMaxAgeDays} gunden yakalanan ${uniqueCandidates.length} taze hesabin uyelik durumu kontrol ediliyor...`,
         );
       }
 
-      // Asama 1: Hizli API uyelik kontrolu (kapali/suresi bitmis olanlari 2 saniyede eler)
       const quickChecked = await batchVerifyServers(uniqueCandidates, {
         probeStreams: false,
         concurrency: 4,
@@ -980,12 +1016,15 @@ export function IptvHubSection({
       if (apiActiveCandidates.length === 0) {
         setIsHunting(false);
         setHunterFeedback(
-          `Tarama tamamlandi: ${uniqueCandidates.length} adayin tamami suresi dolmus veya kapali cikti.`,
+          `Tarama tamamlandi: Son ${hunterMaxAgeDays} gunden ${uniqueCandidates.length} aday denendi fakat tamami suresi dolmus/kapali cikti${
+            autoPausedStaleCount > 0
+              ? ` (${autoPausedStaleCount} terk edilmis kaynak pasife alindi)`
+              : ''
+          }.`,
         );
         return;
       }
 
-      // Asama 2: API'si acik gorunen sunucularda 5 Canli + 5 VOD daginik gercek yayin dogrulamasi!
       const streamVerified = await batchVerifyServers(apiActiveCandidates, {
         probeStreams: true,
         concurrency: 3,
@@ -1010,16 +1049,96 @@ export function IptvHubSection({
       setIsHunting(false);
       setHunterFeedback(
         trulyPlayable.length > 0
-          ? `✓ ${uniqueCandidates.length} aday incelendi: Gercekten yayin acan ${trulyPlayable.length} sunucu havuza eklendi${
+          ? `✓ ${uniqueCandidates.length} guncel aday incelendi: Gercekten yayin acan ${trulyPlayable.length} sunucu havuza eklendi${
               lockedSkippedCount > 0
-                ? ` (katalogu acilip yayini acilmayan ${lockedSkippedCount} kilitli sunucu elendi)`
+                ? ` (${lockedSkippedCount} yayin-kilitli sunucu elendi)`
+                : ''
+            }${
+              autoPausedStaleCount > 0
+                ? ` • ${autoPausedStaleCount} eski kaynak oto-pasife alindi`
                 : ''
             }!`
           : `Tarama bitti: API'si acik ${apiActiveCandidates.length} sunucu bulundu fakat denenen canli/VOD yayinlarinin hicbiri video verisi vermedi (🔒 kilitli).`,
       );
     },
-    [batchVerifyServers, hunterSources, mergeDiscoveredServers, persistAndSetHunterSources, selectedServerId],
+    [
+      batchVerifyServers,
+      hunterMaxAgeDays,
+      hunterSources,
+      mergeDiscoveredServers,
+      persistAndSetHunterSources,
+      selectedServerId,
+    ],
   );
+
+  async function handleDiscoverFreshSources() {
+    if (isDiscoveringSources || isHunting) return;
+    setIsDiscoveringSources(true);
+    setHunterFeedback(
+      `🌐 Son ${hunterMaxAgeDays} gunde guncellenen aktif GitHub M3U, Telegram, Rentry ve Pastebin kaynaklari canli araniyor...`,
+    );
+
+    const activeSeeds = hunterSources
+      .filter((s) => s.enabled)
+      .map((s) => s.rawTarget)
+      .slice(0, 8);
+
+    const discovered = await discoverFreshIptvHunterSources({
+      maxAgeDays: hunterMaxAgeDays,
+      seedTargets: activeSeeds,
+    });
+
+    setIsDiscoveringSources(false);
+
+    if (!discovered.ok || discovered.sources.length === 0) {
+      setHunterFeedback(
+        discovered.error ||
+          `Son ${hunterMaxAgeDays} gun kriterine uyan yeni acik kaynak bulunamadi. Suresini 30 Gun yapip tekrar deneyebilirsiniz.`,
+      );
+      return;
+    }
+
+    const existingLower = new Set(hunterSources.map((s) => s.rawTarget.trim().toLowerCase()));
+    const addedSources: IptvHunterSource[] = [];
+
+    for (const src of discovered.sources) {
+      const key = src.rawTarget.trim().toLowerCase();
+      if (existingLower.has(key)) continue;
+      existingLower.add(key);
+      addedSources.push({
+        id: crypto.randomUUID(),
+        label: src.label,
+        rawTarget: src.rawTarget,
+        enabled: true,
+        latestPostAt: src.latestPostAtMs,
+        lastFoundCount: src.candidateCount,
+      });
+    }
+
+    if (addedSources.length === 0) {
+      setHunterFeedback(
+        `Kesfedilen ${discovered.sources.length} guncel kaynak zaten listenizde ekli; simdi aktif kaynaklar taraniyor...`,
+      );
+      void runHunterScanAll('manual');
+      return;
+    }
+
+    const mergedPool = [...addedSources, ...hunterSources];
+    persistAndSetHunterSources(mergedPool);
+    setHunterFeedback(
+      `✓ Son ${hunterMaxAgeDays} gunde aktif ${addedSources.length} yeni kaynak kesfedildi! Icindeki calisan sunucular simdi dogrulaniyor...`,
+    );
+    void runHunterScanAll('manual', mergedPool);
+  }
+
+  function handleCleanStaleHunterSources() {
+    const cleaned = hunterSources.filter((s) => !s.autoDisabledReason && !s.lastError);
+    const removedCount = hunterSources.length - cleaned.length;
+    persistAndSetHunterSources(cleaned);
+    if (removedCount > 0) {
+      setHunterFeedback(`🧹 ${removedCount} adet eski / hatali kaynak listeden temizlendi.`);
+    }
+  }
 
   useEffect(() => {
     if (!autoHuntEnabled) return;
@@ -2233,35 +2352,70 @@ export function IptvHubSection({
             </div>
           )}
 
-          {/* SOL SEKME 2: TELEGRAM & FORUM OTOMATIK KAYNAK AVCISI */}
+          {/* SOL SEKME 2: TARIH KALKANLI TELEGRAM & WEB OTOMATIK KAYNAK AVCISI */}
           {leftTab === 'hunter' && (
             <div className="space-y-3 rounded-xl border border-cyan-500/35 bg-zinc-900/70 p-3 text-xs">
-              <div>
-                <p className="font-bold text-cyan-200">
-                  🤖 Telegram &amp; Forum / Raw Kaynak Takibi
-                </p>
-                <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-400">
-                  Dil, ulke veya kategori ayrimi yapmaksizin (yabanci, spor, adult, film fark etmez)
-                  her sunucunun farkli bolgelerinden <strong>5 canli + 5 VOD yayini</strong> gercek
-                  video verisiyle test eder; katalogu acilip yayini acilmayan kilitli sunuculari
-                  otomatik eler.
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <p className="font-bold text-cyan-200">
+                    🤖 Tarih Kalkanli Kaynak Avcisi
+                  </p>
+                  <div
+                    className="flex items-center gap-1 rounded-lg border border-zinc-800 bg-black p-0.5 text-[10.5px]"
+                    title="Bu sureden eski (2021-2025 vb.) Telegram ve web paylasimlari otomatik elenir"
+                  >
+                    {([7, 14, 30] as const).map((days) => (
+                      <button
+                        key={`age-${days}`}
+                        type="button"
+                        onClick={() => handleChangeHunterMaxAgeDays(days)}
+                        className={`rounded-md px-2 py-0.5 font-bold transition ${
+                          hunterMaxAgeDays === days
+                            ? 'bg-cyan-400 text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        Son {days}g
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="text-[11px] leading-relaxed text-zinc-400">
+                  <strong>Son {hunterMaxAgeDays} gun</strong> disindaki eski (2021–2025) mesajlari
+                  yok sayar; aktif kanallari en yeni mesajdan geriye dogru tarar ve terk edilmis
+                  kanallari otomatik pasife alir.
                 </p>
               </div>
 
+              <button
+                type="button"
+                disabled={isDiscoveringSources || isHunting}
+                onClick={() => void handleDiscoverFreshSources()}
+                className="w-full rounded-xl border border-cyan-400/70 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50"
+                title="Son gunlerde guncellenmis aktif GitHub M3U, Telegram, Rentry ve Pastebin kaynaklarini bulup otomatik tarar"
+              >
+                {isDiscoveringSources
+                  ? `🌐 Son ${hunterMaxAgeDays} Gunun Aktif Kaynaklari Araniyor...`
+                  : `🌐 Guncel Kaynaklari Otomatik Kesfet (Son ${hunterMaxAgeDays} Gun)`}
+              </button>
+
               <form onSubmit={handleAddHunterSource} className="space-y-1.5">
-                <input
-                  type="text"
+                <textarea
+                  rows={2}
                   value={newSourceTarget}
                   onChange={(e) => setNewSourceTarget(e.target.value)}
-                  placeholder="@telegram_kanali, https://t.me/... veya forum/raw URL"
-                  className="w-full rounded-lg border border-zinc-700 bg-black px-2.5 py-2 text-xs text-zinc-100 outline-none focus:border-cyan-400"
+                  placeholder={
+                    'Tek veya toplu @kanal, https://t.me/..., rentry.co/... veya .m3u linki yapistir (alt alta coklu eklenebilir)...'
+                  }
+                  className="w-full resize-y rounded-lg border border-zinc-700 bg-black px-2.5 py-2 text-[11.5px] text-zinc-100 outline-none focus:border-cyan-400"
                 />
                 <div className="flex gap-1.5">
                   <input
                     type="text"
                     value={newSourceLabel}
                     onChange={(e) => setNewSourceLabel(e.target.value)}
-                    placeholder="Kisa Etiket (opsiyonel)"
+                    placeholder="Kisa Etiket (tekli eklemede opsiyonel)"
                     className="min-w-0 flex-1 rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
                   />
                   <button
@@ -2269,15 +2423,15 @@ export function IptvHubSection({
                     disabled={!newSourceTarget.trim()}
                     className="rounded-lg bg-cyan-400 px-3 py-1.5 text-xs font-bold text-zinc-950 hover:bg-cyan-300 disabled:opacity-50"
                   >
-                    + Kaynak Ekle
+                    + Ekle
                   </button>
                 </div>
               </form>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-zinc-800 pt-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-1.5 border-t border-zinc-800 pt-2.5">
                 <button
                   type="button"
-                  disabled={isHunting || hunterSources.length === 0}
+                  disabled={isHunting || isDiscoveringSources || hunterSources.length === 0}
                   onClick={() => void runHunterScanAll('manual')}
                   className="flex-1 rounded-lg bg-emerald-400 px-3 py-2 text-xs font-bold text-zinc-950 hover:bg-emerald-300 disabled:opacity-50"
                 >
@@ -2300,6 +2454,17 @@ export function IptvHubSection({
                 >
                   Oto: {autoHuntEnabled ? 'Acik' : 'Kapali'}
                 </button>
+
+                {hunterSources.some((s) => Boolean(s.lastError || s.autoDisabledReason)) && (
+                  <button
+                    type="button"
+                    onClick={handleCleanStaleHunterSources}
+                    className="rounded-lg border border-rose-500/45 bg-black px-2 py-2 text-[11px] font-semibold text-rose-300 hover:border-rose-400"
+                    title="Terk edilmis (eski yil) ve kapali/hatali kaynaklari listeden sil"
+                  >
+                    🧹 Eskileri Sil
+                  </button>
+                )}
               </div>
 
               {hunterFeedback && (
@@ -2313,18 +2478,33 @@ export function IptvHubSection({
                   {hunterSources.map((src) => (
                     <div
                       key={src.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-black/80 px-2.5 py-2"
+                      className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-2 ${
+                        src.autoDisabledReason
+                          ? 'border-rose-900/50 bg-black/50 opacity-75'
+                          : 'border-zinc-800 bg-black/80'
+                      }`}
                     >
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-semibold text-white">{src.label}</p>
                         <p className="truncate text-[10px] text-zinc-500">{src.rawTarget}</p>
                         {src.lastError ? (
-                          <p className="truncate text-[10px] text-rose-300">{src.lastError}</p>
-                        ) : typeof src.lastFoundCount === 'number' ? (
-                          <p className="text-[10px] text-emerald-300">
-                            Son tarama: {src.lastFoundCount} aday bulundu
+                          <p className="line-clamp-2 text-[10px] leading-snug text-rose-300">
+                            {src.lastError}
                           </p>
-                        ) : null}
+                        ) : (
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                            {typeof src.lastFoundCount === 'number' && (
+                              <span className="text-emerald-300">
+                                {src.lastFoundCount} taze aday
+                              </span>
+                            )}
+                            {src.latestPostAt && (
+                              <span className="text-cyan-300/90">
+                                • Son paylasim: {formatIptvExpiryDate(src.latestPostAt)}
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </div>
 
                       <div className="flex shrink-0 items-center gap-1">
@@ -2332,7 +2512,13 @@ export function IptvHubSection({
                           type="button"
                           onClick={() => {
                             const next = hunterSources.map((x) =>
-                              x.id === src.id ? { ...x, enabled: !x.enabled } : x,
+                              x.id === src.id
+                                ? {
+                                    ...x,
+                                    enabled: !x.enabled,
+                                    autoDisabledReason: !x.enabled ? undefined : x.autoDisabledReason,
+                                  }
+                                : x,
                             );
                             persistAndSetHunterSources(next);
                           }}

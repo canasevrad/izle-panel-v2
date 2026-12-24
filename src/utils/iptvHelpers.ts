@@ -56,6 +56,8 @@ export type IptvHunterSource = {
   lastScannedAt?: number;
   lastFoundCount?: number;
   lastError?: string;
+  latestPostAt?: number | null;
+  autoDisabledReason?: string;
 };
 
 export type IptvBrowseKind = 'vod' | 'series' | 'live';
@@ -117,6 +119,7 @@ export type IptvUiSessionState = {
   hideDeadServers: boolean;
   prioritizeTrFolders: boolean;
   trPriorityV2?: boolean;
+  hunterMaxAgeDays?: number;
   selectedFolderByContext: Record<string, string>;
 };
 
@@ -174,6 +177,7 @@ const DEFAULT_UI_SESSION: IptvUiSessionState = {
   hideDeadServers: false,
   prioritizeTrFolders: true,
   trPriorityV2: true,
+  hunterMaxAgeDays: 14,
   selectedFolderByContext: {},
 };
 
@@ -217,6 +221,10 @@ export function loadIptvUiSession(): IptvUiSessionState {
       hideDeadServers: Boolean(parsed.hideDeadServers),
       prioritizeTrFolders: effectiveTrPriority,
       trPriorityV2: effectiveTrPriority,
+      hunterMaxAgeDays:
+        typeof parsed.hunterMaxAgeDays === 'number' && parsed.hunterMaxAgeDays > 0
+          ? Math.min(90, Math.round(parsed.hunterMaxAgeDays))
+          : 14,
       selectedFolderByContext: folderMap,
     };
   } catch {
@@ -733,9 +741,11 @@ export function parsePastedIptvInput(
         /rentry\.(co|org)\/[^/]+\/raw/i.test(cleanU) ||
         /raw\.githubusercontent\.com\//i.test(cleanU)
       ) {
+        const pathParts = parsed.pathname.split('/').filter(Boolean);
+        const fileSlug = pathParts[pathParts.length - 1]?.slice(0, 28) || 'M3U Liste';
         pushUnique({
           kind: 'm3u',
-          name: `${parsed.hostname} • M3U Liste`,
+          name: `${parsed.hostname} • ${fileSlug}`,
           m3uUrl: parsed.href,
           sourceLabel,
         });
@@ -1114,21 +1124,85 @@ export async function checkXtreamServerHealth(
   }
 }
 
-export async function scrapeIptvHunterSource(rawTarget: string): Promise<{
+export function parseBulkHunterTargetsInput(
+  rawText: string,
+  customLabel = '',
+): Array<{ rawTarget: string; label: string }> {
+  const tokens = rawText
+    .split(/[\r\n,;\s]+/)
+    .map((t) => t.trim().replace(/[)>\]"']+$/, ''))
+    .filter(Boolean);
+
+  const out: Array<{ rawTarget: string; label: string }> = [];
+  const seen = new Set<string>();
+
+  for (const tok of tokens) {
+    let normalized = '';
+    let autoLabel = '';
+
+    if (/^@[a-zA-Z0-9_]{4,64}$/.test(tok)) {
+      normalized = tok;
+      autoLabel = tok;
+    } else if (/^(?:https?:\/\/)?(?:www\.)?(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,64})/i.test(tok)) {
+      const m = tok.match(/(?:t\.me|telegram\.me)\/(?:s\/)?([a-zA-Z0-9_]{4,64})/i);
+      if (m?.[1] && m[1].toLowerCase() !== 'joinchat') {
+        normalized = `@${m[1]}`;
+        autoLabel = `@${m[1]}`;
+      }
+    } else if (/^https?:\/\//i.test(tok) || /^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\/.+/.test(tok)) {
+      const withProto = /^https?:\/\//i.test(tok) ? tok : `https://${tok}`;
+      try {
+        const p = new URL(withProto);
+        normalized = p.href;
+        const slug = p.pathname.split('/').filter(Boolean).pop()?.slice(0, 22) || '';
+        autoLabel = slug ? `${p.hostname.replace(/^www\./, '')}/${slug}` : p.hostname;
+      } catch {
+        normalized = '';
+      }
+    }
+
+    if (!normalized) continue;
+    const key = normalized.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    out.push({
+      rawTarget: normalized,
+      label: tokens.length === 1 && customLabel.trim() ? customLabel.trim() : autoLabel,
+    });
+  }
+
+  return out;
+}
+
+export async function scrapeIptvHunterSource(
+  rawTarget: string,
+  maxAgeDays = 14,
+): Promise<{
   ok: boolean;
   sourceLabel: string;
   servers: IptvServerEntry[];
+  latestPostAtMs?: number | null;
+  abandoned?: boolean;
+  autoDisableRecommended?: boolean;
+  mentionedHandles?: string[];
   error?: string;
 }> {
   try {
-    const res = await fetch(
-      `/api/iptv?action=scrape_source&url=${encodeURIComponent(rawTarget.trim())}`,
-      { cache: 'no-store' },
-    );
+    const qs = new URLSearchParams({
+      action: 'scrape_source',
+      url: rawTarget.trim(),
+      maxAgeDays: String(maxAgeDays),
+    });
+    const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
     const data = (await res.json()) as {
       ok?: boolean;
       error?: string;
       sourceLabel?: string;
+      latestPostAtMs?: number | null;
+      abandoned?: boolean;
+      autoDisableRecommended?: boolean;
+      mentionedHandles?: string[];
       xtreamServers?: Array<{
         name: string;
         host: string;
@@ -1148,6 +1222,9 @@ export async function scrapeIptvHunterSource(rawTarget: string): Promise<{
         ok: false,
         sourceLabel: rawTarget,
         servers: [],
+        latestPostAtMs: typeof data?.latestPostAtMs === 'number' ? data.latestPostAtMs : null,
+        abandoned: Boolean(data?.abandoned),
+        autoDisableRecommended: Boolean(data?.autoDisableRecommended),
         error: data?.error || 'Kaynak taranamadi.',
       };
     }
@@ -1179,12 +1256,65 @@ export async function scrapeIptvHunterSource(rawTarget: string): Promise<{
       });
     }
 
-    return { ok: true, sourceLabel: label, servers };
+    return {
+      ok: true,
+      sourceLabel: label,
+      servers,
+      latestPostAtMs: typeof data.latestPostAtMs === 'number' ? data.latestPostAtMs : null,
+      mentionedHandles: Array.isArray(data.mentionedHandles) ? data.mentionedHandles : [],
+    };
   } catch (err) {
     return {
       ok: false,
       sourceLabel: rawTarget,
       servers: [],
+      error: err instanceof Error ? err.message : 'Ag hatasi',
+    };
+  }
+}
+
+export type DiscoveredFreshHunterSource = {
+  rawTarget: string;
+  label: string;
+  sourceKind: string;
+  latestPostAtMs: number | null;
+  candidateCount: number;
+};
+
+export async function discoverFreshIptvHunterSources(options?: {
+  maxAgeDays?: number;
+  seedTargets?: string[];
+}): Promise<{
+  ok: boolean;
+  sources: DiscoveredFreshHunterSource[];
+  error?: string;
+}> {
+  try {
+    const maxAgeDays = options?.maxAgeDays ?? 14;
+    const seeds = (options?.seedTargets ?? []).slice(0, 10).join(',');
+    const qs = new URLSearchParams({
+      action: 'discover_fresh_sources',
+      maxAgeDays: String(maxAgeDays),
+      ...(seeds ? { seeds } : {}),
+    });
+    const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      error?: string;
+      sources?: DiscoveredFreshHunterSource[];
+    };
+    if (!data?.ok || !Array.isArray(data.sources)) {
+      return {
+        ok: false,
+        sources: [],
+        error: data?.error || 'Guncel kaynak kesfi tamamlanamadi.',
+      };
+    }
+    return { ok: true, sources: data.sources };
+  } catch (err) {
+    return {
+      ok: false,
+      sources: [],
       error: err instanceof Error ? err.message : 'Ag hatasi',
     };
   }
