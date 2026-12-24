@@ -95,6 +95,7 @@ import {
   iptvRuntimeCache,
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
+  pullAndStageExtensionIptvQueue,
 } from './utils/iptvHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
@@ -3011,6 +3012,43 @@ export default function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [handleOpenCinemaShowcase, handleOpenIptvHub, handleSwitchToLiveTv]);
+
+  // Chrome Eklentisi v6 ("🚀 Panele & LG TV'ye Gonder") Uyanma Dinleyicisi:
+  // Panel o an Canli TV veya Sinema ekranindaysa (ya da eklenti yeni sekme actiysa) kuyrugu yakalayip
+  // otomatik olarak 📡 IPTV ekranina gecer, yayinlari dogrular ve LG TV bulut kasasina esitler!
+  useEffect(() => {
+    if (typeof window === 'undefined' || !canViewContent || !isAdmin) return;
+
+    const checkIncomingFromExtension = async () => {
+      const hasItems = await pullAndStageExtensionIptvQueue();
+      if (!hasItems) return;
+      const st = backStateLiveRef.current;
+      if (st.workspaceMode !== 'iptv' || st.isIptvPlaying) {
+        handleOpenIptvHub();
+      }
+    };
+
+    void checkIncomingFromExtension();
+
+    const onBridgeReady = () => {
+      void checkIncomingFromExtension();
+    };
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data as { type?: string } | null;
+      if (data?.type === 'IZLE_EXTENSION_IPTV_PUSH_AVAILABLE') {
+        void checkIncomingFromExtension();
+      }
+    };
+
+    window.addEventListener('izle-huhu-bridge-ready', onBridgeReady);
+    window.addEventListener('message', onMessage);
+
+    return () => {
+      window.removeEventListener('izle-huhu-bridge-ready', onBridgeReady);
+      window.removeEventListener('message', onMessage);
+    };
+  }, [canViewContent, handleOpenIptvHub, isAdmin]);
 
   async function handleSaveCinemaItem(payload: CinemaEditorSubmitPayload): Promise<boolean> {
     if (!requireAdmin()) return false;

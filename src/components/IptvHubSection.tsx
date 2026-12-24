@@ -14,6 +14,7 @@ import {
   buildIptvServerKey,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
+  consumeStagedExtensionIptvBatch,
   discoverFreshIptvHunterSources,
   fetchRemoteRawM3uText,
   fetchXtreamCategories,
@@ -25,7 +26,9 @@ import {
   getLocalIptvVaultUpdatedAt,
   getServerCapacityBadge,
   getServerStreamProbeBadge,
+  hasStagedExtensionIptvBatch,
   iptvRuntimeCache,
+  isChromeForumHunterAvailable,
   isFakeSeparatorItemTitle,
   isServerConfirmedLocked,
   isServerStreamVerifiedPlayable,
@@ -39,10 +42,12 @@ import {
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
   prepareIptvStreamUrlsForPlayer,
+  pullAndStageExtensionIptvQueue,
   saveIptvFavorites,
   saveIptvHunterSources,
   saveIptvServers,
   saveIptvUiSession,
+  scanOpenTabsViaChromeForumBridge,
   scrapeIptvHunterSource,
   searchSingleIptvServer,
   serializeIptvCloudVault,
@@ -53,6 +58,7 @@ import {
   sortIptvFoldersWithTrPriority,
   sortIptvItemsWithTrPriority,
   sortIptvServersByQuality,
+  subscribeChromeForumHunter,
   toggleIptvFavoriteItem,
   type IptvBrowseKind,
   type IptvCatalogItem,
@@ -220,8 +226,13 @@ export function IptvHubSection({
   const [hunterMaxAgeDays, setHunterMaxAgeDaysState] = useState<number>(
     snap.session.hunterMaxAgeDays ?? 14,
   );
+  const [isForumBridgeReady, setIsForumBridgeReady] = useState<boolean>(() =>
+    isChromeForumHunterAvailable(),
+  );
+  const [isScanningOpenTabs, setIsScanningOpenTabs] = useState(false);
   const [isDiscoveringSources, setIsDiscoveringSources] = useState(false);
   const [isHunting, setIsHunting] = useState(false);
+  const isProcessingExtBatchRef = useRef(false);
   const [isTestingPool, setIsTestingPool] = useState(false);
   const [testingSingleServerId, setTestingSingleServerId] = useState('');
   const [poolStatusText, setPoolStatusText] = useState('');
@@ -385,6 +396,12 @@ export function IptvHubSection({
     },
     [storageMode],
   );
+
+  useEffect(() => {
+    return subscribeChromeForumHunter((ready) => {
+      setIsForumBridgeReady(ready);
+    });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -799,6 +816,115 @@ export function IptvHubSection({
     [persistAndSetServers, selectServerAndPersist],
   );
 
+  // Eklenti Popup'indan ("🚀 Panele & LG TV'ye Gonder") veya "🗂️ Acik Sekmeleri Tara" butonundan
+  // gelen adaylari 2 asamali (Uyelik + 5 Canli / 5 VOD gercek video) testten gecirip havuza ve LG TV'ye aktarir:
+  const verifyAndIngestExternalCandidates = useCallback(
+    async (
+      rawCandidates: IptvServerEntry[],
+      originTitle: string,
+      onStatusUpdate: (msg: string) => void,
+    ) => {
+      const unique: IptvServerEntry[] = [];
+      const seen = new Set<string>();
+      for (const c of rawCandidates) {
+        const k = buildIptvServerKey(c);
+        if (!seen.has(k)) {
+          seen.add(k);
+          unique.push(c);
+        }
+        if (unique.length >= 28) break;
+      }
+
+      if (unique.length === 0) {
+        onStatusUpdate(`${originTitle}: Gecerli M3U veya Xtream adayi bulunamadi.`);
+        return;
+      }
+
+      onStatusUpdate(
+        `🧩 ${originTitle}: ${unique.length} aday yakalandi; 1/2 uyelik ve kapasite kontrolu yapiliyor...`,
+      );
+
+      const quickChecked = await batchVerifyServers(unique, {
+        probeStreams: false,
+        concurrency: 4,
+      });
+
+      const apiActive = quickChecked
+        .filter((s) => s.kind !== 'xtream' || Boolean(s.health?.active))
+        .slice(0, 16);
+
+      if (apiActive.length === 0) {
+        onStatusUpdate(
+          `🧩 ${originTitle}: Yakalanan ${unique.length} hesabin tamami suresi dolmus veya kapali cikti.`,
+        );
+        return;
+      }
+
+      const streamVerified = await batchVerifyServers(apiActive, {
+        probeStreams: true,
+        concurrency: 3,
+        onProgress: (done, total) => {
+          onStatusUpdate(
+            `🧩 ${originTitle}: 2/2 Gercek video testi (${done}/${total} sunucu • 5 Canli + 5 VOD)...`,
+          );
+        },
+      });
+
+      const trulyPlayable = streamVerified.filter(
+        (s) => s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health),
+      );
+      const lockedCount = apiActive.length - trulyPlayable.length;
+
+      if (trulyPlayable.length > 0) {
+        mergeDiscoveredServers(trulyPlayable, true);
+        onStatusUpdate(
+          `✓ ${originTitle}: ${unique.length} aday test edildi, gercek yayin acan ${
+            trulyPlayable.length
+          } sunucu eklendi ve LG TV ile esitlendi${
+            lockedCount > 0 ? ` (${lockedCount} kilitli elendi)` : ''
+          }!`,
+        );
+      } else {
+        onStatusUpdate(
+          `🧩 ${originTitle}: Katalogu acik ${apiActive.length} sunucu bulundu fakat denenen canli/VOD yayinlari kilitli (🔒) cikti.`,
+        );
+      }
+    },
+    [batchVerifyServers, mergeDiscoveredServers],
+  );
+
+  const handleScanOpenBrowserTabs = useCallback(async () => {
+    if (isScanningOpenTabs || isAnalyzingPaste || isHunting) return;
+    setIsScanningOpenTabs(true);
+    const setBothFeedback = (msg: string) => {
+      setPasteFeedback(msg);
+      setHunterFeedback(msg);
+    };
+    setBothFeedback("🗂️ Chrome'da acik olan tum forum ve Telegram sekmeleri taraniyor...");
+
+    const res = await scanOpenTabsViaChromeForumBridge();
+    if (!res.ok) {
+      setIsScanningOpenTabs(false);
+      setBothFeedback(res.error || 'Acik sekmeler taranamadi.');
+      return;
+    }
+
+    if (res.servers.length === 0) {
+      setIsScanningOpenTabs(false);
+      setBothFeedback(
+        `🗂️ ${res.scannedTabCount} acik sekme tarandi fakat sayfalarda acik IPTV hesabi gorunmedi. Forum konu listesindeyseniz eklenti ikonundan "📂 Son 5 Konuyu Gez" veya "🔓 Spoiler / Begen Ac" butonunu kullanin.`,
+      );
+      return;
+    }
+
+    await verifyAndIngestExternalCandidates(
+      res.servers,
+      `${res.scannedTabCount} Acik Sekme`,
+      setBothFeedback,
+    );
+    setIsScanningOpenTabs(false);
+  }, [isAnalyzingPaste, isHunting, isScanningOpenTabs, verifyAndIngestExternalCandidates]);
+
   // 1. Denk Gelinen M3U / Xtream / Telegram Mesajini Analiz Et + 5 Adayli Gercek Yayin Testinden Gecir
   async function handleAnalyzePaste(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1139,6 +1265,98 @@ export function IptvHubSection({
       setHunterFeedback(`🧹 ${removedCount} adet eski / hatali kaynak listeden temizlendi.`);
     }
   }
+
+  // Chrome Eklentisi v6 ("🚀 Panele & LG TV'ye Gonder") Kuyruk Dinleyicisi (Sifir Kopyala-Yapistir!)
+  const drainExtensionStagedBatch = useCallback(async () => {
+    if (isProcessingExtBatchRef.current) return;
+    await pullAndStageExtensionIptvQueue();
+    if (!hasStagedExtensionIptvBatch() || isProcessingExtBatchRef.current) return;
+
+    isProcessingExtBatchRef.current = true;
+    try {
+      const batch = consumeStagedExtensionIptvBatch();
+      let mergedHunterList: IptvHunterSource[] | null = null;
+
+      if (batch.trackedSources.length > 0) {
+        const curHunter = hunterLatestRef.current;
+        const existingLower = new Set(curHunter.map((s) => s.rawTarget.trim().toLowerCase()));
+        const newTracked: IptvHunterSource[] = [];
+        for (const ts of batch.trackedSources) {
+          if (existingLower.has(ts.rawTarget.toLowerCase())) continue;
+          existingLower.add(ts.rawTarget.toLowerCase());
+          newTracked.push({
+            id: crypto.randomUUID(),
+            label: ts.label,
+            rawTarget: ts.rawTarget,
+            enabled: true,
+          });
+        }
+        if (newTracked.length > 0) {
+          mergedHunterList = [...newTracked, ...curHunter];
+          persistAndSetHunterSources(mergedHunterList);
+        }
+      }
+
+      if (batch.servers.length > 0) {
+        setLeftTab('pool');
+        setIsAnalyzingPaste(true);
+        await verifyAndIngestExternalCandidates(
+          batch.servers,
+          'Forum Eklentisi',
+          (msg) => {
+            setPasteFeedback(msg);
+            setHunterFeedback(msg);
+          },
+        );
+        setIsAnalyzingPaste(false);
+      } else if (mergedHunterList) {
+        setLeftTab('hunter');
+        setHunterFeedback(
+          '🧩 Forum bolumu Oto-Avci listesine eklendi; oturum cerezinizle konular taraniyor...',
+        );
+        void runHunterScanAll('manual', mergedHunterList);
+      }
+    } finally {
+      isProcessingExtBatchRef.current = false;
+    }
+  }, [
+    persistAndSetHunterSources,
+    runHunterScanAll,
+    setLeftTab,
+    verifyAndIngestExternalCandidates,
+  ]);
+
+  useEffect(() => {
+    void drainExtensionStagedBatch();
+
+    const onStagedEvent = () => {
+      void drainExtensionStagedBatch();
+    };
+    const onWindowMessage = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data as { type?: string } | null;
+      if (data?.type === 'IZLE_EXTENSION_IPTV_PUSH_AVAILABLE') {
+        void drainExtensionStagedBatch();
+      }
+    };
+    const onWindowFocus = () => {
+      if (isChromeForumHunterAvailable()) {
+        void drainExtensionStagedBatch();
+      }
+    };
+
+    window.addEventListener('izle-staged-iptv-ready', onStagedEvent);
+    window.addEventListener('izle-huhu-bridge-ready', onStagedEvent);
+    window.addEventListener('message', onWindowMessage);
+    window.addEventListener('focus', onWindowFocus);
+
+    return () => {
+      window.removeEventListener('izle-staged-iptv-ready', onStagedEvent);
+      window.removeEventListener('izle-huhu-bridge-ready', onStagedEvent);
+      window.removeEventListener('message', onWindowMessage);
+      window.removeEventListener('focus', onWindowFocus);
+    };
+  }, [drainExtensionStagedBatch]);
 
   useEffect(() => {
     if (!autoHuntEnabled) return;
@@ -1959,6 +2177,15 @@ export function IptvHubSection({
                 {cloudSyncState === 'saving' ? '☁️ Kaydediliyor...' : '☁️ TV & Bulut Esit'}
               </span>
             )}
+
+            {isForumBridgeReady && (
+              <span
+                className="rounded-xl border border-purple-400/50 bg-purple-500/15 px-2.5 py-1 text-[11px] font-semibold text-purple-200"
+                title="Izle Medya & Forum IPTV Avcisi v6 aktif: Sifreli forumlar ve acik sekmeler kendi oturumunuzla taranir"
+              >
+                🧩 Forum Koprusu v6
+              </span>
+            )}
           </div>
 
           <form
@@ -2111,19 +2338,32 @@ export function IptvHubSection({
                 onSubmit={(e) => void handleAnalyzePaste(e)}
                 className="space-y-2 rounded-xl border border-emerald-500/35 bg-zinc-900/70 p-3 text-xs"
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="font-bold text-emerald-200">
                     ⚡ Denk Geldigin M3U / Hesabi Ac
                   </span>
-                  <label className="cursor-pointer rounded-lg border border-zinc-700 bg-black px-2 py-1 text-[11px] font-semibold text-zinc-200 hover:border-emerald-400">
-                    📂 .M3U Dosya
-                    <input
-                      type="file"
-                      accept=".m3u,.m3u8,.txt"
-                      onChange={(e) => void handleLocalM3uFileUpload(e)}
-                      className="hidden"
-                    />
-                  </label>
+                  <div className="flex items-center gap-1">
+                    {isForumBridgeReady && (
+                      <button
+                        type="button"
+                        disabled={isScanningOpenTabs || isAnalyzingPaste}
+                        onClick={() => void handleScanOpenBrowserTabs()}
+                        className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2 py-1 text-[10.5px] font-bold text-purple-100 transition hover:border-purple-300 disabled:opacity-50"
+                        title="Chrome'da acik olan tum sifreli forum ve Telegram Web sekmelerindeki IPTV hesaplarini tek tikla ceker"
+                      >
+                        {isScanningOpenTabs ? '⏳ Sekmeler...' : '🗂️ Sekmeleri Tara'}
+                      </button>
+                    )}
+                    <label className="cursor-pointer rounded-lg border border-zinc-700 bg-black px-2 py-1 text-[10.5px] font-semibold text-zinc-200 hover:border-emerald-400">
+                      📂 .M3U Dosya
+                      <input
+                        type="file"
+                        accept=".m3u,.m3u8,.txt"
+                        onChange={(e) => void handleLocalM3uFileUpload(e)}
+                        className="hidden"
+                      />
+                    </label>
+                  </div>
                 </div>
 
                 <textarea
@@ -2383,22 +2623,48 @@ export function IptvHubSection({
 
                 <p className="text-[11px] leading-relaxed text-zinc-400">
                   <strong>Son {hunterMaxAgeDays} gun</strong> disindaki eski (2021–2025) mesajlari
-                  yok sayar; aktif kanallari en yeni mesajdan geriye dogru tarar ve terk edilmis
-                  kanallari otomatik pasife alir.
+                  yok sayar; en yeni mesajdan geriye dogru tarar.{' '}
+                  {isForumBridgeReady ? (
+                    <span className="text-purple-200">
+                      <strong>🧩 Forum Koprusu v6 aktif:</strong> Sifreli forum bolum linklerini
+                      kendi oturumunuzla (son 5 konu + son sayfa) otomatik gezer!
+                    </span>
+                  ) : (
+                    <span>
+                      Sifreli forumlar icin PC&apos;de <strong>Izle Kopru v6</strong> eklentisini
+                      kullanabilirsiniz.
+                    </span>
+                  )}
                 </p>
               </div>
 
-              <button
-                type="button"
-                disabled={isDiscoveringSources || isHunting}
-                onClick={() => void handleDiscoverFreshSources()}
-                className="w-full rounded-xl border border-cyan-400/70 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50"
-                title="Son gunlerde guncellenmis aktif GitHub M3U, Telegram, Rentry ve Pastebin kaynaklarini bulup otomatik tarar"
-              >
-                {isDiscoveringSources
-                  ? `🌐 Son ${hunterMaxAgeDays} Gunun Aktif Kaynaklari Araniyor...`
-                  : `🌐 Guncel Kaynaklari Otomatik Kesfet (Son ${hunterMaxAgeDays} Gun)`}
-              </button>
+              <div className="space-y-1.5">
+                <button
+                  type="button"
+                  disabled={isDiscoveringSources || isHunting || isScanningOpenTabs}
+                  onClick={() => void handleDiscoverFreshSources()}
+                  className="w-full rounded-xl border border-cyan-400/70 bg-cyan-500/15 px-3 py-2 text-xs font-extrabold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25 disabled:opacity-50"
+                  title="Son gunlerde guncellenmis aktif GitHub M3U, Telegram, Rentry ve Pastebin kaynaklarini bulup otomatik tarar"
+                >
+                  {isDiscoveringSources
+                    ? `🌐 Son ${hunterMaxAgeDays} Gunun Aktif Kaynaklari Araniyor...`
+                    : `🌐 Guncel Kaynaklari Otomatik Kesfet (Son ${hunterMaxAgeDays} Gun)`}
+                </button>
+
+                {isForumBridgeReady && (
+                  <button
+                    type="button"
+                    disabled={isScanningOpenTabs || isHunting || isDiscoveringSources}
+                    onClick={() => void handleScanOpenBrowserTabs()}
+                    className="w-full rounded-xl border border-purple-400/65 bg-purple-500/15 px-3 py-2 text-xs font-extrabold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25 disabled:opacity-50"
+                    title="Chrome'da giris yaptiginiz acik forum ve Telegram Web sekmelerindeki tum hesaplara 5 Canli + 5 VOD testi uygulayip LG TV'ye esitler"
+                  >
+                    {isScanningOpenTabs
+                      ? '⏳ Acik Forum & Telegram Sekmeleri Taraniyor...'
+                      : '🗂️ Acik Forum / Telegram Sekmelerini Tara'}
+                  </button>
+                )}
+              </div>
 
               <form onSubmit={handleAddHunterSource} className="space-y-1.5">
                 <textarea
@@ -2406,7 +2672,7 @@ export function IptvHubSection({
                   value={newSourceTarget}
                   onChange={(e) => setNewSourceTarget(e.target.value)}
                   placeholder={
-                    'Tek veya toplu @kanal, https://t.me/..., rentry.co/... veya .m3u linki yapistir (alt alta coklu eklenebilir)...'
+                    '@kanal, sifreli forum bolum/konu linki (https://forum.../iptv/), rentry.co/... veya .m3u yapistir...'
                   }
                   className="w-full resize-y rounded-lg border border-zinc-700 bg-black px-2.5 py-2 text-[11.5px] text-zinc-100 outline-none focus:border-cyan-400"
                 />

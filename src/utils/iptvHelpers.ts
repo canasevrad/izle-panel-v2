@@ -131,6 +131,16 @@ export type ParsedRawM3uCatalog = {
 
 // Oynaticiya gidip "← IPTV Gezgini" ile geri donuldugunde hicbir ag beklemesi veya sifirlama
 // yasanmamasi icin katalog, arama ve kaydirma (scroll) konumunu tutan bellek onbellegi:
+export type StagedExtensionTrackedSource = {
+  rawTarget: string;
+  label: string;
+};
+
+export type StagedExtensionIptvBatch = {
+  servers: IptvServerEntry[];
+  trackedSources: StagedExtensionTrackedSource[];
+};
+
 export type GlobalSearchRuntimeSnapshot = {
   isActive: boolean;
   inputQuery: string;
@@ -154,6 +164,10 @@ export const iptvRuntimeCache = {
   lastPlayedItemId: '',
   windowScrollY: 0,
   poolScrollTop: 0,
+  stagedExtensionBatch: {
+    servers: [],
+    trackedSources: [],
+  } as StagedExtensionIptvBatch,
   globalSearch: {
     isActive: false,
     inputQuery: '',
@@ -1175,6 +1189,405 @@ export function parseBulkHunterTargetsInput(
   return out;
 }
 
+// -------------------------------------------------------------------------
+// Chrome Eklentisi v6 (Izle Medya & Forum IPTV Avcisi) Kopru Fonksiyonlari
+// Sifreli forumlari, Cloudflare Turnstile korumali konulari ve kapali Telegram Web
+// sekmelerini kullanicinin kendi tarayici oturumuyla tarayip panele & LG TV'ye aktarir!
+// -------------------------------------------------------------------------
+type RawBridgeXtreamEntry = {
+  name?: string;
+  host?: string;
+  username?: string;
+  password?: string;
+  sourceLabel?: string;
+};
+
+type RawBridgeM3uEntry = {
+  name?: string;
+  m3uUrl?: string;
+  sourceLabel?: string;
+};
+
+function convertBridgeListsToServerEntries(
+  xtreamList: RawBridgeXtreamEntry[] | undefined,
+  m3uList: RawBridgeM3uEntry[] | undefined,
+  fallbackLabel: string,
+): IptvServerEntry[] {
+  const out: IptvServerEntry[] = [];
+  const seen = new Set<string>();
+  const now = Date.now();
+
+  for (const x of xtreamList ?? []) {
+    const host = typeof x?.host === 'string' ? x.host.trim() : '';
+    const username = typeof x?.username === 'string' ? x.username.trim() : '';
+    const password = typeof x?.password === 'string' ? x.password.trim() : '';
+    if (!host || !username || !password) continue;
+    const label = (typeof x.sourceLabel === 'string' && x.sourceLabel.trim()) || fallbackLabel;
+    const draft: IptvServerEntry = {
+      id: crypto.randomUUID(),
+      kind: 'xtream',
+      name:
+        (typeof x.name === 'string' && x.name.trim()) ||
+        `${host.replace(/^https?:\/\//i, '')} (${username})`,
+      host,
+      username,
+      password,
+      sourceLabel: label,
+      addedAt: now,
+    };
+    const key = buildIptvServerKey(draft);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(draft);
+    }
+  }
+
+  for (const m of m3uList ?? []) {
+    const m3uUrl = typeof m?.m3uUrl === 'string' ? m.m3uUrl.trim() : '';
+    if (!m3uUrl || !/^https?:\/\//i.test(m3uUrl)) continue;
+    const label = (typeof m.sourceLabel === 'string' && m.sourceLabel.trim()) || fallbackLabel;
+    const draft: IptvServerEntry = {
+      id: crypto.randomUUID(),
+      kind: 'm3u',
+      name: (typeof m.name === 'string' && m.name.trim()) || `${label} • M3U`,
+      m3uUrl,
+      sourceLabel: label,
+      addedAt: now,
+    };
+    const key = buildIptvServerKey(draft);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(draft);
+    }
+  }
+
+  return out;
+}
+
+export function isChromeForumHunterAvailable(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(document.documentElement?.dataset?.izleForumHunter);
+}
+
+export function subscribeChromeForumHunter(
+  onChange: (available: boolean) => void,
+): () => void {
+  if (typeof window === 'undefined') return () => undefined;
+
+  const sync = () => {
+    onChange(isChromeForumHunterAvailable());
+  };
+
+  sync();
+  window.addEventListener('izle-huhu-bridge-ready', sync);
+  const pollTimer = window.setTimeout(sync, 950);
+
+  return () => {
+    window.removeEventListener('izle-huhu-bridge-ready', sync);
+    window.clearTimeout(pollTimer);
+  };
+}
+
+let inFlightExtensionPullPromise: Promise<boolean> | null = null;
+
+export function hasStagedExtensionIptvBatch(): boolean {
+  return (
+    iptvRuntimeCache.stagedExtensionBatch.servers.length > 0 ||
+    iptvRuntimeCache.stagedExtensionBatch.trackedSources.length > 0
+  );
+}
+
+export function consumeStagedExtensionIptvBatch(): StagedExtensionIptvBatch {
+  const current = iptvRuntimeCache.stagedExtensionBatch;
+  iptvRuntimeCache.stagedExtensionBatch = {
+    servers: [],
+    trackedSources: [],
+  };
+  return current;
+}
+
+export function pullAndStageExtensionIptvQueue(): Promise<boolean> {
+  if (typeof window === 'undefined' || !isChromeForumHunterAvailable()) {
+    return Promise.resolve(hasStagedExtensionIptvBatch());
+  }
+  if (inFlightExtensionPullPromise) {
+    return inFlightExtensionPullPromise;
+  }
+
+  inFlightExtensionPullPromise = new Promise<boolean>((resolve) => {
+    const reqId = `pull-iptv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const finish = (foundAny: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      inFlightExtensionPullPromise = null;
+      if (foundAny) {
+        window.dispatchEvent(new CustomEvent('izle-staged-iptv-ready'));
+      }
+      resolve(foundAny || hasStagedExtensionIptvBatch());
+    };
+
+    const handleMsg = (event: MessageEvent) => {
+      if (settled || event.source !== window) return;
+      const data = event.data as {
+        type?: string;
+        reqId?: string;
+        xtreamServers?: RawBridgeXtreamEntry[];
+        m3uPlaylists?: RawBridgeM3uEntry[];
+        trackedSources?: Array<{ rawTarget?: string; label?: string }>;
+      } | null;
+      if (!data || data.type !== 'IZLE_PULL_PENDING_IPTV_RES' || data.reqId !== reqId) {
+        return;
+      }
+
+      const incomingServers = convertBridgeListsToServerEntries(
+        data.xtreamServers,
+        data.m3uPlaylists,
+        'Chrome Avcisi',
+      );
+      const incomingTracked: StagedExtensionTrackedSource[] = [];
+      for (const ts of data.trackedSources ?? []) {
+        const rt = typeof ts?.rawTarget === 'string' ? ts.rawTarget.trim() : '';
+        if (!rt) continue;
+        incomingTracked.push({
+          rawTarget: rt,
+          label:
+            (typeof ts?.label === 'string' && ts.label.trim()) ||
+            rt.replace(/^https?:\/\/(www\.)?/i, '').slice(0, 28),
+        });
+      }
+
+      if (incomingServers.length > 0 || incomingTracked.length > 0) {
+        const prev = iptvRuntimeCache.stagedExtensionBatch;
+        const byServerKey = new Map<string, IptvServerEntry>();
+        for (const s of [...prev.servers, ...incomingServers]) {
+          byServerKey.set(buildIptvServerKey(s), s);
+        }
+        const byTargetKey = new Map<string, StagedExtensionTrackedSource>();
+        for (const t of [...prev.trackedSources, ...incomingTracked]) {
+          byTargetKey.set(t.rawTarget.toLowerCase(), t);
+        }
+        iptvRuntimeCache.stagedExtensionBatch = {
+          servers: Array.from(byServerKey.values()),
+          trackedSources: Array.from(byTargetKey.values()),
+        };
+        finish(true);
+      } else {
+        finish(false);
+      }
+    };
+
+    window.addEventListener('message', handleMsg);
+    window.postMessage({ type: 'IZLE_PULL_PENDING_IPTV_REQ', reqId }, '*');
+
+    window.setTimeout(() => {
+      finish(false);
+    }, 2200);
+  });
+
+  return inFlightExtensionPullPromise;
+}
+
+export function scanOpenTabsViaChromeForumBridge(): Promise<{
+  ok: boolean;
+  scannedTabCount: number;
+  servers: IptvServerEntry[];
+  error?: string;
+}> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !isChromeForumHunterAvailable()) {
+      resolve({
+        ok: false,
+        scannedTabCount: 0,
+        servers: [],
+        error: 'Chrome Forum Avcisi v6 eklentisi aktif degil.',
+      });
+      return;
+    }
+
+    const reqId = `scan-tabs-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const handleMsg = (event: MessageEvent) => {
+      if (settled || event.source !== window) return;
+      const data = event.data as {
+        type?: string;
+        reqId?: string;
+        ok?: boolean;
+        scannedTabCount?: number;
+        xtreamServers?: RawBridgeXtreamEntry[];
+        m3uPlaylists?: RawBridgeM3uEntry[];
+        error?: string;
+      } | null;
+      if (!data || data.type !== 'IZLE_BRIDGE_SCAN_OPEN_TABS_RES' || data.reqId !== reqId) {
+        return;
+      }
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+
+      if (!data.ok) {
+        resolve({
+          ok: false,
+          scannedTabCount: Number(data.scannedTabCount ?? 0),
+          servers: [],
+          error: data.error || 'Acik sekmeler taranamadi.',
+        });
+        return;
+      }
+
+      const servers = convertBridgeListsToServerEntries(
+        data.xtreamServers,
+        data.m3uPlaylists,
+        'Acik Sekme',
+      );
+      resolve({
+        ok: true,
+        scannedTabCount: Number(data.scannedTabCount ?? 0),
+        servers,
+      });
+    };
+
+    window.addEventListener('message', handleMsg);
+    window.postMessage({ type: 'IZLE_BRIDGE_SCAN_OPEN_TABS_REQ', reqId }, '*');
+
+    window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      resolve({
+        ok: false,
+        scannedTabCount: 0,
+        servers: [],
+        error: 'Sekme tarama istegi zaman asimina ugradi.',
+      });
+    }, 15000);
+  });
+}
+
+export function scrapeUrlViaChromeForumBridge(
+  rawUrl: string,
+  maxAgeDays = 14,
+  crawlThreads = true,
+): Promise<{
+  ok: boolean;
+  sourceLabel: string;
+  servers: IptvServerEntry[];
+  latestPostAtMs: number | null;
+  crawledThreadCount: number;
+  error?: string;
+}> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !isChromeForumHunterAvailable()) {
+      resolve({
+        ok: false,
+        sourceLabel: rawUrl,
+        servers: [],
+        latestPostAtMs: null,
+        crawledThreadCount: 0,
+        error: 'Chrome Forum Avcisi v6 eklentisi aktif degil.',
+      });
+      return;
+    }
+
+    const reqId = `forum-scrape-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const handleMsg = (event: MessageEvent) => {
+      if (settled || event.source !== window) return;
+      const data = event.data as {
+        type?: string;
+        reqId?: string;
+        ok?: boolean;
+        sourceLabel?: string;
+        xtreamServers?: RawBridgeXtreamEntry[];
+        m3uPlaylists?: RawBridgeM3uEntry[];
+        latestPostAtMs?: number | null;
+        crawledThreadCount?: number;
+        error?: string;
+      } | null;
+      if (!data || data.type !== 'IZLE_BRIDGE_SCRAPE_URL_RES' || data.reqId !== reqId) {
+        return;
+      }
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+
+      const label = (typeof data.sourceLabel === 'string' && data.sourceLabel.trim()) || rawUrl;
+      if (!data.ok) {
+        resolve({
+          ok: false,
+          sourceLabel: label,
+          servers: [],
+          latestPostAtMs: typeof data.latestPostAtMs === 'number' ? data.latestPostAtMs : null,
+          crawledThreadCount: Number(data.crawledThreadCount ?? 0),
+          error: data.error || 'Forum sayfasi eklenti uzerinden okunamadi.',
+        });
+        return;
+      }
+
+      const servers = convertBridgeListsToServerEntries(
+        data.xtreamServers,
+        data.m3uPlaylists,
+        label,
+      );
+      resolve({
+        ok: true,
+        sourceLabel: label,
+        servers,
+        latestPostAtMs: typeof data.latestPostAtMs === 'number' ? data.latestPostAtMs : null,
+        crawledThreadCount: Number(data.crawledThreadCount ?? 0),
+      });
+    };
+
+    window.addEventListener('message', handleMsg);
+    window.postMessage(
+      {
+        type: 'IZLE_BRIDGE_SCRAPE_URL_REQ',
+        reqId,
+        url: rawUrl.trim(),
+        maxAgeDays,
+        crawlThreads,
+      },
+      '*',
+    );
+
+    // 2 katmanli forum taramasi (son 5 konu + son sayfa gecisleri) ~15-22 sn surebildigi icin 28 sn tani
+    window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      resolve({
+        ok: false,
+        sourceLabel: rawUrl,
+        servers: [],
+        latestPostAtMs: null,
+        crawledThreadCount: 0,
+        error: 'Forum taramasi zaman asimina ugradi.',
+      });
+    }, 28000);
+  });
+}
+
+function isPublicCloudFriendlyScrapeTarget(rawInput: string): boolean {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return true;
+  if (trimmed.startsWith('@')) return true;
+
+  const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const p = new URL(withProto);
+    const h = p.hostname.toLowerCase().replace(/^www\./, '');
+    if (h === 't.me' || h === 'telegram.me') return true;
+    if (h === 'pastebin.com' || h === 'rentry.co' || h === 'rentry.org') return true;
+    if (h === 'raw.githubusercontent.com' || h.endsWith('.github.io')) return true;
+    if (/\.(m3u|m3u8)($|\?)/i.test(p.href)) return true;
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 export async function scrapeIptvHunterSource(
   rawTarget: string,
   maxAgeDays = 14,
@@ -1186,12 +1599,35 @@ export async function scrapeIptvHunterSource(
   abandoned?: boolean;
   autoDisableRecommended?: boolean;
   mentionedHandles?: string[];
+  viaChromeBridge?: boolean;
+  crawledThreadCount?: number;
   error?: string;
 }> {
+  const cleanTarget = rawTarget.trim();
+  const isForumOrCustomWeb = !isPublicCloudFriendlyScrapeTarget(cleanTarget);
+  const bridgeReady = isChromeForumHunterAvailable();
+
+  // 1. Sifreli Forum / web.telegram.org / Cloudflare korumali sitelerde PC Chrome Eklentisi v6 varsa
+  //    once dogrudan kullanicinin oturum cerezleriyle (ve 2 katmanli son 5 konu gezginiyle) tara!
+  if (isForumOrCustomWeb && bridgeReady) {
+    const bridgeRes = await scrapeUrlViaChromeForumBridge(cleanTarget, maxAgeDays, true);
+    if (bridgeRes.ok) {
+      return {
+        ok: true,
+        sourceLabel: bridgeRes.sourceLabel,
+        servers: bridgeRes.servers,
+        latestPostAtMs: bridgeRes.latestPostAtMs,
+        viaChromeBridge: true,
+        crawledThreadCount: bridgeRes.crawledThreadCount,
+      };
+    }
+  }
+
+  // 2. Standart Bulut (/api/iptv) Taramasi (@telegram t.me/s/, GitHub, Rentry, Pastebin ve acik web)
   try {
     const qs = new URLSearchParams({
       action: 'scrape_source',
-      url: rawTarget.trim(),
+      url: cleanTarget,
       maxAgeDays: String(maxAgeDays),
     });
     const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
@@ -1218,42 +1654,60 @@ export async function scrapeIptvHunterSource(
     };
 
     if (!data?.ok) {
+      // Bulut sunucusu Cloudflare / giris duvarina takildiysa ve PC Eklentisi v6 varsa eklentiden kurtar!
+      if (bridgeReady && !isForumOrCustomWeb && !data?.abandoned) {
+        const fallbackBridge = await scrapeUrlViaChromeForumBridge(cleanTarget, maxAgeDays, true);
+        if (fallbackBridge.ok) {
+          return {
+            ok: true,
+            sourceLabel: fallbackBridge.sourceLabel,
+            servers: fallbackBridge.servers,
+            latestPostAtMs: fallbackBridge.latestPostAtMs,
+            viaChromeBridge: true,
+            crawledThreadCount: fallbackBridge.crawledThreadCount,
+          };
+        }
+      }
+
+      // TV veya Telefondan tarama yapilirken sifreli bir forum sayfasi 403/giris hatasi verirse
+      // forum kaynagini kalici pasife alma ki PC Chrome acildiginda eklentiyle taranmaya devam etsin!
+      const isAuthBlockedForumWithoutBridge = isForumOrCustomWeb && !bridgeReady && !data?.abandoned;
+
       return {
         ok: false,
         sourceLabel: rawTarget,
         servers: [],
         latestPostAtMs: typeof data?.latestPostAtMs === 'number' ? data.latestPostAtMs : null,
         abandoned: Boolean(data?.abandoned),
-        autoDisableRecommended: Boolean(data?.autoDisableRecommended),
-        error: data?.error || 'Kaynak taranamadi.',
+        autoDisableRecommended: isAuthBlockedForumWithoutBridge
+          ? false
+          : Boolean(data?.autoDisableRecommended),
+        error: isAuthBlockedForumWithoutBridge
+          ? 'Sifreli/korumali forum kaynagi (PC Chrome Eklentisi v6 uzerinden oturumunuzla taranir).'
+          : data?.error || 'Kaynak taranamadi.',
       };
     }
 
     const label = data.sourceLabel || rawTarget;
-    const servers: IptvServerEntry[] = [];
+    const servers = convertBridgeListsToServerEntries(
+      data.xtreamServers,
+      data.m3uPlaylists,
+      label,
+    );
 
-    for (const x of data.xtreamServers ?? []) {
-      servers.push({
-        id: crypto.randomUUID(),
-        kind: 'xtream',
-        name: x.name,
-        host: x.host,
-        username: x.username,
-        password: x.password,
-        sourceLabel: label,
-        addedAt: Date.now(),
-      });
-    }
-
-    for (const m of data.m3uPlaylists ?? []) {
-      servers.push({
-        id: crypto.randomUUID(),
-        kind: 'm3u',
-        name: m.name,
-        m3uUrl: m.m3uUrl,
-        sourceLabel: label,
-        addedAt: Date.now(),
-      });
+    // Forum kategori sayfasinda bulut 0 sonuc bulduysa (hesaplar alt konulardaysa) ve eklenti hazirsa 2-katmanli gez!
+    if (servers.length === 0 && isForumOrCustomWeb && bridgeReady) {
+      const deepBridge = await scrapeUrlViaChromeForumBridge(cleanTarget, maxAgeDays, true);
+      if (deepBridge.ok && deepBridge.servers.length > 0) {
+        return {
+          ok: true,
+          sourceLabel: deepBridge.sourceLabel,
+          servers: deepBridge.servers,
+          latestPostAtMs: deepBridge.latestPostAtMs,
+          viaChromeBridge: true,
+          crawledThreadCount: deepBridge.crawledThreadCount,
+        };
+      }
     }
 
     return {
@@ -1264,6 +1718,19 @@ export async function scrapeIptvHunterSource(
       mentionedHandles: Array.isArray(data.mentionedHandles) ? data.mentionedHandles : [],
     };
   } catch (err) {
+    if (bridgeReady) {
+      const emergencyBridge = await scrapeUrlViaChromeForumBridge(cleanTarget, maxAgeDays, true);
+      if (emergencyBridge.ok) {
+        return {
+          ok: true,
+          sourceLabel: emergencyBridge.sourceLabel,
+          servers: emergencyBridge.servers,
+          latestPostAtMs: emergencyBridge.latestPostAtMs,
+          viaChromeBridge: true,
+          crawledThreadCount: emergencyBridge.crawledThreadCount,
+        };
+      }
+    }
     return {
       ok: false,
       sourceLabel: rawTarget,
