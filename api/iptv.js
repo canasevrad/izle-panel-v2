@@ -16,6 +16,8 @@
  * 6. ?action=fetch_m3u&url=... -> Standart .m3u / .m3u8 listesini güvenli boyut sınırıyla (4.5 MB) çeker.
  */
 
+import crypto from 'node:crypto';
+
 export const config = {
   maxDuration: 60,
 };
@@ -299,10 +301,10 @@ function parseTelegramPublicChannelHtml(rawHtml, sourceLabel, maxAgeDays = 14) {
 
   const xtreamMap = new Map();
   const m3uMap = new Map();
+  const portalMap = new Map();
   const mentionedHandles = new Set();
 
   for (const fb of freshBlocks) {
-    // Mesaj icinde gecen diger @telegram veya t.me/kanal referanslarini kesif havuzu icin topla
     for (const hm of fb.blockHtml.matchAll(/(?:t\.me\/(?:s\/)?|@)([a-zA-Z][a-zA-Z0-9_]{4,31})\b/gi)) {
       const h = hm[1].toLowerCase();
       if (
@@ -335,6 +337,16 @@ function parseTelegramPublicChannelHtml(rawHtml, sourceLabel, maxAgeDays = 14) {
         m3uMap.set(m.m3uUrl, m);
       }
     }
+    for (const p of part.portalServers || []) {
+      const pk = p.portalUrl.toLowerCase();
+      const prevP = portalMap.get(pk);
+      if (prevP) {
+        const mergedMacs = Array.from(new Set([...prevP.macs, ...p.macs])).slice(0, 40);
+        portalMap.set(pk, { ...prevP, macs: mergedMacs });
+      } else if (portalMap.size < 25) {
+        portalMap.set(pk, p);
+      }
+    }
   }
 
   return {
@@ -347,6 +359,7 @@ function parseTelegramPublicChannelHtml(rawHtml, sourceLabel, maxAgeDays = 14) {
     mentionedHandles: Array.from(mentionedHandles).slice(0, 15),
     xtreamServers: Array.from(xtreamMap.values()),
     m3uPlaylists: Array.from(m3uMap.values()),
+    portalServers: Array.from(portalMap.values()),
   };
 }
 
@@ -745,9 +758,108 @@ function extractAccountsAndPlaylistsFromText(rawContent, sourceLabel = '') {
     }
   }
 
+  // 3. Portal Adresi (/c/, /stalker_portal/c/, portal.php) + Coklu Cihaz Kimligi (MAC) Havuz Avcisi
+  const portalMap = new Map();
+  let activePortalUrl = '';
+  let linesSincePortal = 0;
+
+  const normalizePortalEntryUrl = (rawU) => {
+    const cleaned = cleanCredentialToken(rawU);
+    if (!cleaned) return '';
+    const withProto = /^https?:\/\//i.test(cleaned) ? cleaned : `http://${cleaned}`;
+    try {
+      const p = new URL(withProto);
+      if (p.protocol !== 'http:' && p.protocol !== 'https:') return '';
+      if (isPrivateHostname(p.hostname)) return '';
+      const hLow = p.hostname.toLowerCase();
+      if (
+        hLow.includes('t.me') ||
+        hLow.includes('telegram.') ||
+        hLow.includes('youtube.com') ||
+        hLow.includes('pastebin.com') ||
+        hLow.includes('rentry.')
+      ) {
+        return '';
+      }
+      if (/get\.php|plus\.php|\.(?:m3u|m3u8|ts|mp4|mkv)$/i.test(p.pathname)) {
+        return '';
+      }
+      let normPath = p.pathname || '/c/';
+      if (normPath === '/' || normPath === '') {
+        normPath = '/c/';
+      } else if (/\/c$/i.test(normPath)) {
+        normPath = `${normPath}/`;
+      }
+      return `${p.protocol}//${p.host}${normPath}`;
+    } catch {
+      return '';
+    }
+  };
+
+  const addPortalMac = (pUrl, rawMac) => {
+    const hex = String(rawMac || '')
+      .toUpperCase()
+      .replace(/[^0-9A-F]/g, '');
+    if (hex.length !== 12) return;
+    const formattedMac = hex.match(/.{1,2}/g).join(':');
+    const key = pUrl.toLowerCase();
+    const existing = portalMap.get(key);
+    if (existing) {
+      if (!existing.macs.includes(formattedMac) && existing.macs.length < 40) {
+        existing.macs.push(formattedMac);
+      }
+    } else if (portalMap.size < 25) {
+      const hostLabel = pUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      portalMap.set(key, {
+        kind: 'portal',
+        name: sourceLabel ? `${hostLabel} (${sourceLabel})` : hostLabel,
+        portalUrl: pUrl,
+        macs: [formattedMac],
+        sourceLabel,
+      });
+    }
+  };
+
+  const macRegexGlobal = /\b([0-9A-Fa-f]{2}(?:[:\-][0-9A-Fa-f]{2}){5})\b/g;
+  const portalUrlHintRe =
+    /https?:\/\/[a-zA-Z0-9.-]+(?::\d{2,5})?(?:\/(?:stalker_portal\/c|c|portal\.php|server\/load\.php|stalker_portal)[^\s"'<>]*)?\/?/i;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const urlM = line.match(portalUrlHintRe);
+    const hasPortalKeyword =
+      /\b(?:portal|stalker|ministra|mag|stb)\b/i.test(line) ||
+      /\/(?:c|stalker_portal|portal\.php)\b/i.test(line);
+
+    if (urlM && (hasPortalKeyword || !line.match(userLineRe))) {
+      const candidateP = normalizePortalEntryUrl(urlM[0]);
+      if (candidateP) {
+        activePortalUrl = candidateP;
+        linesSincePortal = 0;
+      }
+    }
+
+    const macMatches = Array.from(line.matchAll(macRegexGlobal));
+    if (macMatches.length > 0 && activePortalUrl) {
+      for (const mm of macMatches) {
+        addPortalMac(activePortalUrl, mm[1]);
+      }
+      linesSincePortal = 0;
+      continue;
+    }
+
+    if (activePortalUrl) {
+      linesSincePortal += 1;
+      if (linesSincePortal > 35) {
+        activePortalUrl = '';
+      }
+    }
+  }
+
   return {
     xtreamServers: Array.from(xtreamMap.values()).slice(0, 60),
     m3uPlaylists: Array.from(m3uMap.values()).slice(0, 30),
+    portalServers: Array.from(portalMap.values()),
   };
 }
 
@@ -1599,6 +1711,413 @@ async function getOrFetchXtreamKindBundle(cleanHost, username, password, kind) {
   return entry;
 }
 
+
+// -------------------------------------------------------------------------
+// Standart STB / Ministra Portal JSON-RPC Katalog, Arama & Canlilik Motoru
+// -------------------------------------------------------------------------
+const STB_PORTAL_UA =
+  'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3';
+
+const portalApiEndpointCache = new Map();
+const portalAuthTokenCache = new Map();
+
+function toB64UrlNode(input) {
+  return Buffer.from(String(input || ''), 'utf-8')
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function normalizeMacIptvNode(rawMac) {
+  const hex = String(rawMac || '')
+    .toUpperCase()
+    .replace(/[^0-9A-F]/g, '');
+  if (hex.length !== 12) return '';
+  return hex.match(/.{1,2}/g).join(':');
+}
+
+function parseMacListIptvNode(rawMacs) {
+  const tokens = String(rawMacs || '').split(/[\s,|;]+/);
+  const list = [];
+  const seen = new Set();
+  for (const tok of tokens) {
+    const m = normalizeMacIptvNode(tok);
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      list.push(m);
+    }
+    if (list.length >= 35) break;
+  }
+  return list;
+}
+
+function derivePortalDeviceIds(mac) {
+  const sn = crypto
+    .createHash('sha256')
+    .update(`stb-sn:${mac}`)
+    .digest('hex')
+    .toUpperCase()
+    .slice(0, 13);
+  const deviceId = crypto
+    .createHash('sha256')
+    .update(`stb-dev:${mac}`)
+    .digest('hex')
+    .toUpperCase()
+    .slice(0, 64);
+  return { sn, deviceId };
+}
+
+function resolvePortalEndpointsIptvNode(rawPortalUrl) {
+  let clean = String(rawPortalUrl || '').trim();
+  if (!clean) return null;
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `http://${clean}`;
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (isPrivateHostname(parsed.hostname)) return null;
+
+  const origin = parsed.origin;
+  const path = parsed.pathname || '/';
+  let refererDir = `${origin}/c/`;
+  const candidates = [];
+  const addCand = (u) => {
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
+
+  if (/\/(?:portal|load)\.php$/i.test(path)) {
+    const dir = path.replace(/\/[^/]+$/, '/');
+    refererDir = dir.includes('/server/')
+      ? `${origin}${dir.replace(/\/server\/$/i, '/c/')}`
+      : `${origin}/c/`;
+    addCand(`${origin}${path}`);
+  }
+
+  if (/\/stalker_portal(?:\/c)?\/?$/i.test(path) || /\/stalker_portal\//i.test(path)) {
+    refererDir = `${origin}/stalker_portal/c/`;
+    addCand(`${origin}/stalker_portal/server/load.php`);
+    addCand(`${origin}/stalker_portal/portal.php`);
+  }
+
+  const trimmedPath = path.replace(/\/+$/, '');
+  if (trimmedPath && trimmedPath !== '/c' && !/\.php$/i.test(trimmedPath)) {
+    const subBase = `${origin}${trimmedPath}`;
+    if (trimmedPath.toLowerCase().endsWith('/c')) {
+      const parentBase = subBase.slice(0, -2);
+      refererDir = `${subBase}/`;
+      addCand(`${parentBase}/server/load.php`);
+      addCand(`${parentBase}/portal.php`);
+      addCand(`${subBase}/portal.php`);
+    } else {
+      refererDir = `${subBase}/c/`;
+      addCand(`${subBase}/server/load.php`);
+      addCand(`${subBase}/portal.php`);
+    }
+  }
+
+  addCand(`${origin}/portal.php`);
+  addCand(`${origin}/server/load.php`);
+  addCand(`${origin}/stalker_portal/server/load.php`);
+  addCand(`${origin}/c/portal.php`);
+
+  const cachedEp = portalApiEndpointCache.get(origin);
+  if (cachedEp) {
+    const rest = candidates.filter((x) => x !== cachedEp);
+    rest.unshift(cachedEp);
+    return { origin, canonicalPortalUrl: refererDir, refererDir, candidates: rest };
+  }
+
+  return { origin, canonicalPortalUrl: refererDir, refererDir, candidates };
+}
+
+async function callPortalRpcNode(apiEndpoint, refererDir, mac, token, params, timeoutMs = 5200) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null) {
+      qs.set(k, String(v));
+    }
+  }
+  if (!qs.has('JsHttpRequest')) {
+    qs.set('JsHttpRequest', '1-xml');
+  }
+
+  const sep = apiEndpoint.includes('?') ? '&' : '?';
+  const url = `${apiEndpoint}${sep}${qs.toString()}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const headers = {
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    'User-Agent': STB_PORTAL_UA,
+    'X-User-Agent': 'Model: MAG250; Link: WiFi',
+    Referer: refererDir,
+    Cookie: `mac=${mac}; stb_lang=en; timezone=Europe/Istanbul`,
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      redirect: 'follow',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith('<')) {
+      return { ok: false, status: 502, data: null };
+    }
+    return { ok: true, status: 200, data: JSON.parse(text.trim()) };
+  } catch {
+    return { ok: false, status: 504, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function parsePortalExpiryTextToMs(rawText) {
+  const s = String(rawText || '').trim();
+  if (!s) return null;
+  if (/unlimited|suresiz|never/i.test(s)) return null;
+
+  // Unix timestamp kontrolu
+  if (/^\d{9,13}$/.test(s)) {
+    const num = Number.parseInt(s, 10);
+    return num < 10000000000 ? num * 1000 : num;
+  }
+
+  // "2027-04-18 14:22:00" veya "April 18, 2027, 2:22 pm" veya metin icindeki tarih
+  const isoMatch = s.match(/\b(202\d-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\b/);
+  if (isoMatch) {
+    const ms = Date.parse(isoMatch[1].replace(' ', 'T'));
+    if (Number.isFinite(ms)) return ms;
+  }
+
+  const dotMatch = s.match(/\b(\d{1,2})\.(\d{1,2})\.(202\d)\b/);
+  if (dotMatch) {
+    const d = Number.parseInt(dotMatch[1], 10);
+    const m = Number.parseInt(dotMatch[2], 10) - 1;
+    const y = Number.parseInt(dotMatch[3], 10);
+    return Date.UTC(y, m, d, 23, 59, 59);
+  }
+
+  const engMatch = s.match(
+    /\b([A-Za-z]+\s+\d{1,2},?\s+202\d|\d{1,2}\s+[A-Za-z]+\s+202\d)\b/,
+  );
+  if (engMatch) {
+    const ms = Date.parse(engMatch[1]);
+    if (Number.isFinite(ms)) return ms;
+  }
+
+  const direct = Date.parse(s);
+  if (Number.isFinite(direct) && direct > 1577836800000) {
+    return direct;
+  }
+  return null;
+}
+
+async function authenticateSinglePortalMac(epInfo, mac, skipCache = false) {
+  const cacheKey = `${epInfo.origin}|${mac}`;
+  if (!skipCache) {
+    const cached = portalAuthTokenCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+  }
+
+  const dev = derivePortalDeviceIds(mac);
+
+  for (const apiEndpoint of epInfo.candidates) {
+    const hs = await callPortalRpcNode(
+      apiEndpoint,
+      epInfo.refererDir,
+      mac,
+      '',
+      { type: 'stb', action: 'handshake', token: '', prehash: '0' },
+      4500,
+    );
+    const token = String(hs.data?.js?.token || '').trim();
+    if (!hs.ok || !token) continue;
+
+    portalApiEndpointCache.set(epInfo.origin, apiEndpoint);
+    const random = String(hs.data?.js?.random || '').trim();
+
+    const [profRes, infoRes] = await Promise.all([
+      callPortalRpcNode(
+        apiEndpoint,
+        epInfo.refererDir,
+        mac,
+        token,
+        {
+          type: 'stb',
+          action: 'get_profile',
+          hd: '1',
+          num_banks: '2',
+          stb_type: 'MAG250',
+          image_version: '218',
+          device_id: dev.deviceId,
+          device_id2: dev.deviceId,
+          signature: '',
+          sn: dev.sn,
+          auth_second_step: '0',
+          not_valid_token: '0',
+          ...(random
+            ? {
+                metrics: JSON.stringify({
+                  mac,
+                  sn: dev.sn,
+                  type: 'STB',
+                  model: 'MAG250',
+                  uid: '',
+                  random,
+                }),
+              }
+            : {}),
+        },
+        4500,
+      ),
+      callPortalRpcNode(
+        apiEndpoint,
+        epInfo.refererDir,
+        mac,
+        token,
+        { type: 'account_info', action: 'get_main_info' },
+        4200,
+      ),
+    ]);
+
+    const profJs = profRes.data?.js;
+    const infoJs = infoRes.data?.js;
+
+    // Bazi portallar gecersiz/engelli MAC icin get_profile icinde status != 0 veya blocked == '1' dondurur
+    const isBlocked =
+      (profJs &&
+        typeof profJs === 'object' &&
+        (String(profJs.blocked || '') === '1' ||
+          (profJs.status !== undefined &&
+            Number(profJs.status) !== 0 &&
+            String(profJs.msg || '').toLowerCase().includes('block')))) ||
+      false;
+
+    if (isBlocked) {
+      return null;
+    }
+
+    // En az 1 canli kategori veya hesap bilgisi donuyor mu kontrol et (bos/tanimsiz MAC'leri elemek icin)
+    const genresCheck = await callPortalRpcNode(
+      apiEndpoint,
+      epInfo.refererDir,
+      mac,
+      token,
+      { type: 'itv', action: 'get_genres' },
+      4200,
+    );
+
+    const genresArr = Array.isArray(genresCheck.data?.js) ? genresCheck.data.js : null;
+    const hasValidAccount =
+      (genresArr && genresArr.length > 0) ||
+      Boolean(infoJs?.phone || infoJs?.mac || profJs?.id);
+
+    if (!hasValidAccount) {
+      return null;
+    }
+
+    const expAtMs =
+      parsePortalExpiryTextToMs(infoJs?.phone) ||
+      parsePortalExpiryTextToMs(infoJs?.end_date) ||
+      parsePortalExpiryTextToMs(profJs?.expire_billing_date) ||
+      null;
+
+    if (expAtMs !== null && expAtMs < Date.now()) {
+      return { expired: true, expAtMs };
+    }
+
+    const session = {
+      ok: true,
+      expired: false,
+      apiEndpoint,
+      refererDir: epInfo.refererDir,
+      canonicalPortalUrl: epInfo.canonicalPortalUrl,
+      mac,
+      token,
+      expAtMs,
+      genres: genresArr || [],
+      expiresAt: Date.now() + 210 * 1000,
+    };
+
+    if (portalAuthTokenCache.size > 200) {
+      const oldest = portalAuthTokenCache.keys().next().value;
+      if (oldest) portalAuthTokenCache.delete(oldest);
+    }
+    portalAuthTokenCache.set(cacheKey, session);
+    return session;
+  }
+
+  return null;
+}
+
+async function getFirstActivePortalSession(rawPortalUrl, macList) {
+  const epInfo = resolvePortalEndpointsIptvNode(rawPortalUrl);
+  if (!epInfo || macList.length === 0) return null;
+
+  for (let i = 0; i < Math.min(macList.length, 6); i += 1) {
+    const sess = await authenticateSinglePortalMac(epInfo, macList[i], false);
+    if (sess && sess.ok) return sess;
+  }
+  return null;
+}
+
+function cleanPortalCreatedUrl(rawCmd) {
+  let text = String(rawCmd || '').trim();
+  if (!text) return '';
+  text = text.replace(/^(?:ffmpeg|ffrt\d*|auto|solution)\s+/i, '').trim();
+  const sp = text.indexOf(' ');
+  if (sp > 0 && /^https?:\/\//i.test(text)) {
+    text = text.slice(0, sp).trim();
+  }
+  return text;
+}
+
+function buildPortalTunnelUrlsForItem({
+  canonicalPortalUrl,
+  macList,
+  kind,
+  rawCmd,
+  episodeNum = '',
+}) {
+  const pB64 = toB64UrlNode(canonicalPortalUrl);
+  const mB64 = toB64UrlNode(macList.slice(0, 8).join(','));
+  const cB64 = toB64UrlNode(rawCmd);
+  const epPart = episodeNum ? `&ep=${encodeURIComponent(String(episodeNum))}` : '';
+
+  if (kind === 'vod') {
+    return {
+      streamUrl: `/api/stream?mode=portal&ext=mp4&kind=vod&p=${pB64}&m=${mB64}&cmd=${cB64}${epPart}`,
+    };
+  }
+
+  return {
+    streamUrl: `/api/stream?mode=portal&fmt=ts&ext=ts&kind=itv&p=${pB64}&m=${mB64}&cmd=${cB64}`,
+    fallbackTsUrl: `/api/stream?mode=portal&fmt=m3u8&type=m3u8&kind=itv&p=${pB64}&m=${mB64}&cmd=${cB64}`,
+  };
+}
+
+function resolvePortalPosterUrl(rawLogo, portalOrigin) {
+  const s = String(rawLogo || '').trim();
+  if (!s) return '';
+  if (/^https?:\/\//i.test(s)) return s;
+  if (s.startsWith('/')) return `${portalOrigin}${s}`;
+  return `${portalOrigin}/${s}`;
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -1667,6 +2186,7 @@ export default async function handler(req, res) {
         mentionedHandles: tgParsed.mentionedHandles,
         xtreamServers: tgParsed.xtreamServers,
         m3uPlaylists: tgParsed.m3uPlaylists,
+        portalServers: tgParsed.portalServers || [],
       });
     }
 
@@ -1716,6 +2236,7 @@ export default async function handler(req, res) {
       latestPostAtMs: webFreshCheck.latestPostAtMs,
       xtreamServers: extracted.xtreamServers,
       m3uPlaylists: extracted.m3uPlaylists,
+      portalServers: extracted.portalServers || [],
     });
   }
 
@@ -1774,7 +2295,9 @@ export default async function handler(req, res) {
           if (!f.ok || !f.text) return;
           const parsed = parseTelegramPublicChannelHtml(f.text, `@${handle}`, maxAgeDays);
           const count =
-            (parsed.xtreamServers?.length || 0) + (parsed.m3uPlaylists?.length || 0);
+            (parsed.xtreamServers?.length || 0) +
+            (parsed.m3uPlaylists?.length || 0) +
+            (parsed.portalServers?.length || 0);
           if (parsed.ok && count > 0) {
             verifiedSources.push({
               rawTarget: `@${handle}`,
@@ -1798,7 +2321,8 @@ export default async function handler(req, res) {
         const stale = checkWebPageStaleness(f.text, maxAgeDays);
         if (stale.isStale) return;
         const ext = extractAccountsAndPlaylistsFromText(f.text, norm.sourceLabel);
-        const count = ext.xtreamServers.length + ext.m3uPlaylists.length;
+        const count =
+          ext.xtreamServers.length + ext.m3uPlaylists.length + (ext.portalServers?.length || 0);
         if (count > 0) {
           verifiedSources.push({
             rawTarget: wUrl,
@@ -2385,6 +2909,734 @@ export default async function handler(req, res) {
       ok: true,
       truncated: fetched.truncated,
       content: fetched.text,
+    });
+  }
+
+  // 7. Standart STB / Ministra Portal Canlilik, Coklu Cihaz Profili Havuzu & Yayin Dogrulamasi
+  if (action === 'check_portal') {
+    const rawPortal = firstParam(req.query?.portal) || firstParam(req.query?.host);
+    const rawMacs = firstParam(req.query?.macs) || firstParam(req.query?.mac);
+    const shouldProbe = firstParam(req.query?.probe) === '1';
+
+    const epInfo = resolvePortalEndpointsIptvNode(rawPortal);
+    const macList = parseMacListIptvNode(rawMacs);
+
+    if (!epInfo || macList.length === 0) {
+      return res.status(200).json({
+        ok: true,
+        reachable: false,
+        active: false,
+        status: 'Invalid',
+        workingMacs: [],
+        totalMacs: macList.length,
+        error: 'Gecerli portal adresi ve en az 1 cihaz kimligi (MAC) gerekli.',
+      });
+    }
+
+    const workingSessions = [];
+    let latestExpAtMs = null;
+    let sawExpiredOnly = false;
+
+    // En fazla 12 profili 3'erli gruplar halinde hizli dogrula; 6 aktif profil bulundugunda erken bitir
+    const toTest = macList.slice(0, 12);
+    const untestedTail = macList.slice(12);
+    const BATCH = 3;
+
+    for (let i = 0; i < toTest.length; i += BATCH) {
+      const slice = toTest.slice(i, i + BATCH);
+      const batchOut = await Promise.all(
+        slice.map((m) => authenticateSinglePortalMac(epInfo, m, false)),
+      );
+      for (const r of batchOut) {
+        if (r && r.ok) {
+          workingSessions.push(r);
+          if (r.expAtMs && (!latestExpAtMs || r.expAtMs > latestExpAtMs)) {
+            latestExpAtMs = r.expAtMs;
+          }
+        } else if (r && r.expired) {
+          sawExpiredOnly = true;
+        }
+      }
+      if (workingSessions.length >= 6) {
+        break;
+      }
+    }
+
+    if (workingSessions.length === 0) {
+      return res.status(200).json({
+        ok: true,
+        reachable: sawExpiredOnly,
+        active: false,
+        status: sawExpiredOnly ? 'Expired' : 'Offline',
+        workingMacs: [],
+        totalMacs: macList.length,
+        activeCons: 0,
+        maxCons: macList.length,
+        expAtMs: null,
+      });
+    }
+
+    const verifiedMacs = workingSessions.map((s) => s.mac);
+    // Test edilmemis kuyruk profilleri varsa en sona yedek olarak ekle
+    const orderedMacPool = Array.from(new Set([...verifiedMacs, ...untestedTail]));
+
+    let probeSummary = null;
+    if (shouldProbe) {
+      const primarySess = workingSessions[0];
+      const [liveListRes, vodListRes] = await Promise.all([
+        callPortalRpcNode(
+          primarySess.apiEndpoint,
+          primarySess.refererDir,
+          primarySess.mac,
+          primarySess.token,
+          { type: 'itv', action: 'get_ordered_list', genre: '*', p: '1', sortby: 'number' },
+          4500,
+        ),
+        callPortalRpcNode(
+          primarySess.apiEndpoint,
+          primarySess.refererDir,
+          primarySess.mac,
+          primarySess.token,
+          { type: 'vod', action: 'get_ordered_list', category: '*', p: '1', sortby: 'added' },
+          4500,
+        ),
+      ]);
+
+      const rawLiveData = Array.isArray(liveListRes.data?.js?.data)
+        ? liveListRes.data.js.data.filter(
+            (item) => item?.cmd && !isFakeSeparatorOrBannerTitle(item?.name),
+          )
+        : [];
+      const rawVodData = Array.isArray(vodListRes.data?.js?.data)
+        ? vodListRes.data.js.data.filter(
+            (item) =>
+              item?.cmd &&
+              String(item?.is_series || '0') !== '1' &&
+              !isFakeSeparatorOrBannerTitle(item?.name),
+          )
+        : [];
+
+      const pickedLives = pickDispersedItems(rawLiveData, 4);
+      const pickedVods = pickDispersedItems(rawVodData, 4);
+
+      const liveCandidates = [];
+      for (const lv of pickedLives) {
+        const cr = await callPortalRpcNode(
+          primarySess.apiEndpoint,
+          primarySess.refererDir,
+          primarySess.mac,
+          primarySess.token,
+          { type: 'itv', action: 'create_link', cmd: lv.cmd },
+          3600,
+        );
+        const link = cleanPortalCreatedUrl(cr.data?.js?.cmd || cr.data?.js?.url || lv.cmd);
+        if (link && /^https?:\/\//i.test(link) && !isPrivateHostname(new URL(link).hostname)) {
+          const isHls = /\.m3u8(\?|$)/i.test(link) || /extension=m3u8/i.test(link);
+          liveCandidates.push({
+            name: String(lv.name || 'Portal Canli').trim(),
+            ...(isHls ? { m3u8Url: link } : { tsUrl: link }),
+          });
+        }
+        if (liveCandidates.length >= 3) break;
+      }
+
+      const vodCandidates = [];
+      for (const vd of pickedVods) {
+        const cr = await callPortalRpcNode(
+          primarySess.apiEndpoint,
+          primarySess.refererDir,
+          primarySess.mac,
+          primarySess.token,
+          { type: 'vod', action: 'create_link', cmd: vd.cmd },
+          3600,
+        );
+        const link = cleanPortalCreatedUrl(cr.data?.js?.cmd || cr.data?.js?.url || vd.cmd);
+        if (link && /^https?:\/\//i.test(link) && !isPrivateHostname(new URL(link).hostname)) {
+          vodCandidates.push({
+            name: String(vd.name || 'Portal VOD').trim(),
+            vodUrl: link,
+          });
+        }
+        if (vodCandidates.length >= 3) break;
+      }
+
+      probeSummary = await runSequentialMultiCandidateProbe(
+        liveCandidates,
+        vodCandidates,
+        7800,
+      );
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      reachable: true,
+      active: true,
+      status: 'Active',
+      canonicalPortalUrl: epInfo.canonicalPortalUrl,
+      workingMacs: orderedMacPool,
+      verifiedMacCount: verifiedMacs.length,
+      totalMacs: macList.length,
+      activeCons: 0,
+      maxCons: Math.max(1, verifiedMacs.length),
+      expAtMs: latestExpAtMs,
+      ...(probeSummary || {}),
+    });
+  }
+
+  // 8. STB Portal Klasor / Kategori Listesi (live | vod | series)
+  if (action === 'portal_categories') {
+    const rawPortal = firstParam(req.query?.portal);
+    const macList = parseMacListIptvNode(firstParam(req.query?.macs));
+    const kind = firstParam(req.query?.kind).toLowerCase() || 'vod';
+
+    const sess = await getFirstActivePortalSession(rawPortal, macList);
+    if (!sess) {
+      return res.status(200).json({
+        ok: false,
+        error: 'Portal oturumu acilamadi (aktif profil bulunamadi).',
+        categories: [],
+      });
+    }
+
+    let rawCats = [];
+    if (kind === 'live') {
+      if (Array.isArray(sess.genres) && sess.genres.length > 0) {
+        rawCats = sess.genres;
+      } else {
+        const gRes = await callPortalRpcNode(
+          sess.apiEndpoint,
+          sess.refererDir,
+          sess.mac,
+          sess.token,
+          { type: 'itv', action: 'get_genres' },
+          5500,
+        );
+        rawCats = Array.isArray(gRes.data?.js) ? gRes.data.js : [];
+      }
+    } else if (kind === 'series') {
+      const sRes = await callPortalRpcNode(
+        sess.apiEndpoint,
+        sess.refererDir,
+        sess.mac,
+        sess.token,
+        { type: 'series', action: 'get_categories' },
+        5500,
+      );
+      rawCats = Array.isArray(sRes.data?.js) ? sRes.data.js : [];
+      if (rawCats.length === 0) {
+        const vRes = await callPortalRpcNode(
+          sess.apiEndpoint,
+          sess.refererDir,
+          sess.mac,
+          sess.token,
+          { type: 'vod', action: 'get_categories' },
+          5500,
+        );
+        rawCats = Array.isArray(vRes.data?.js) ? vRes.data.js : [];
+      }
+    } else {
+      const vRes = await callPortalRpcNode(
+        sess.apiEndpoint,
+        sess.refererDir,
+        sess.mac,
+        sess.token,
+        { type: 'vod', action: 'get_categories' },
+        5500,
+      );
+      rawCats = Array.isArray(vRes.data?.js) ? vRes.data.js : [];
+    }
+
+    const categories = rawCats
+      .map((c) => ({
+        id: String(c?.id ?? '').trim(),
+        name: String(c?.title ?? c?.name ?? '').trim(),
+      }))
+      .filter((c) => Boolean(c.id && c.name && c.id !== '*' && c.name.toLowerCase() !== 'all'));
+
+    if (categories.length === 0) {
+      categories.push({ id: '*', name: 'Tum Icerikler' });
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({ ok: true, categories });
+  }
+
+  // 9. STB Portal Klasor Icerikleri (live | vod | series • Hizli Coklu Sayfa Cekimi)
+  if (action === 'portal_items') {
+    const rawPortal = firstParam(req.query?.portal);
+    const macList = parseMacListIptvNode(firstParam(req.query?.macs));
+    const kind = firstParam(req.query?.kind).toLowerCase() || 'vod';
+    const categoryId = firstParam(req.query?.categoryId) || '*';
+
+    const sess = await getFirstActivePortalSession(rawPortal, macList);
+    if (!sess) {
+      return res.status(200).json({
+        ok: false,
+        error: 'Portal oturumu acilamadi.',
+        items: [],
+      });
+    }
+
+    const portalOrigin = new URL(sess.canonicalPortalUrl).origin;
+    const activeMacsForStream = [sess.mac, ...macList.filter((m) => m !== sess.mac)].slice(0, 8);
+
+    const fetchPage = async (rpcType, pageNum) => {
+      const params =
+        rpcType === 'itv'
+          ? {
+              type: 'itv',
+              action: 'get_ordered_list',
+              genre: categoryId === 'all' ? '*' : categoryId,
+              force_ch_link_check: '0',
+              p: String(pageNum),
+              sortby: 'number',
+            }
+          : {
+              type: rpcType,
+              action: 'get_ordered_list',
+              category: categoryId === 'all' ? '*' : categoryId,
+              movie_id: '0',
+              season_id: '0',
+              episode_id: '0',
+              p: String(pageNum),
+              sortby: 'added',
+            };
+      return callPortalRpcNode(
+        sess.apiEndpoint,
+        sess.refererDir,
+        sess.mac,
+        sess.token,
+        params,
+        6200,
+      );
+    };
+
+    let targetRpcType = kind === 'live' ? 'itv' : kind === 'series' ? 'series' : 'vod';
+    let p1 = await fetchPage(targetRpcType, 1);
+    let p1Data = Array.isArray(p1.data?.js?.data) ? p1.data.js.data : [];
+
+    // Bazi portallarda diziler type=vod icinde is_series=1 olarak tutulur
+    if (kind === 'series' && p1Data.length === 0) {
+      targetRpcType = 'vod';
+      p1 = await fetchPage('vod', 1);
+      p1Data = Array.isArray(p1.data?.js?.data) ? p1.data.js.data : [];
+    }
+
+    const totalItems = Number(p1.data?.js?.total_items ?? p1Data.length);
+    const perPage = Math.max(1, Number(p1.data?.js?.max_page_items ?? (p1Data.length || 14)));
+    const totalPages = Math.ceil(totalItems / perPage);
+    const extraPagesToFetch = Math.min(5, Math.max(0, totalPages - 1));
+
+    let combinedRaw = [...p1Data];
+    if (extraPagesToFetch > 0) {
+      const extraPromises = [];
+      for (let pNum = 2; pNum <= 1 + extraPagesToFetch; pNum += 1) {
+        extraPromises.push(fetchPage(targetRpcType, pNum));
+      }
+      const extraResults = await Promise.all(extraPromises);
+      for (const er of extraResults) {
+        if (Array.isArray(er.data?.js?.data)) {
+          combinedRaw.push(...er.data.js.data);
+        }
+      }
+    }
+
+    const items = combinedRaw
+      .map((raw, idx) => {
+        const itemId = String(raw?.id ?? idx).trim();
+        const title = String(raw?.name || raw?.o_name || '').trim();
+        if (!title) return null;
+
+        const poster = resolvePortalPosterUrl(
+          raw?.screenshot_uri || raw?.logo || raw?.pic || '',
+          portalOrigin,
+        );
+        const rawCmd = String(raw?.cmd || '').trim();
+        const isSeriesFlag =
+          kind === 'series' ||
+          String(raw?.is_series || '0') === '1' ||
+          targetRpcType === 'series';
+
+        if (kind === 'series' && targetRpcType === 'vod' && String(raw?.is_series || '0') !== '1') {
+          return null;
+        }
+
+        if (isSeriesFlag && kind !== 'live') {
+          const encodedSeriesToken = toB64UrlNode(
+            JSON.stringify({
+              id: itemId,
+              rpcType: targetRpcType,
+              cmd: rawCmd,
+            }),
+          );
+          const ratingNum = Number.parseFloat(
+            String(raw?.rating_imdb || raw?.rating_kinopoisk || '0'),
+          );
+          return {
+            id: `pseries:${itemId}`,
+            seriesId: encodedSeriesToken,
+            kind: 'series',
+            name: title,
+            poster,
+            rating: ratingNum > 0 ? ratingNum.toFixed(1) : '',
+            year: String(raw?.year || '').slice(0, 4),
+            ext: 'series',
+            streamUrl: '',
+            plot: String(raw?.description || '').trim(),
+            genre: String(raw?.genres_str || '').trim(),
+          };
+        }
+
+        if (!rawCmd) return null;
+
+        if (kind === 'live') {
+          const urls = buildPortalTunnelUrlsForItem({
+            canonicalPortalUrl: sess.canonicalPortalUrl,
+            macList: activeMacsForStream,
+            kind: 'itv',
+            rawCmd,
+          });
+          return {
+            id: `plive:${itemId}`,
+            kind: 'live',
+            name: title,
+            poster,
+            rating: '',
+            year: '',
+            ext: 'ts',
+            streamUrl: urls.streamUrl,
+            fallbackTsUrl: urls.fallbackTsUrl,
+          };
+        }
+
+        const vodUrls = buildPortalTunnelUrlsForItem({
+          canonicalPortalUrl: sess.canonicalPortalUrl,
+          macList: activeMacsForStream,
+          kind: 'vod',
+          rawCmd,
+        });
+        const ratingNum = Number.parseFloat(
+          String(raw?.rating_imdb || raw?.rating_kinopoisk || '0'),
+        );
+        return {
+          id: `pvod:${itemId}`,
+          kind: 'vod',
+          name: title,
+          poster,
+          rating: ratingNum > 0 ? ratingNum.toFixed(1) : '',
+          year: String(raw?.year || '').slice(0, 4),
+          ext: 'mp4',
+          streamUrl: vodUrls.streamUrl,
+          plot: String(raw?.description || '').trim(),
+        };
+      })
+      .filter(Boolean);
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      totalAvailable: totalItems,
+      items,
+    });
+  }
+
+  // 10. STB Portal Dizi Sezon & Bolum Detayi
+  if (action === 'portal_series_info') {
+    const rawPortal = firstParam(req.query?.portal);
+    const macList = parseMacListIptvNode(firstParam(req.query?.macs));
+    const seriesToken = firstParam(req.query?.seriesId);
+
+    const sess = await getFirstActivePortalSession(rawPortal, macList);
+    if (!sess || !seriesToken) {
+      return res.status(200).json({
+        ok: false,
+        error: 'Portal oturumu veya dizi kimligi alinamadi.',
+        episodes: [],
+      });
+    }
+
+    let movieId = seriesToken;
+    let preferredRpcType = 'series';
+    let fallbackCmd = '';
+
+    try {
+      const padded = seriesToken.replace(/-/g, '+').replace(/_/g, '/');
+      const padLen = (4 - (padded.length % 4)) % 4;
+      const decoded = JSON.parse(
+        Buffer.from(padded + '='.repeat(padLen), 'base64').toString('utf-8'),
+      );
+      if (decoded && decoded.id) {
+        movieId = String(decoded.id);
+        preferredRpcType = decoded.rpcType === 'vod' ? 'vod' : 'series';
+        fallbackCmd = String(decoded.cmd || '');
+      }
+    } catch {
+      // Raw numeric seriesId
+    }
+
+    const activeMacsForStream = [sess.mac, ...macList.filter((m) => m !== sess.mac)].slice(0, 8);
+    const sRes = await callPortalRpcNode(
+      sess.apiEndpoint,
+      sess.refererDir,
+      sess.mac,
+      sess.token,
+      {
+        type: preferredRpcType,
+        action: 'get_ordered_list',
+        movie_id: movieId,
+        season_id: '0',
+        episode_id: '0',
+        p: '1',
+      },
+      6200,
+    );
+
+    const rows = Array.isArray(sRes.data?.js?.data) ? sRes.data.js.data : [];
+    const episodes = [];
+
+    for (const row of rows) {
+      const sNum =
+        Number.parseInt(
+          String(row?.season_number || (String(row?.name || '').match(/(\d+)/)?.[1] ?? '1')),
+          10,
+        ) || 1;
+      const rowCmd = String(row?.cmd || fallbackCmd || `/media/file_${row?.id}.mpg`).trim();
+      const epNumbers = Array.isArray(row?.series) ? row.series : [];
+
+      if (epNumbers.length > 0) {
+        for (const rawEp of epNumbers) {
+          const epNum = Number.parseInt(String(rawEp), 10) || 1;
+          const built = buildPortalTunnelUrlsForItem({
+            canonicalPortalUrl: sess.canonicalPortalUrl,
+            macList: activeMacsForStream,
+            kind: 'vod',
+            rawCmd: rowCmd,
+            episodeNum: epNum,
+          });
+          episodes.push({
+            id: `${row?.id || sNum}-${epNum}`,
+            season: sNum,
+            episode: epNum,
+            title: `${epNum}. Bolum`,
+            ext: 'mp4',
+            streamUrl: built.streamUrl,
+          });
+        }
+      } else if (rowCmd) {
+        const epNum = Number.parseInt(String(row?.episode_number || '1'), 10) || 1;
+        const built = buildPortalTunnelUrlsForItem({
+          canonicalPortalUrl: sess.canonicalPortalUrl,
+          macList: activeMacsForStream,
+          kind: 'vod',
+          rawCmd: rowCmd,
+        });
+        episodes.push({
+          id: `${row?.id || sNum}-${epNum}`,
+          season: sNum,
+          episode: epNum,
+          title: String(row?.name || `${epNum}. Bolum`).trim(),
+          ext: 'mp4',
+          streamUrl: built.streamUrl,
+        });
+      }
+    }
+
+    episodes.sort((a, b) => (a.season !== b.season ? a.season - b.season : a.episode - b.episode));
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      episodes,
+    });
+  }
+
+  // 11. STB Portal Sunucu Geneli Akilli Arama (Canli + VOD + Dizi • TR Oncelikli)
+  if (action === 'portal_search') {
+    const rawPortal = firstParam(req.query?.portal);
+    const macList = parseMacListIptvNode(firstParam(req.query?.macs));
+    const rawQuery = firstParam(req.query?.q);
+    const scope = firstParam(req.query?.scope).toLowerCase() || 'all';
+
+    const foldedQuery = foldTrSearchTextNode(rawQuery);
+    const clauses = buildSmartSearchClausesNode(rawQuery);
+    if (!foldedQuery || clauses.length === 0) {
+      return res.status(200).json({ ok: true, totalMatched: 0, items: [] });
+    }
+
+    const sess = await getFirstActivePortalSession(rawPortal, macList);
+    if (!sess) {
+      return res.status(200).json({
+        ok: false,
+        error: 'Portal oturumu acilamadi.',
+        items: [],
+      });
+    }
+
+    const portalOrigin = new URL(sess.canonicalPortalUrl).origin;
+    const activeMacsForStream = [sess.mac, ...macList.filter((m) => m !== sess.mac)].slice(0, 8);
+
+    // Eger kullanici LOTR gibi bir kisaltma arattiysa portalin kendi search parametresine tum karsiliklari sor
+    const searchTerms = [rawQuery.trim()];
+    for (const grp of SEARCH_ALIAS_GROUPS_NODE) {
+      const allForms = [...grp.shortTokens, ...grp.phrases];
+      if (allForms.includes(foldedQuery)) {
+        for (const ph of grp.phrases) {
+          if (!searchTerms.includes(ph)) searchTerms.push(ph);
+        }
+        break;
+      }
+    }
+
+    const rpcTypes =
+      scope === 'live'
+        ? ['itv']
+        : scope === 'vod'
+        ? ['vod']
+        : scope === 'series'
+        ? ['series', 'vod']
+        : ['itv', 'vod', 'series'];
+
+    const tasks = [];
+    for (const term of searchTerms.slice(0, 3)) {
+      for (const rt of rpcTypes) {
+        tasks.push(
+          callPortalRpcNode(
+            sess.apiEndpoint,
+            sess.refererDir,
+            sess.mac,
+            sess.token,
+            rt === 'itv'
+              ? { type: 'itv', action: 'get_ordered_list', genre: '*', search: term, p: '1' }
+              : { type: rt, action: 'get_ordered_list', category: '*', search: term, p: '1' },
+            5500,
+          ).then((r) => ({ rpcType: rt, data: Array.isArray(r.data?.js?.data) ? r.data.js.data : [] })),
+        );
+      }
+    }
+
+    const taskOutputs = await Promise.all(tasks);
+    const scoredMatches = [];
+    const seenIds = new Set();
+
+    for (const out of taskOutputs) {
+      for (const raw of out.data) {
+        const rawId = String(raw?.id ?? '').trim();
+        const title = String(raw?.name || raw?.o_name || '').trim();
+        if (!rawId || !title || isFakeSeparatorOrBannerTitle(title)) continue;
+
+        const uniqKey = `${out.rpcType}:${rawId}`;
+        if (seenIds.has(uniqKey)) continue;
+        seenIds.add(uniqKey);
+
+        const catName = String(raw?.genres_str || '').trim();
+        const matchScore = scoreSmartSearchMatchNode(title, catName, clauses, foldedQuery);
+        const effectiveScore = matchScore > 0 ? matchScore : 60;
+        const isTr = isTurkishStreamOrCategoryNode(title, catName);
+        const poster = resolvePortalPosterUrl(
+          raw?.screenshot_uri || raw?.logo || raw?.pic || '',
+          portalOrigin,
+        );
+        const rawCmd = String(raw?.cmd || '').trim();
+        const isSeriesItem =
+          out.rpcType === 'series' || String(raw?.is_series || '0') === '1';
+
+        if (scope === 'series' && !isSeriesItem) continue;
+        if (scope === 'vod' && isSeriesItem) continue;
+
+        if (out.rpcType === 'itv') {
+          if (!rawCmd) continue;
+          const urls = buildPortalTunnelUrlsForItem({
+            canonicalPortalUrl: sess.canonicalPortalUrl,
+            macList: activeMacsForStream,
+            kind: 'itv',
+            rawCmd,
+          });
+          scoredMatches.push({
+            isTr,
+            matchScore: effectiveScore,
+            item: {
+              id: `plive:${rawId}`,
+              kind: 'live',
+              name: title,
+              poster,
+              rating: '',
+              year: '',
+              ext: 'ts',
+              streamUrl: urls.streamUrl,
+              fallbackTsUrl: urls.fallbackTsUrl,
+              group: catName,
+            },
+          });
+        } else if (isSeriesItem) {
+          const encodedSeriesToken = toB64UrlNode(
+            JSON.stringify({
+              id: rawId,
+              rpcType: out.rpcType,
+              cmd: rawCmd,
+            }),
+          );
+          const ratingNum = Number.parseFloat(
+            String(raw?.rating_imdb || raw?.rating_kinopoisk || '0'),
+          );
+          scoredMatches.push({
+            isTr,
+            matchScore: effectiveScore,
+            item: {
+              id: `pseries:${rawId}`,
+              seriesId: encodedSeriesToken,
+              kind: 'series',
+              name: title,
+              poster,
+              rating: ratingNum > 0 ? ratingNum.toFixed(1) : '',
+              year: String(raw?.year || '').slice(0, 4),
+              ext: 'series',
+              streamUrl: '',
+              group: catName,
+              plot: String(raw?.description || '').trim(),
+              genre: catName,
+            },
+          });
+        } else if (rawCmd) {
+          const vodUrls = buildPortalTunnelUrlsForItem({
+            canonicalPortalUrl: sess.canonicalPortalUrl,
+            macList: activeMacsForStream,
+            kind: 'vod',
+            rawCmd,
+          });
+          const ratingNum = Number.parseFloat(
+            String(raw?.rating_imdb || raw?.rating_kinopoisk || '0'),
+          );
+          scoredMatches.push({
+            isTr,
+            matchScore: effectiveScore,
+            item: {
+              id: `pvod:${rawId}`,
+              kind: 'vod',
+              name: title,
+              poster,
+              rating: ratingNum > 0 ? ratingNum.toFixed(1) : '',
+              year: String(raw?.year || '').slice(0, 4),
+              ext: 'mp4',
+              streamUrl: vodUrls.streamUrl,
+              group: catName,
+            },
+          });
+        }
+      }
+    }
+
+    scoredMatches.sort((a, b) => {
+      const trDiff = (b.isTr ? 1 : 0) - (a.isTr ? 1 : 0);
+      if (trDiff !== 0) return trDiff;
+      return b.matchScore - a.matchScore;
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      totalMatched: scoredMatches.length,
+      items: scoredMatches.slice(0, 140).map((entry) => entry.item),
     });
   }
 

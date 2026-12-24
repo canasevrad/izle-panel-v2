@@ -80,6 +80,13 @@ export function isValidUrl(url: string): boolean {
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
+  if (trimmed.startsWith('/api/stream?')) {
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'https://localhost';
+    return `${origin}${trimmed}`;
+  }
   const directHuhu = parseHuhuPlayTarget(trimmed);
   if (directHuhu) return directHuhu.canonicalPlayUrl;
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
@@ -404,7 +411,7 @@ export function isStaticDirectMediaUrl(url: string): boolean {
   }
   if (/\/direct\.mp4(\?|$)/i.test(url)) return true;
   if (
-    /\/api\/stream\?[^#]*\bmode=seg\b/i.test(url) &&
+    /\/api\/stream\?[^#]*\bmode=(?:seg|portal)\b/i.test(url) &&
     /\bext=(mp4|mkv|m4v|mov|webm|avi)\b/i.test(url)
   ) {
     return true;
@@ -414,7 +421,12 @@ export function isStaticDirectMediaUrl(url: string): boolean {
 
 export function isHlsUrl(url: string): boolean {
   if (getUrlPathExtension(url) === 'm3u8') return true;
-  if (url.includes('/proxy.m3u8?') || url.includes('/m3u8?u=') || url.includes('mode=m3u8')) {
+  if (
+    url.includes('/proxy.m3u8?') ||
+    url.includes('/m3u8?u=') ||
+    url.includes('mode=m3u8') ||
+    (url.includes('mode=portal') && url.includes('type=m3u8'))
+  ) {
     return true;
   }
   try {

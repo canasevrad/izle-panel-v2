@@ -14,7 +14,13 @@ export function isIptvVirtualSourceId(sourceId: string): boolean {
   return sourceId.startsWith(IPTV_VIRTUAL_SOURCE_PREFIX);
 }
 
-export type IptvServerKind = 'xtream' | 'm3u' | 'local-m3u';
+export type IptvServerKind = 'xtream' | 'portal' | 'm3u' | 'local-m3u';
+
+export function isApiCatalogIptvServer(
+  server?: Pick<IptvServerEntry, 'kind'> | null,
+): boolean {
+  return Boolean(server && (server.kind === 'xtream' || server.kind === 'portal'));
+}
 
 export type IptvServerHealth = {
   checkedAt: number;
@@ -31,6 +37,10 @@ export type IptvServerHealth = {
   liveTestedCount?: number;
   vodTestedCount?: number;
   workingSampleName?: string;
+  verifiedMacCount?: number;
+  totalMacs?: number;
+  workingMacs?: string[];
+  canonicalPortalUrl?: string;
 };
 
 export type IptvServerEntry = {
@@ -40,6 +50,8 @@ export type IptvServerEntry = {
   host?: string;
   username?: string;
   password?: string;
+  portalUrl?: string;
+  macs?: string[];
   m3uUrl?: string;
   localM3uContent?: string;
   sourceLabel?: string;
@@ -393,11 +405,41 @@ export function sortIptvItemsWithTrPriority(
   return blocks.flatMap((b) => b.rows);
 }
 
+export function normalizeMacAddressClient(rawMac: string): string {
+  const hex = String(rawMac || '')
+    .toUpperCase()
+    .replace(/[^0-9A-F]/g, '');
+  if (hex.length !== 12) return '';
+  return (hex.match(/.{1,2}/g) || []).join(':');
+}
+
+export function normalizePortalUrlClient(rawInput: string): string {
+  let clean = String(rawInput || '').trim();
+  if (!clean) return '';
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `http://${clean}`;
+  }
+  try {
+    const p = new URL(clean);
+    if (p.protocol !== 'http:' && p.protocol !== 'https:') return '';
+    let path = p.pathname || '/c/';
+    if (path === '/' || path === '') {
+      path = '/c/';
+    } else if (/\/c$/i.test(path)) {
+      path = `${path}/`;
+    }
+    return `${p.protocol}//${p.host}${path}`;
+  } catch {
+    return '';
+  }
+}
+
 export function buildIptvServerKey(entry: {
   kind: IptvServerKind;
   host?: string;
   username?: string;
   password?: string;
+  portalUrl?: string;
   m3uUrl?: string;
   name?: string;
 }): string {
@@ -405,6 +447,10 @@ export function buildIptvServerKey(entry: {
     return `xtream:${entry.host.toLowerCase().replace(/\/+$/, '')}|${entry.username}|${
       entry.password
     }`;
+  }
+  if (entry.kind === 'portal' && entry.portalUrl) {
+    const normP = normalizePortalUrlClient(entry.portalUrl) || entry.portalUrl.trim();
+    return `portal:${normP.toLowerCase().replace(/\/+$/, '')}`;
   }
   if (entry.kind === 'm3u' && entry.m3uUrl) {
     return `m3u:${entry.m3uUrl.trim()}`;
@@ -417,6 +463,10 @@ export function buildXtreamM3uDownloadUrl(server: IptvServerEntry): string {
     return `${server.host.replace(/\/+$/, '')}/get.php?username=${encodeURIComponent(
       server.username,
     )}&password=${encodeURIComponent(server.password)}&type=m3u_plus&output=ts`;
+  }
+  if (server.kind === 'portal' && server.portalUrl) {
+    const macLines = (server.macs ?? []).join('\n');
+    return macLines ? `${server.portalUrl}\n${macLines}` : server.portalUrl;
   }
   return server.m3uUrl || '';
 }
@@ -496,6 +546,13 @@ export function getServerCapacityBadge(health?: IptvServerHealth): {
   if (health.status === 'M3U') {
     return { label: '🔗 Uzak M3U', tone: 'cyan' };
   }
+  if (typeof health.verifiedMacCount === 'number' && health.verifiedMacCount > 0) {
+    const total = Math.max(health.verifiedMacCount, health.totalMacs ?? health.verifiedMacCount);
+    return {
+      label: `🎹 ${health.verifiedMacCount}/${total} MAC Aktif`,
+      tone: 'emerald',
+    };
+  }
   const active = health.activeCons;
   const max = Math.max(1, health.maxCons);
   if (active === 0) {
@@ -527,6 +584,11 @@ export function sortIptvServersByQuality(list: IptvServerEntry[]): IptvServerEnt
       score += 3200;
     } else {
       score += 1000;
+    }
+
+    if (s.kind === 'portal') {
+      const macBonus = Math.min(20, s.health.verifiedMacCount ?? s.macs?.length ?? 1) * 25;
+      return score + macBonus;
     }
 
     const freeSlots = Math.max(1, s.health.maxCons) - s.health.activeCons;
@@ -832,9 +894,70 @@ export function parsePastedIptvInput(
     }
   }
 
+  // 3. STB Portal (/c/, /stalker_portal/c/, portal.php) + Coklu Cihaz Profili (MAC) Havuz Ayiklayici
+  const portalMap = new Map<string, { portalUrl: string; macs: string[] }>();
+  const macGlobalRe = /\b([0-9A-Fa-f]{2}(?:[:\-][0-9A-Fa-f]{2}){5})\b/g;
+  const portalUrlInLineRe =
+    /https?:\/\/[a-zA-Z0-9.-]+(?::\d{2,5})?(?:\/(?:stalker_portal\/c|c|portal\.php|server\/load\.php|stalker_portal)[^\s"'<>]*)?\/?/i;
+
+  let activePortal = '';
+  let linesSincePortal = 0;
+
+  for (const line of lines) {
+    const urlM = line.match(portalUrlInLineRe);
+    const hasPortalHint =
+      /\b(?:portal|stalker|ministra|mag|stb)\b/i.test(line) ||
+      /\/(?:c|stalker_portal|portal\.php)\b/i.test(line);
+
+    if (urlM && (hasPortalHint || !userRe.test(line))) {
+      const cleanedU = urlM[0].replace(/[),;'"\]>]+$/, '');
+      if (!/get\.php|plus\.php|\.(?:m3u|m3u8|ts|mp4|mkv)($|\?)/i.test(cleanedU)) {
+        const normP = normalizePortalUrlClient(cleanedU);
+        if (normP) {
+          activePortal = normP;
+          linesSincePortal = 0;
+        }
+      }
+    }
+
+    const macMatches = Array.from(line.matchAll(macGlobalRe));
+    if (macMatches.length > 0 && activePortal) {
+      const pKey = activePortal.toLowerCase().replace(/\/+$/, '');
+      const entry = portalMap.get(pKey) ?? { portalUrl: activePortal, macs: [] };
+      for (const mm of macMatches) {
+        const fmtMac = normalizeMacAddressClient(mm[1]);
+        if (fmtMac && !entry.macs.includes(fmtMac) && entry.macs.length < 40) {
+          entry.macs.push(fmtMac);
+        }
+      }
+      portalMap.set(pKey, entry);
+      linesSincePortal = 0;
+      continue;
+    }
+
+    if (activePortal) {
+      linesSincePortal += 1;
+      if (linesSincePortal > 40) {
+        activePortal = '';
+      }
+    }
+  }
+
+  for (const pGroup of portalMap.values()) {
+    if (pGroup.macs.length === 0) continue;
+    const hostTitle = pGroup.portalUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    pushUnique({
+      kind: 'portal',
+      name: `🎹 ${hostTitle} (${pGroup.macs.length} MAC)`,
+      portalUrl: pGroup.portalUrl,
+      macs: pGroup.macs,
+      sourceLabel,
+    });
+  }
+
   if (found.length === 0) {
     const singleNormalized = normalizeUrl(trimmed.split(/\s+/)[0] || '');
-    if (isValidUrl(singleNormalized)) {
+    if (isValidUrl(singleNormalized) && !/\/c\/?$|portal\.php$/i.test(singleNormalized)) {
       try {
         const p = new URL(singleNormalized);
         pushUnique({
@@ -967,18 +1090,33 @@ export function parseRawM3uToFoldersAndItems(rawM3u: string): ParsedRawM3uCatalo
 // -------------------------------------------------------------------------
 // /api/iptv Istemci Servis Cagrilari & HTTPS Oynatma Hazirlayici
 // -------------------------------------------------------------------------
+function expandRelativeTunnelUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('/api/stream?')) {
+    const origin =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : '';
+    return origin ? `${origin}${trimmed}` : trimmed;
+  }
+  return trimmed;
+}
+
 export function prepareIptvStreamUrlsForPlayer(
   primaryUrl: string,
   fallbackTsUrl?: string,
 ): string[] {
   const out: string[] = [];
   if (primaryUrl) {
-    const up = upgradeRawStreamUrlForHttpsPlayback(primaryUrl).finalUrl || primaryUrl;
+    const expanded = expandRelativeTunnelUrl(primaryUrl);
+    const up = upgradeRawStreamUrlForHttpsPlayback(expanded).finalUrl || expanded;
     out.push(up);
   }
   if (fallbackTsUrl) {
+    const expandedFb = expandRelativeTunnelUrl(fallbackTsUrl);
     const upFallback =
-      upgradeRawStreamUrlForHttpsPlayback(fallbackTsUrl).finalUrl || fallbackTsUrl;
+      upgradeRawStreamUrlForHttpsPlayback(expandedFb).finalUrl || expandedFb;
     if (!out.includes(upFallback)) {
       out.push(upFallback);
     }
@@ -992,6 +1130,91 @@ export async function checkXtreamServerHealth(
 ): Promise<IptvServerHealth> {
   const now = Date.now();
   const shouldProbe = Boolean(options?.probeStreams);
+
+  if (server.kind === 'portal' && server.portalUrl && server.macs && server.macs.length > 0) {
+    try {
+      const qs = new URLSearchParams({
+        action: 'check_portal',
+        portal: server.portalUrl,
+        macs: server.macs.slice(0, 35).join(','),
+        ...(shouldProbe ? { probe: '1' } : {}),
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
+      const data = (await res.json()) as {
+        reachable?: boolean;
+        active?: boolean;
+        status?: string;
+        canonicalPortalUrl?: string;
+        workingMacs?: string[];
+        verifiedMacCount?: number;
+        totalMacs?: number;
+        activeCons?: number;
+        maxCons?: number;
+        expAtMs?: number | null;
+        streamProbed?: boolean;
+        liveWorks?: boolean | null;
+        vodWorks?: boolean | null;
+        liveTestedCount?: number;
+        vodTestedCount?: number;
+        workingSampleName?: string;
+      };
+
+      const workingMacs = Array.isArray(data?.workingMacs)
+        ? data.workingMacs.map((m) => normalizeMacAddressClient(m)).filter(Boolean)
+        : undefined;
+
+      return {
+        checkedAt: now,
+        reachable: Boolean(data?.reachable),
+        active: Boolean(data?.active),
+        status: String(data?.status || 'Offline'),
+        activeCons: Number(data?.activeCons ?? 0),
+        maxCons: Number(data?.maxCons ?? Math.max(1, server.macs.length)),
+        expAtMs: typeof data?.expAtMs === 'number' ? data.expAtMs : null,
+        verifiedMacCount:
+          typeof data?.verifiedMacCount === 'number'
+            ? data.verifiedMacCount
+            : server.health?.verifiedMacCount,
+        totalMacs:
+          typeof data?.totalMacs === 'number' ? data.totalMacs : server.macs.length,
+        workingMacs,
+        canonicalPortalUrl:
+          typeof data?.canonicalPortalUrl === 'string' ? data.canonicalPortalUrl : undefined,
+        streamProbed: shouldProbe ? Boolean(data?.streamProbed) : server.health?.streamProbed,
+        liveWorks: shouldProbe
+          ? typeof data?.liveWorks === 'boolean'
+            ? data.liveWorks
+            : null
+          : server.health?.liveWorks,
+        vodWorks: shouldProbe
+          ? typeof data?.vodWorks === 'boolean'
+            ? data.vodWorks
+            : null
+          : server.health?.vodWorks,
+        liveTestedCount: shouldProbe
+          ? Number(data?.liveTestedCount ?? 0)
+          : server.health?.liveTestedCount,
+        vodTestedCount: shouldProbe
+          ? Number(data?.vodTestedCount ?? 0)
+          : server.health?.vodTestedCount,
+        workingSampleName: shouldProbe
+          ? typeof data?.workingSampleName === 'string'
+            ? data.workingSampleName
+            : ''
+          : server.health?.workingSampleName,
+      };
+    } catch {
+      return {
+        checkedAt: now,
+        reachable: false,
+        active: false,
+        status: 'Offline',
+        activeCons: 0,
+        maxCons: server.macs.length,
+        expAtMs: null,
+      };
+    }
+  }
 
   if (server.kind === 'm3u' && server.m3uUrl) {
     if (!shouldProbe) {
@@ -1208,10 +1431,18 @@ type RawBridgeM3uEntry = {
   sourceLabel?: string;
 };
 
+type RawBridgePortalEntry = {
+  name?: string;
+  portalUrl?: string;
+  macs?: string[];
+  sourceLabel?: string;
+};
+
 function convertBridgeListsToServerEntries(
   xtreamList: RawBridgeXtreamEntry[] | undefined,
   m3uList: RawBridgeM3uEntry[] | undefined,
   fallbackLabel: string,
+  portalList?: RawBridgePortalEntry[],
 ): IptvServerEntry[] {
   const out: IptvServerEntry[] = [];
   const seen = new Set<string>();
@@ -1251,6 +1482,34 @@ function convertBridgeListsToServerEntries(
       kind: 'm3u',
       name: (typeof m.name === 'string' && m.name.trim()) || `${label} • M3U`,
       m3uUrl,
+      sourceLabel: label,
+      addedAt: now,
+    };
+    const key = buildIptvServerKey(draft);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(draft);
+    }
+  }
+
+  for (const p of portalList ?? []) {
+    const rawP = typeof p?.portalUrl === 'string' ? p.portalUrl.trim() : '';
+    const normP = normalizePortalUrlClient(rawP);
+    const macs = Array.isArray(p?.macs)
+      ? Array.from(new Set(p.macs.map((m) => normalizeMacAddressClient(m)).filter(Boolean))).slice(
+          0,
+          40,
+        )
+      : [];
+    if (!normP || macs.length === 0) continue;
+    const label = (typeof p.sourceLabel === 'string' && p.sourceLabel.trim()) || fallbackLabel;
+    const hostTitle = normP.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    const draft: IptvServerEntry = {
+      id: crypto.randomUUID(),
+      kind: 'portal',
+      name: `🎹 ${hostTitle} (${macs.length} MAC)`,
+      portalUrl: normP,
+      macs,
       sourceLabel: label,
       addedAt: now,
     };
@@ -1336,6 +1595,7 @@ export function pullAndStageExtensionIptvQueue(): Promise<boolean> {
         reqId?: string;
         xtreamServers?: RawBridgeXtreamEntry[];
         m3uPlaylists?: RawBridgeM3uEntry[];
+        portalServers?: RawBridgePortalEntry[];
         trackedSources?: Array<{ rawTarget?: string; label?: string }>;
       } | null;
       if (!data || data.type !== 'IZLE_PULL_PENDING_IPTV_RES' || data.reqId !== reqId) {
@@ -1346,6 +1606,7 @@ export function pullAndStageExtensionIptvQueue(): Promise<boolean> {
         data.xtreamServers,
         data.m3uPlaylists,
         'Chrome Avcisi',
+        data.portalServers,
       );
       const incomingTracked: StagedExtensionTrackedSource[] = [];
       for (const ts of data.trackedSources ?? []) {
@@ -1419,6 +1680,7 @@ export function scanOpenTabsViaChromeForumBridge(): Promise<{
         scannedTabCount?: number;
         xtreamServers?: RawBridgeXtreamEntry[];
         m3uPlaylists?: RawBridgeM3uEntry[];
+        portalServers?: RawBridgePortalEntry[];
         error?: string;
       } | null;
       if (!data || data.type !== 'IZLE_BRIDGE_SCAN_OPEN_TABS_RES' || data.reqId !== reqId) {
@@ -1441,6 +1703,7 @@ export function scanOpenTabsViaChromeForumBridge(): Promise<{
         data.xtreamServers,
         data.m3uPlaylists,
         'Acik Sekme',
+        data.portalServers,
       );
       resolve({
         ok: true,
@@ -1503,6 +1766,7 @@ export function scrapeUrlViaChromeForumBridge(
         sourceLabel?: string;
         xtreamServers?: RawBridgeXtreamEntry[];
         m3uPlaylists?: RawBridgeM3uEntry[];
+        portalServers?: RawBridgePortalEntry[];
         latestPostAtMs?: number | null;
         crawledThreadCount?: number;
         error?: string;
@@ -1530,6 +1794,7 @@ export function scrapeUrlViaChromeForumBridge(
         data.xtreamServers,
         data.m3uPlaylists,
         label,
+        data.portalServers,
       );
       resolve({
         ok: true,
@@ -1651,6 +1916,7 @@ export async function scrapeIptvHunterSource(
         m3uUrl: string;
         sourceLabel?: string;
       }>;
+      portalServers?: RawBridgePortalEntry[];
     };
 
     if (!data?.ok) {
@@ -1693,6 +1959,7 @@ export async function scrapeIptvHunterSource(
       data.xtreamServers,
       data.m3uPlaylists,
       label,
+      data.portalServers,
     );
 
     // Forum kategori sayfasinda bulut 0 sonuc bulduysa (hesaplar alt konulardaysa) ve eklenti hazirsa 2-katmanli gez!
@@ -1791,6 +2058,32 @@ export async function fetchXtreamCategories(
   server: IptvServerEntry,
   kind: IptvBrowseKind,
 ): Promise<{ ok: boolean; categories: IptvCategoryFolder[]; error?: string }> {
+  if (server.kind === 'portal') {
+    if (!server.portalUrl || !server.macs || server.macs.length === 0) {
+      return { ok: false, categories: [], error: 'Eksik portal veya MAC bilgisi.' };
+    }
+    try {
+      const qs = new URLSearchParams({
+        action: 'portal_categories',
+        portal: server.portalUrl,
+        macs: server.macs.slice(0, 10).join(','),
+        kind,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`);
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        categories?: IptvCategoryFolder[];
+      };
+      if (!data?.ok || !Array.isArray(data.categories)) {
+        return { ok: false, categories: [], error: data?.error || 'Portal klasorleri alinamadi.' };
+      }
+      return { ok: true, categories: data.categories };
+    } catch {
+      return { ok: false, categories: [], error: 'Portal baglanti hatasi.' };
+    }
+  }
+
   if (!server.host || !server.username || !server.password) {
     return { ok: false, categories: [], error: 'Eksik Xtream bilgisi.' };
   }
@@ -1822,6 +2115,43 @@ export async function fetchXtreamCategoryItems(
   kind: IptvBrowseKind,
   categoryId: string,
 ): Promise<{ ok: boolean; items: IptvCatalogItem[]; totalAvailable: number; error?: string }> {
+  if (server.kind === 'portal') {
+    if (!server.portalUrl || !server.macs || server.macs.length === 0) {
+      return { ok: false, items: [], totalAvailable: 0, error: 'Eksik portal veya MAC bilgisi.' };
+    }
+    try {
+      const qs = new URLSearchParams({
+        action: 'portal_items',
+        portal: server.portalUrl,
+        macs: server.macs.slice(0, 10).join(','),
+        kind,
+        categoryId,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`);
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        totalAvailable?: number;
+        items?: IptvCatalogItem[];
+      };
+      if (!data?.ok || !Array.isArray(data.items)) {
+        return {
+          ok: false,
+          items: [],
+          totalAvailable: 0,
+          error: data?.error || 'Portal icerikleri alinamadi.',
+        };
+      }
+      return {
+        ok: true,
+        items: data.items,
+        totalAvailable: Number(data.totalAvailable ?? data.items.length),
+      };
+    } catch {
+      return { ok: false, items: [], totalAvailable: 0, error: 'Portal baglanti hatasi.' };
+    }
+  }
+
   if (!server.host || !server.username || !server.password) {
     return { ok: false, items: [], totalAvailable: 0, error: 'Eksik Xtream bilgisi.' };
   }
@@ -1868,6 +2198,33 @@ export async function fetchXtreamSeriesEpisodes(
   episodes: IptvSeriesEpisode[];
   error?: string;
 }> {
+  if (server.kind === 'portal') {
+    if (!server.portalUrl || !server.macs || server.macs.length === 0) {
+      return { ok: false, episodes: [], error: 'Eksik portal veya MAC bilgisi.' };
+    }
+    try {
+      const qs = new URLSearchParams({
+        action: 'portal_series_info',
+        portal: server.portalUrl,
+        macs: server.macs.slice(0, 10).join(','),
+        seriesId,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`);
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        info?: { name: string; plot: string; cast: string; genre: string; cover: string };
+        episodes?: IptvSeriesEpisode[];
+      };
+      if (!data?.ok || !Array.isArray(data.episodes)) {
+        return { ok: false, episodes: [], error: data?.error || 'Portal dizi bolumleri alinamadi.' };
+      }
+      return { ok: true, info: data.info, episodes: data.episodes };
+    } catch {
+      return { ok: false, episodes: [], error: 'Portal dizi baglanti hatasi.' };
+    }
+  }
+
   if (!server.host || !server.username || !server.password) {
     return { ok: false, episodes: [], error: 'Eksik Xtream bilgisi.' };
   }
@@ -2104,6 +2461,61 @@ export async function searchSingleIptvServer(
     return { ok: true, items: [], totalMatched: 0 };
   }
 
+  // 0. STB Portal Sunucusu -> /api/iptv?action=portal_search
+  if (server.kind === 'portal') {
+    if (!server.portalUrl || !server.macs || server.macs.length === 0) {
+      return { ok: false, items: [], totalMatched: 0, error: 'Eksik portal bilgisi.' };
+    }
+    try {
+      const qs = new URLSearchParams({
+        action: 'portal_search',
+        portal: server.portalUrl,
+        macs: server.macs.slice(0, 10).join(','),
+        q: rawQuery.trim(),
+        scope,
+      });
+      const res = await fetch(`/api/iptv?${qs.toString()}`, {
+        cache: 'no-store',
+        signal,
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        totalMatched?: number;
+        items?: IptvCatalogItem[];
+        error?: string;
+      };
+      if (!data?.ok || !Array.isArray(data.items)) {
+        return {
+          ok: false,
+          items: [],
+          totalMatched: 0,
+          error: data?.error || 'Portal arama yaniti vermedi.',
+        };
+      }
+      const tagged = data.items.map((it) => ({
+        ...it,
+        id: `${server.id}::${it.id}`,
+        serverId: server.id,
+        serverName: server.name,
+      }));
+      return {
+        ok: true,
+        items: tagged,
+        totalMatched: Number(data.totalMatched ?? tagged.length),
+      };
+    } catch (err) {
+      if (signal?.aborted) {
+        return { ok: false, items: [], totalMatched: 0, error: 'Iptal edildi' };
+      }
+      return {
+        ok: false,
+        items: [],
+        totalMatched: 0,
+        error: err instanceof Error ? err.message : 'Portal arama hatasi',
+      };
+    }
+  }
+
   // 1. Xtream Sunucusu -> /api/iptv?action=xtream_search
   if (server.kind === 'xtream') {
     if (!server.host || !server.username || !server.password) {
@@ -2272,6 +2684,8 @@ export function serializeIptvCloudVault(input: {
       ...(s.host ? { host: s.host } : {}),
       ...(s.username ? { username: s.username } : {}),
       ...(s.password ? { password: s.password } : {}),
+      ...(s.portalUrl ? { portalUrl: s.portalUrl } : {}),
+      ...(s.macs && s.macs.length > 0 ? { macs: s.macs.slice(0, 35) } : {}),
       ...(s.m3uUrl ? { m3uUrl: s.m3uUrl } : {}),
       ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
       addedAt: s.addedAt,

@@ -28,6 +28,7 @@ import {
   getServerStreamProbeBadge,
   hasStagedExtensionIptvBatch,
   iptvRuntimeCache,
+  isApiCatalogIptvServer,
   isChromeForumHunterAvailable,
   isFakeSeparatorItemTitle,
   isServerConfirmedLocked,
@@ -131,7 +132,7 @@ function resolveInitialSnapshot() {
   let initialM3uByFolder: Record<string, IptvCatalogItem[]> = {};
   let initialM3uAll: IptvCatalogItem[] = [];
 
-  if (matchedServer && matchedServer.kind === 'xtream') {
+  if (matchedServer && isApiCatalogIptvServer(matchedServer)) {
     const cachedFolders = iptvRuntimeCache.foldersByContext.get(ctxKey);
     if (cachedFolders && cachedFolders.length > 0) {
       initialFolders = cachedFolders;
@@ -738,7 +739,9 @@ export function IptvHubSection({
       const results = [...candidates];
       const targetIndices = results
         .map((s, idx) =>
-          s.kind === 'xtream' || (shouldProbe && s.kind === 'm3u') ? idx : -1,
+          s.kind === 'xtream' || s.kind === 'portal' || (shouldProbe && s.kind === 'm3u')
+            ? idx
+            : -1,
         )
         .filter((idx) => idx >= 0);
 
@@ -747,10 +750,35 @@ export function IptvHubSection({
         const chunk = targetIndices.slice(i, i + concurrency);
         await Promise.all(
           chunk.map(async (targetIdx) => {
-            const health = await checkXtreamServerHealth(results[targetIdx], {
+            const curSrv = results[targetIdx];
+            const health = await checkXtreamServerHealth(curSrv, {
               probeStreams: shouldProbe,
             });
-            results[targetIdx] = { ...results[targetIdx], health };
+            const updatedMacs =
+              curSrv.kind === 'portal' && health.workingMacs && health.workingMacs.length > 0
+                ? health.workingMacs
+                : curSrv.macs;
+            const updatedPortalUrl =
+              curSrv.kind === 'portal' && health.canonicalPortalUrl
+                ? health.canonicalPortalUrl
+                : curSrv.portalUrl;
+            const cleanHostLabel = updatedPortalUrl
+              ? updatedPortalUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '')
+              : '';
+            const updatedName =
+              curSrv.kind === 'portal' && cleanHostLabel && updatedMacs
+                ? `🎹 ${cleanHostLabel} (${
+                    health.verifiedMacCount ?? updatedMacs.length
+                  }/${health.totalMacs ?? updatedMacs.length} MAC)`
+                : curSrv.name;
+
+            results[targetIdx] = {
+              ...curSrv,
+              name: updatedName,
+              ...(updatedPortalUrl ? { portalUrl: updatedPortalUrl } : {}),
+              ...(updatedMacs ? { macs: updatedMacs } : {}),
+              health,
+            };
             completed += 1;
             options?.onProgress?.(completed, targetIndices.length);
           }),
@@ -775,11 +803,32 @@ export function IptvHubSection({
           const key = buildIptvServerKey(cand);
           const prevMatch = byKey.get(key);
           if (prevMatch) {
-            byKey.set(key, {
-              ...prevMatch,
-              health: cand.health ?? prevMatch.health,
-              localM3uContent: cand.localM3uContent ?? prevMatch.localM3uContent,
-            });
+            if (prevMatch.kind === 'portal' || cand.kind === 'portal') {
+              const mergedMacs = Array.from(
+                new Set([...(cand.macs ?? []), ...(prevMatch.macs ?? [])]),
+              ).slice(0, 40);
+              const pUrl = cand.portalUrl || prevMatch.portalUrl || '';
+              const hostTitle = pUrl.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+              const nextHealth = cand.health ?? prevMatch.health;
+              byKey.set(key, {
+                ...prevMatch,
+                kind: 'portal',
+                portalUrl: pUrl,
+                macs: mergedMacs,
+                name: hostTitle
+                  ? `🎹 ${hostTitle} (${
+                      nextHealth?.verifiedMacCount ?? mergedMacs.length
+                    }/${mergedMacs.length} MAC)`
+                  : cand.name || prevMatch.name,
+                health: nextHealth,
+              });
+            } else {
+              byKey.set(key, {
+                ...prevMatch,
+                health: cand.health ?? prevMatch.health,
+                localM3uContent: cand.localM3uContent ?? prevMatch.localM3uContent,
+              });
+            }
           } else {
             byKey.set(key, cand);
           }
@@ -797,7 +846,7 @@ export function IptvHubSection({
             merged.find(
               (s) =>
                 incomingKeys.has(buildIptvServerKey(s)) &&
-                (s.kind !== 'xtream' || Boolean(s.health?.active)),
+                (!isApiCatalogIptvServer(s) || Boolean(s.health?.active)),
             ) ??
             merged[0] ??
             null;
@@ -850,7 +899,7 @@ export function IptvHubSection({
       });
 
       const apiActive = quickChecked
-        .filter((s) => s.kind !== 'xtream' || Boolean(s.health?.active))
+        .filter((s) => !isApiCatalogIptvServer(s) || Boolean(s.health?.active))
         .slice(0, 16);
 
       if (apiActive.length === 0) {
@@ -934,7 +983,7 @@ export function IptvHubSection({
     const extracted = parsePastedIptvInput(pasteInput, 'Manuel');
     if (extracted.length === 0) {
       setPasteFeedback(
-        'Gecerli bir M3U linki, get.php adresi veya Host + User + Pass satiri bulunamadi.',
+        'Gecerli bir M3U linki, get.php, Host + User + Pass veya Portal (/c/ + MAC) satiri bulunamadi.',
       );
       return;
     }
@@ -1371,10 +1420,12 @@ export function IptvHubSection({
   async function handleRetestSingleServer(srv: IptvServerEntry) {
     if (testingSingleServerId || isTestingPool) return;
     setTestingSingleServerId(srv.id);
-    const health = await checkXtreamServerHealth(srv, { probeStreams: true });
-    persistAndSetServers((prev) =>
-      prev.map((item) => (item.id === srv.id ? { ...item, health } : item)),
-    );
+    const [retested] = await batchVerifyServers([srv], { probeStreams: true, concurrency: 1 });
+    if (retested) {
+      persistAndSetServers((prev) =>
+        prev.map((item) => (item.id === srv.id ? retested : item)),
+      );
+    }
     setTestingSingleServerId('');
   }
 
@@ -1449,7 +1500,7 @@ export function IptvHubSection({
     const forceNetwork = catalogRefreshNonce > 0;
     const savedFolderMap = loadIptvUiSession().selectedFolderByContext;
 
-    if (srv.kind === 'xtream') {
+    if (isApiCatalogIptvServer(srv)) {
       const cachedFolders = !forceNetwork
         ? iptvRuntimeCache.foldersByContext.get(contextKey)
         : undefined;
@@ -1588,7 +1639,7 @@ export function IptvHubSection({
       return;
     }
 
-    if (srv.kind !== 'xtream') {
+    if (!isApiCatalogIptvServer(srv)) {
       if (selectedFolderId === '__all__') {
         const orderedAll = sortIptvItemsWithTrPriority(rawM3uAllItems, prioritizeTrFolders);
         setItems(orderedAll.slice(0, 500));
@@ -1682,7 +1733,7 @@ export function IptvHubSection({
       return sortIptvItemsWithTrPriority(items, prioritizeTrFolders);
     }
     const pool =
-      selectedServer && selectedServer.kind !== 'xtream' && rawM3uAllItems.length > 0
+      selectedServer && !isApiCatalogIptvServer(selectedServer) && rawM3uAllItems.length > 0
         ? rawM3uAllItems
         : items;
     const filtered = pool.filter((item) => normalizeSearchText(item.name).includes(q));
@@ -1779,7 +1830,7 @@ export function IptvHubSection({
     ? globalKindFilter === 'live' ||
       (renderedGlobalResults.length > 0 &&
         renderedGlobalResults.every((it) => it.kind === 'live'))
-    : browseKind === 'live' && selectedServer?.kind === 'xtream';
+    : browseKind === 'live' && isApiCatalogIptvServer(selectedServer);
 
   const seriesSeasonsMap = useMemo(() => {
     const map = new Map<number, IptvSeriesEpisode[]>();
@@ -1861,7 +1912,7 @@ export function IptvHubSection({
       const owningServer =
         (item.serverId ? serversByIdMap.get(item.serverId) : undefined) ?? selectedServer;
 
-      if (item.kind === 'series' && item.seriesId && owningServer?.kind === 'xtream') {
+      if (item.kind === 'series' && item.seriesId && isApiCatalogIptvServer(owningServer)) {
         snapshotScrollAndItemBeforePlay(item.id);
         setActiveSeriesCard(item);
         setActiveSeriesServerName(owningServer.name);
@@ -2371,7 +2422,7 @@ export function IptvHubSection({
                   value={pasteInput}
                   onChange={(e) => setPasteInput(e.target.value)}
                   placeholder={
-                    'get.php?... M3U linki, uzak .m3u adresi veya kopyaladigin Telegram mesajini (Host + User + Pass) yapistir...'
+                    'get.php?... M3U, Host + User + Pass veya STB Portal (/c/ + 00:1A:79:... MAC listesi) yapistir...'
                   }
                   className="w-full resize-y rounded-lg border border-zinc-700 bg-black p-2 text-[11.5px] text-zinc-100 outline-none focus:border-emerald-400"
                 />
@@ -2455,6 +2506,11 @@ export function IptvHubSection({
                       const capBadge =
                         srv.kind === 'local-m3u'
                           ? { label: '📂 Yerel M3U', tone: 'cyan' as const }
+                          : srv.kind === 'portal' && !srv.health
+                          ? {
+                              label: `🎹 ${srv.macs?.length ?? 1} MAC`,
+                              tone: 'cyan' as const,
+                            }
                           : getServerCapacityBadge(srv.health);
                       const probeBadge = getServerStreamProbeBadge(srv.health);
 
@@ -2571,7 +2627,7 @@ export function IptvHubSection({
                               {capBadge.label}
                             </span>
 
-                            {srv.kind === 'xtream' && srv.health?.expAtMs && (
+                            {isApiCatalogIptvServer(srv) && srv.health?.expAtMs && (
                               <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
                                 Bitis: {formatIptvExpiryDate(srv.health.expAtMs)}
                               </span>
@@ -3342,7 +3398,15 @@ export function IptvHubSection({
                     </button>
                   </div>
                   <p className="mt-0.5 text-[11px] text-zinc-400">
-                    {selectedServer.kind === 'xtream'
+                    {selectedServer.kind === 'portal'
+                      ? `STB Portal Klasor Modu • ${
+                          selectedServer.macs?.length ?? 1
+                        } Yedekli MAC Havuzu${
+                          selectedServer.health?.workingSampleName
+                            ? ` • Ornek: ${selectedServer.health.workingSampleName}`
+                            : ''
+                        }`
+                      : selectedServer.kind === 'xtream'
                       ? selectedServer.health?.workingSampleName
                         ? `Dogrulanan ornek yayin: ${selectedServer.health.workingSampleName}`
                         : 'Hizli Xtream API Klasor Modu (Konum hafizali)'
@@ -3350,7 +3414,7 @@ export function IptvHubSection({
                   </p>
                 </div>
 
-                {selectedServer.kind === 'xtream' && (
+                {isApiCatalogIptvServer(selectedServer) && (
                   <div className="flex items-center gap-1 rounded-xl border border-zinc-800 bg-black p-1 text-xs">
                     {(
                       [
@@ -3404,7 +3468,7 @@ export function IptvHubSection({
                   value={itemSearch}
                   onChange={(e) => setItemSearch(e.target.value)}
                   placeholder={
-                    selectedServer.kind === 'xtream'
+                    isApiCatalogIptvServer(selectedServer)
                       ? 'Secili klasorde film / dizi / kanal ara...'
                       : 'Tum M3U listesinde aninda ara...'
                   }
@@ -3418,7 +3482,7 @@ export function IptvHubSection({
               ) : (
                 folders.length > 0 && (
                   <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2">
-                    {selectedServer.kind !== 'xtream' && (
+                    {!isApiCatalogIptvServer(selectedServer) && (
                       <button
                         type="button"
                         onClick={() => handleSelectFolder('__all__')}
@@ -3479,7 +3543,7 @@ export function IptvHubSection({
                 <>
                 <div
                   className={
-                    browseKind === 'live' && selectedServer.kind === 'xtream'
+                    browseKind === 'live' && isApiCatalogIptvServer(selectedServer)
                       ? 'grid grid-cols-1 gap-2 sm:grid-cols-2 xl:grid-cols-3'
                       : 'grid grid-cols-2 gap-3 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5'
                   }

@@ -772,7 +772,8 @@ export function attachStreamToVideo(
       !triedVercelTunnelFailover &&
       (Boolean(unwrapWorkerProxiedStreamUrl(activeStreamUrl)) || !isProxiedStream);
 
-    const maxAttempts = frozenHlsPlaylistDetected
+    const maxAttempts = frozenHlsPlaylistDetected ||
+      (!hasMediaLoaded && activeStreamUrl.includes('mode=portal') && activeStreamUrl.includes('fmt=ts'))
       ? 1
       : isStaticVod && !hasPlayableData
       ? 3

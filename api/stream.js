@@ -29,6 +29,8 @@ const CF_SAFE_PORTS = new Set([
   '2096',
 ]);
 
+import crypto from 'node:crypto';
+
 export const config = {
   maxDuration: 60,
 };
@@ -42,6 +44,9 @@ const probeCache = new Map();
 const liveSessionCache = new Map();
 const prefetchedPlaylistCache = new Map();
 const consumedFreshSidSet = new Set();
+const portalEndpointCache = new Map();
+const portalSessionCache = new Map();
+const portalResolvedLinkCache = new Map();
 const PROBE_CACHE_TTL_MS = 45 * 1000;
 const PROBE_MAX_TS_BYTES = 420 * 1024;
 const PROBE_TARGET_PTS_SAMPLES = 20;
@@ -1318,6 +1323,339 @@ async function probeStreamOnNode(streamUrl, refHeaders) {
   }
 }
 
+
+// -------------------------------------------------------------------------
+// Standart STB / Ministra Portal JSON-RPC Oturum & Dinamik Akis Cozucu
+// (Coklu Cihaz Profili Yedeklemeli: 1. profil doluysa 2. ve 3. profile gecer)
+// -------------------------------------------------------------------------
+const STB_CLIENT_UA =
+  'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3';
+
+function normalizeMacAddressNode(rawMac) {
+  const hex = String(rawMac || '')
+    .toUpperCase()
+    .replace(/[^0-9A-F]/g, '');
+  if (hex.length !== 12) return '';
+  return hex.match(/.{1,2}/g).join(':');
+}
+
+function parseMacListParamNode(rawInput) {
+  const parts = String(rawInput || '').split(/[\s,|;]+/);
+  const out = [];
+  const seen = new Set();
+  for (const p of parts) {
+    const m = normalizeMacAddressNode(p);
+    if (m && !seen.has(m)) {
+      seen.add(m);
+      out.push(m);
+    }
+    if (out.length >= 25) break;
+  }
+  return out;
+}
+
+function deriveDeterministicDeviceFields(mac) {
+  const h1 = crypto.createHash('sha256').update(`stb-sn:${mac}`).digest('hex').toUpperCase();
+  const h2 = crypto.createHash('sha256').update(`stb-dev:${mac}`).digest('hex').toUpperCase();
+  return {
+    sn: h1.slice(0, 13),
+    deviceId: h2.slice(0, 64),
+  };
+}
+
+function buildPortalCandidateEndpoints(rawPortalUrl) {
+  let clean = String(rawPortalUrl || '').trim();
+  if (!clean) return null;
+  if (!/^https?:\/\//i.test(clean)) {
+    clean = `http://${clean}`;
+  }
+  let parsed;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    return null;
+  }
+  if (!isPublicFetchableUrl(parsed.href)) return null;
+
+  const origin = parsed.origin;
+  let path = parsed.pathname || '/';
+
+  // Referer dizinini ve olasi JSON API uclarini cikar
+  let refererDir = `${origin}/c/`;
+  const candidates = [];
+  const pushUnique = (u) => {
+    if (u && !candidates.includes(u)) candidates.push(u);
+  };
+
+  if (/\/(?:portal|load)\.php$/i.test(path)) {
+    const dir = path.replace(/\/[^/]+$/, '/');
+    refererDir = dir.includes('/server/')
+      ? `${origin}${dir.replace(/\/server\/$/i, '/c/')}`
+      : `${origin}/c/`;
+    pushUnique(`${origin}${path}`);
+  }
+
+  if (/\/stalker_portal(?:\/c)?\/?$/i.test(path) || /\/stalker_portal\//i.test(path)) {
+    refererDir = `${origin}/stalker_portal/c/`;
+    pushUnique(`${origin}/stalker_portal/server/load.php`);
+    pushUnique(`${origin}/stalker_portal/portal.php`);
+  }
+
+  const trimmedPath = path.replace(/\/+$/, '');
+  if (trimmedPath && trimmedPath !== '/c' && !/\.php$/i.test(trimmedPath)) {
+    const subBase = `${origin}${trimmedPath}`;
+    if (trimmedPath.toLowerCase().endsWith('/c')) {
+      const parentBase = subBase.slice(0, -2);
+      refererDir = `${subBase}/`;
+      pushUnique(`${parentBase}/server/load.php`);
+      pushUnique(`${parentBase}/portal.php`);
+      pushUnique(`${subBase}/portal.php`);
+    } else {
+      refererDir = `${subBase}/c/`;
+      pushUnique(`${subBase}/server/load.php`);
+      pushUnique(`${subBase}/portal.php`);
+    }
+  }
+
+  pushUnique(`${origin}/portal.php`);
+  pushUnique(`${origin}/server/load.php`);
+  pushUnique(`${origin}/stalker_portal/server/load.php`);
+  pushUnique(`${origin}/c/portal.php`);
+
+  const cachedEp = portalEndpointCache.get(origin);
+  if (cachedEp) {
+    const filtered = candidates.filter((x) => x !== cachedEp);
+    filtered.unshift(cachedEp);
+    return { origin, refererDir, candidates: filtered };
+  }
+
+  return { origin, refererDir, candidates };
+}
+
+function stripPortalCmdPrefix(rawCmd) {
+  let text = String(rawCmd || '').trim();
+  if (!text) return '';
+  text = text.replace(/^(?:ffmpeg|ffrt\d*|auto|solution)\s+/i, '').trim();
+  // Bazi portallar URL sonuna boslukla ekstra parametre yazar; ilk gecerli URL parcasini al
+  const spaceIdx = text.indexOf(' ');
+  if (spaceIdx > 0 && /^https?:\/\//i.test(text)) {
+    text = text.slice(0, spaceIdx).trim();
+  }
+  return text;
+}
+
+async function fetchPortalRpcJson(apiEndpoint, refererDir, mac, token, queryObj, timeoutMs = 5200) {
+  const qs = new URLSearchParams();
+  for (const [k, v] of Object.entries(queryObj)) {
+    if (v !== undefined && v !== null) {
+      qs.set(k, String(v));
+    }
+  }
+  if (!qs.has('JsHttpRequest')) {
+    qs.set('JsHttpRequest', '1-xml');
+  }
+
+  const sep = apiEndpoint.includes('?') ? '&' : '?';
+  const fullUrl = `${apiEndpoint}${sep}${qs.toString()}`;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const headers = {
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    'User-Agent': STB_CLIENT_UA,
+    'X-User-Agent': 'Model: MAG250; Link: WiFi',
+    Referer: refererDir,
+    Cookie: `mac=${mac}; stb_lang=en; timezone=Europe/Istanbul`,
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  try {
+    const res = await fetch(fullUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      headers,
+      signal: controller.signal,
+    });
+    if (!res.ok) return { ok: false, status: res.status, data: null };
+    const text = await res.text();
+    if (!text || text.trimStart().startsWith('<')) {
+      return { ok: false, status: 502, data: null };
+    }
+    const parsed = JSON.parse(text.trim());
+    return { ok: true, status: 200, data: parsed };
+  } catch {
+    return { ok: false, status: 504, data: null };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function getOrInitPortalSessionOnStream(rawPortalUrl, mac, forceFresh = false) {
+  const epInfo = buildPortalCandidateEndpoints(rawPortalUrl);
+  if (!epInfo || !mac) return null;
+
+  const sessKey = `${epInfo.origin}|${mac}`;
+  if (!forceFresh) {
+    const cached = portalSessionCache.get(sessKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached;
+    }
+  } else {
+    portalSessionCache.delete(sessKey);
+  }
+
+  const dev = deriveDeterministicDeviceFields(mac);
+
+  for (const candidateEp of epInfo.candidates) {
+    const hs = await fetchPortalRpcJson(
+      candidateEp,
+      epInfo.refererDir,
+      mac,
+      '',
+      { type: 'stb', action: 'handshake', token: '', prehash: '0' },
+      4600,
+    );
+    const token = String(hs.data?.js?.token || '').trim();
+    if (!hs.ok || !token) continue;
+
+    portalEndpointCache.set(epInfo.origin, candidateEp);
+    const random = String(hs.data?.js?.random || '').trim();
+
+    // Oturumu yetkilendirmek icin get_profile cagir
+    await fetchPortalRpcJson(
+      candidateEp,
+      epInfo.refererDir,
+      mac,
+      token,
+      {
+        type: 'stb',
+        action: 'get_profile',
+        hd: '1',
+        num_banks: '2',
+        stb_type: 'MAG250',
+        image_version: '218',
+        device_id: dev.deviceId,
+        device_id2: dev.deviceId,
+        signature: '',
+        sn: dev.sn,
+        auth_second_step: '0',
+        not_valid_token: '0',
+        ...(random ? { metrics: JSON.stringify({ mac, sn: dev.sn, type: 'STB', model: 'MAG250', uid: '', random }) } : {}),
+      },
+      4500,
+    );
+
+    const sessionObj = {
+      apiEndpoint: candidateEp,
+      refererDir: epInfo.refererDir,
+      mac,
+      token,
+      expiresAt: Date.now() + 210 * 1000,
+    };
+
+    if (portalSessionCache.size > 200) {
+      const oldest = portalSessionCache.keys().next().value;
+      if (oldest) portalSessionCache.delete(oldest);
+    }
+    portalSessionCache.set(sessKey, sessionObj);
+    return sessionObj;
+  }
+
+  return null;
+}
+
+async function resolvePortalPlayableUrlWithFailover({
+  portalUrl,
+  macList,
+  portalKind,
+  rawCmd,
+  episodeNum,
+  sid,
+}) {
+  const cacheKey = `${sid || 'default'}|${portalUrl}|${portalKind}|${rawCmd}|${episodeNum || ''}`;
+  if (sid) {
+    const cachedLink = portalResolvedLinkCache.get(cacheKey);
+    if (cachedLink && cachedLink.expiresAt > Date.now()) {
+      return { ok: true, streamUrl: cachedLink.streamUrl, usedMac: cachedLink.usedMac };
+    }
+  }
+
+  const rpcType = portalKind === 'vod' ? 'vod' : 'itv';
+  const maxProfilesToTry = Math.min(macList.length, 4);
+
+  for (let idx = 0; idx < maxProfilesToTry; idx += 1) {
+    const mac = macList[idx];
+    let sess = await getOrInitPortalSessionOnStream(portalUrl, mac, false);
+    if (!sess) continue;
+
+    const createParams = {
+      type: rpcType,
+      action: 'create_link',
+      cmd: rawCmd,
+      series: episodeNum ? String(episodeNum) : '',
+      forced_storage: 'undefined',
+      disable_ad: '0',
+      download: '0',
+    };
+
+    let linkRes = await fetchPortalRpcJson(
+      sess.apiEndpoint,
+      sess.refererDir,
+      mac,
+      sess.token,
+      createParams,
+      5200,
+    );
+
+    let extractedUrl = stripPortalCmdPrefix(linkRes.data?.js?.cmd || linkRes.data?.js?.url || '');
+
+    // Token bayatlamissa 1 kez taze handshake ile yenile
+    if (!extractedUrl || !isPublicFetchableUrl(extractedUrl)) {
+      sess = await getOrInitPortalSessionOnStream(portalUrl, mac, true);
+      if (sess) {
+        linkRes = await fetchPortalRpcJson(
+          sess.apiEndpoint,
+          sess.refererDir,
+          mac,
+          sess.token,
+          createParams,
+          5200,
+        );
+        extractedUrl = stripPortalCmdPrefix(linkRes.data?.js?.cmd || linkRes.data?.js?.url || '');
+      }
+    }
+
+    // Eger cmd'nin kendisi zaten dogrudan acik bir URL ise yedek olarak degerlendir
+    if (!extractedUrl || !isPublicFetchableUrl(extractedUrl)) {
+      const fallbackFromCmd = stripPortalCmdPrefix(rawCmd);
+      if (fallbackFromCmd && isPublicFetchableUrl(fallbackFromCmd)) {
+        extractedUrl = fallbackFromCmd;
+      }
+    }
+
+    if (extractedUrl && isPublicFetchableUrl(extractedUrl)) {
+      if (sid) {
+        if (portalResolvedLinkCache.size > 250) {
+          const firstK = portalResolvedLinkCache.keys().next().value;
+          if (firstK) portalResolvedLinkCache.delete(firstK);
+        }
+        // VOD Range parcalarinda (1MB -> Cues -> 6MB) ayni gecici linki 25 sn koru ki her Range'de yeni token uretmesin!
+        portalResolvedLinkCache.set(cacheKey, {
+          streamUrl: extractedUrl,
+          usedMac: mac,
+          expiresAt: Date.now() + (portalKind === 'vod' ? 45000 : 12000),
+        });
+      }
+      return { ok: true, streamUrl: extractedUrl, usedMac: mac };
+    }
+  }
+
+  return { ok: false, streamUrl: '', usedMac: '' };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -1332,7 +1670,7 @@ export default async function handler(req, res) {
     return res.status(405).json({ ok: false, error: 'Method Not Allowed' });
   }
 
-  const mode = firstQueryParam(req.query?.mode).toLowerCase() || 'm3u8';
+  let mode = firstQueryParam(req.query?.mode).toLowerCase() || 'm3u8';
   const selfOrigin = getSelfOrigin(req);
 
   // 1. Saglik Kontrolu
@@ -1341,7 +1679,7 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.5.0',
+      version: '1.6.0',
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
@@ -1488,18 +1826,88 @@ export default async function handler(req, res) {
     return res.status(200).send(body);
   }
 
-  // Hedef URL ayiklama (mode=m3u8 ve mode=seg icin)
+  // 3b. Dinamik STB Portal Akis Cozucu (?mode=portal&p=<b64Portal>&m=<b64Macs>&kind=itv|vod&cmd=<b64Cmd>&ep=...)
+  let portalResolvedTargetUrl = '';
+  if (mode === 'portal') {
+    let portalUrl = '';
+    let macsRaw = '';
+    let rawCmd = '';
+    try {
+      const pB64 = firstQueryParam(req.query?.p);
+      const mB64 = firstQueryParam(req.query?.m);
+      const cB64 = firstQueryParam(req.query?.cmd);
+      portalUrl = pB64 ? fromB64Url(pB64).trim() : '';
+      macsRaw = mB64 ? fromB64Url(mB64).trim() : '';
+      rawCmd = cB64 ? fromB64Url(cB64).trim() : '';
+    } catch {
+      return res.status(400).json({ ok: false, error: 'Gecersiz kodlanmis portal parametresi.' });
+    }
+
+    const macList = parseMacListParamNode(macsRaw);
+    const portalKind = firstQueryParam(req.query?.kind).toLowerCase() === 'vod' ? 'vod' : 'itv';
+    const episodeNum = firstQueryParam(req.query?.ep);
+    const fmtHint = firstQueryParam(req.query?.fmt).toLowerCase();
+    const sid = firstQueryParam(req.query?.sid);
+
+    if (!portalUrl || macList.length === 0 || !rawCmd) {
+      return res.status(400).json({ ok: false, error: 'Eksik portal, profil veya komut bilgisi.' });
+    }
+
+    const resolvedPortal = await resolvePortalPlayableUrlWithFailover({
+      portalUrl,
+      macList,
+      portalKind,
+      rawCmd,
+      episodeNum,
+      sid,
+    });
+
+    if (!resolvedPortal.ok || !resolvedPortal.streamUrl) {
+      return res.status(502).json({
+        ok: false,
+        error: 'Portal uzerinden aktif yayin baglantisi uretilemedi.',
+      });
+    }
+
+    portalResolvedTargetUrl = resolvedPortal.streamUrl;
+    const cleanResolvedPath = portalResolvedTargetUrl.split('?')[0].toLowerCase();
+    const looksResolvedHls =
+      cleanResolvedPath.endsWith('.m3u8') ||
+      cleanResolvedPath.endsWith('.m3u') ||
+      /[?&](?:extension|type|output|format)=(?:m3u8|hls)(?:&|$)/i.test(portalResolvedTargetUrl);
+
+    // Eger istemci Direkt TS (fmt=ts) ile sorduysa fakat portal yalnizca HLS (.m3u8) dondurduyse,
+    // 415 dondur ki oynatici aninda 2. varyant olan HLS (.m3u8) moduna gecsin!
+    if (fmtHint === 'ts' && looksResolvedHls) {
+      return res.status(415).json({
+        ok: false,
+        error: 'Portal bu kanal icin HLS (.m3u8) akisi dondurdu.',
+      });
+    }
+
+    if (fmtHint === 'm3u8') {
+      mode = 'm3u8';
+    } else if (portalKind === 'vod') {
+      mode = looksResolvedHls ? 'm3u8' : 'seg';
+    } else {
+      mode = looksResolvedHls ? 'm3u8' : 'seg';
+    }
+  }
+
+  // Hedef URL ayiklama (mode=m3u8, mode=seg ve cozulmus mode=portal icin)
   const b64Param = firstQueryParam(req.query?.u);
   const directParam = firstQueryParam(req.query?.url);
-  let targetUrl = '';
-  try {
-    if (b64Param) {
-      targetUrl = fromB64Url(b64Param).trim();
-    } else if (directParam) {
-      targetUrl = directParam;
+  let targetUrl = portalResolvedTargetUrl;
+  if (!targetUrl) {
+    try {
+      if (b64Param) {
+        targetUrl = fromB64Url(b64Param).trim();
+      } else if (directParam) {
+        targetUrl = directParam;
+      }
+    } catch {
+      return res.status(400).json({ ok: false, error: 'Gecersiz kodlanmis URL parametresi.' });
     }
-  } catch {
-    return res.status(400).json({ ok: false, error: 'Gecersiz kodlanmis URL parametresi.' });
   }
 
   if (!isPublicFetchableUrl(targetUrl)) {
