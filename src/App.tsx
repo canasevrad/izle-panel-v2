@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminAccessPanels } from './components/AdminAccessPanels';
 import { AuthPanel } from './components/AuthPanel';
 import type { CinemaEditorSubmitPayload } from './components/CinemaEditorModal';
@@ -124,7 +124,72 @@ import {
   type PlayerModeOverride,
 } from './utils/streamHelpers';
 
-export default function App() {
+type AppCrashBoundaryProps = {
+  children: ReactNode;
+};
+
+type AppCrashBoundaryState = {
+  errorMessage: string | null;
+};
+
+class AppCrashBoundary extends Component<AppCrashBoundaryProps, AppCrashBoundaryState> {
+  constructor(props: AppCrashBoundaryProps) {
+    super(props);
+    this.state = { errorMessage: null };
+  }
+
+  static getDerivedStateFromError(error: unknown): AppCrashBoundaryState {
+    const msg = error instanceof Error ? error.message : String(error || 'Bilinmeyen arayuz hatasi');
+    return { errorMessage: msg };
+  }
+
+  componentDidCatch(error: unknown, info: ErrorInfo) {
+    console.error('[IzlePanel Crash Shield]', error, info);
+  }
+
+  render() {
+    if (this.state.errorMessage) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-zinc-950 p-4 text-zinc-100">
+          <div className="w-full max-w-lg space-y-3 rounded-2xl border border-rose-500/50 bg-zinc-900/90 p-5 shadow-2xl">
+            <h1 className="text-base font-extrabold text-rose-200">
+              ⚠️ Panel Yuklenirken Beklenmeyen Bir Hata Olustu
+            </h1>
+            <p className="rounded-xl border border-zinc-800 bg-black p-3 font-mono text-xs text-rose-300">
+              {this.state.errorMessage}
+            </p>
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => window.location.reload()}
+                className="rounded-xl bg-emerald-400 px-4 py-2 text-xs font-extrabold text-zinc-950 hover:bg-emerald-300"
+              >
+                ↻ Sayfayi Yenile
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  try {
+                    localStorage.removeItem('stream-hub-iptv-ui-session-v1');
+                  } catch {
+                    // Ignore
+                  }
+                  window.location.reload();
+                }}
+                className="rounded-xl border border-zinc-700 bg-black px-3.5 py-2 text-xs font-semibold text-zinc-200 hover:border-cyan-400"
+              >
+                🧹 Arayuz Oturumunu Sifirla &amp; Ac
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function AppWorkspace() {
   const [sources, setSources] = useState<StreamSource[]>([]);
   const [ephemeralSource, setEphemeralSource] = useState<StreamSource | null>(null);
   const [activeSourceId, setActiveSourceId] = useState('');
@@ -2170,6 +2235,244 @@ export default function App() {
     isMultiView,
   ]);
 
+  const handleOpenCinemaShowcase = useCallback(() => {
+    setIsOledStageMode(false);
+    setIsIptvPlaying(false);
+    setIptvVirtualSource(null);
+    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
+    setWorkspaceMode('cinema');
+    setIsCinemaPlaying(false);
+  }, []);
+
+  const handleOpenIptvHub = useCallback(() => {
+    setIsOledStageMode(false);
+    setIsCinemaPlaying(false);
+    setIsIptvPlaying(false);
+    // Oynaticidan cikildigi an sanal IPTV kaynagini sifirla ki arka planda eski soket veya bayat URL kalmasin!
+    setIptvVirtualSource(null);
+    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
+    setPlayerState('idle');
+    setWorkspaceMode('iptv');
+  }, []);
+
+  const handleLaunchIptvPlayback = useCallback(
+    (request: IptvPlaybackLaunchRequest) => {
+      const parsedUrls = parseSourceUrlList('', request.urls);
+      if (parsedUrls.length === 0) return;
+
+      // Ayni kanal veya VOD ikinci kez acildiginda bayat oturum onbellegine takilmamasi icin her acilista taze anahtar ekle:
+      const cleanUrls = parsedUrls.map((u) => withFreshStreamAttemptParams(u));
+
+      if (isMultiView) {
+        setMultiViewMode('single');
+      }
+
+      if (request.siblingQueue && request.siblingQueue.length > 0) {
+        const nextIdx = request.siblingIndex ?? 0;
+        if (
+          iptvSiblingQueueRef.current === request.siblingQueue &&
+          iptvSiblingIdxRef.current >= 0 &&
+          iptvSiblingIdxRef.current !== nextIdx
+        ) {
+          prevIptvSiblingIdxRef.current = iptvSiblingIdxRef.current;
+        } else {
+          prevIptvSiblingIdxRef.current = -1;
+        }
+        iptvSiblingQueueRef.current = request.siblingQueue;
+        iptvSiblingIdxRef.current = nextIdx;
+      } else {
+        iptvSiblingQueueRef.current = [];
+        iptvSiblingIdxRef.current = -1;
+        prevIptvSiblingIdxRef.current = -1;
+      }
+
+      setLastIptvLaunch(request);
+      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
+      const computedLabels =
+        request.variantLabels && request.variantLabels.length === cleanUrls.length
+          ? request.variantLabels
+          : cleanUrls.map((u, idx) => {
+              if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+              return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
+            });
+
+      const virtualSource: StreamSource = {
+        id: virtualId,
+        name: request.title,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: request.isVod ? 'cinema_vod' : 'tv',
+        enabled: true,
+        cinemaMeta: {
+          ...(request.poster ? { poster: request.poster } : {}),
+          variantLabels: computedLabels,
+        },
+      };
+
+      setIptvVirtualSource(virtualSource);
+      prevActiveSourceIdRef.current = virtualId;
+      triedInCycleRef.current = new Set([virtualId]);
+      triedVariantsInSourceRef.current = new Set([0]);
+      failedAutoOpenAttemptRef.current = '';
+      sourceLoadStartedAtRef.current = Date.now();
+      setActiveVariantIndex(0);
+      setActiveSourceId(virtualId);
+      setReloadNonce((prev) => prev + 1);
+      setWorkspaceMode('iptv');
+      setIsIptvPlaying(true);
+    },
+    [isMultiView],
+  );
+
+  const handlePersistIptvCloudVault = useCallback(
+    async (rawVaultJson: string): Promise<boolean> => {
+      if (!isAdmin || storageMode !== 'cloud' || !supabase) return false;
+
+      const existingVault = sourcesRef.current.find((s) => s.category === 'iptv_vault');
+      if (existingVault) {
+        const res = await updateCloudSource(existingVault.id, {
+          name: 'IPTV Bulut Kasasi',
+          urls: [IPTV_VAULT_PLACEHOLDER_URL],
+          category: 'iptv_vault',
+          enabled: false,
+          iptvVaultRaw: rawVaultJson,
+        });
+        if (res.errorMessage) return false;
+        setSources((prev) =>
+          prev.map((item) =>
+            item.id === existingVault.id ? { ...item, iptvVaultRaw: rawVaultJson } : item,
+          ),
+        );
+        return true;
+      }
+
+      const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
+      const inserted = await insertCloudSource(
+        {
+          name: 'IPTV Bulut Kasasi',
+          urls: [IPTV_VAULT_PLACEHOLDER_URL],
+          category: 'iptv_vault',
+          enabled: false,
+          iptvVaultRaw: rawVaultJson,
+        },
+        sortOrder,
+      );
+      if (inserted.errorMessage || !inserted.source) return false;
+      setSources((prev) => {
+        if (prev.some((s) => s.id === inserted.source!.id)) return prev;
+        return [...prev, inserted.source!];
+      });
+      return true;
+    },
+    [isAdmin, storageMode, supportsCloudOrdering],
+  );
+
+  const handlePromoteIptvFavoriteToLiveTv = useCallback(
+    async (params: {
+      title: string;
+      urls: string[];
+      category: 'music' | 'tv';
+    }): Promise<{ ok: boolean; merged: boolean; totalUrls: number; errorMessage?: string }> => {
+      if (!requireAdmin()) {
+        return {
+          ok: false,
+          merged: false,
+          totalUrls: 0,
+          errorMessage: 'Yonetici yetkisi gerekli.',
+        };
+      }
+
+      const cleanTitle = params.title.trim();
+      const cleanUrls = parseSourceUrlList('', params.urls);
+      if (!cleanTitle || cleanUrls.length === 0) {
+        return {
+          ok: false,
+          merged: false,
+          totalUrls: 0,
+          errorMessage: 'Gecerli kanal adi veya yayin linki bulunamadi.',
+        };
+      }
+
+      const normalizedTitle = normalizeSearchText(cleanTitle);
+      const existingMatch = sourcesRef.current.find(
+        (s) =>
+          s.category !== 'cinema_vod' &&
+          s.category !== 'iptv_vault' &&
+          normalizeSearchText(s.name) === normalizedTitle,
+      );
+
+      if (existingMatch) {
+        const curUrls =
+          existingMatch.urls && existingMatch.urls.length > 0
+            ? existingMatch.urls
+            : [existingMatch.url];
+        const mergedUrls = parseSourceUrlList('', [...curUrls, ...cleanUrls]);
+
+        if (storageMode === 'cloud' && supabase) {
+          const upd = await updateCloudSource(existingMatch.id, {
+            name: existingMatch.name,
+            urls: mergedUrls,
+            category: existingMatch.category,
+            enabled: true,
+            cinemaMeta: existingMatch.cinemaMeta,
+          });
+          if (upd.errorMessage) {
+            return {
+              ok: false,
+              merged: false,
+              totalUrls: 0,
+              errorMessage: upd.errorMessage,
+            };
+          }
+        }
+
+        setSources((prev) =>
+          prev.map((item) =>
+            item.id === existingMatch.id
+              ? { ...item, enabled: true, url: mergedUrls[0], urls: mergedUrls }
+              : item,
+          ),
+        );
+        return { ok: true, merged: true, totalUrls: mergedUrls.length };
+      }
+
+      if (storageMode === 'cloud' && supabase) {
+        const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
+        const ins = await insertCloudSource(
+          {
+            name: cleanTitle,
+            urls: cleanUrls,
+            category: params.category,
+            enabled: true,
+          },
+          sortOrder,
+        );
+        if (ins.errorMessage || !ins.source) {
+          return {
+            ok: false,
+            merged: false,
+            totalUrls: 0,
+            errorMessage: ins.errorMessage || 'Buluta kaydedilemedi.',
+          };
+        }
+        setSources((prev) => [...prev, ins.source!]);
+        return { ok: true, merged: false, totalUrls: cleanUrls.length };
+      }
+
+      const localSource: StreamSource = {
+        id: crypto.randomUUID(),
+        name: cleanTitle,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: params.category,
+        enabled: true,
+      };
+      setSources((prev) => [...prev, localSource]);
+      return { ok: true, merged: false, totalUrls: cleanUrls.length };
+    },
+    [storageMode, supportsCloudOrdering],
+  );
+
   useEffect(() => {
     if (isMultiView || playerState !== 'failed' || !activeSource) return;
 
@@ -2955,244 +3258,6 @@ export default function App() {
       }
     }
   }, [accessibleSources, activeSourceId, selectSourceWithVariant, visibleSources]);
-
-  const handleOpenCinemaShowcase = useCallback(() => {
-    setIsOledStageMode(false);
-    setIsIptvPlaying(false);
-    setIptvVirtualSource(null);
-    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
-    setWorkspaceMode('cinema');
-    setIsCinemaPlaying(false);
-  }, []);
-
-  const handleOpenIptvHub = useCallback(() => {
-    setIsOledStageMode(false);
-    setIsCinemaPlaying(false);
-    setIsIptvPlaying(false);
-    // Oynaticidan cikildigi an sanal IPTV kaynagini sifirla ki arka planda eski soket veya bayat URL kalmasin!
-    setIptvVirtualSource(null);
-    setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
-    setPlayerState('idle');
-    setWorkspaceMode('iptv');
-  }, []);
-
-  const handleLaunchIptvPlayback = useCallback(
-    (request: IptvPlaybackLaunchRequest) => {
-      const parsedUrls = parseSourceUrlList('', request.urls);
-      if (parsedUrls.length === 0) return;
-
-      // Ayni kanal veya VOD ikinci kez acildiginda bayat oturum onbellegine takilmamasi icin her acilista taze anahtar ekle:
-      const cleanUrls = parsedUrls.map((u) => withFreshStreamAttemptParams(u));
-
-      if (isMultiView) {
-        setMultiViewMode('single');
-      }
-
-      if (request.siblingQueue && request.siblingQueue.length > 0) {
-        const nextIdx = request.siblingIndex ?? 0;
-        if (
-          iptvSiblingQueueRef.current === request.siblingQueue &&
-          iptvSiblingIdxRef.current >= 0 &&
-          iptvSiblingIdxRef.current !== nextIdx
-        ) {
-          prevIptvSiblingIdxRef.current = iptvSiblingIdxRef.current;
-        } else {
-          prevIptvSiblingIdxRef.current = -1;
-        }
-        iptvSiblingQueueRef.current = request.siblingQueue;
-        iptvSiblingIdxRef.current = nextIdx;
-      } else {
-        iptvSiblingQueueRef.current = [];
-        iptvSiblingIdxRef.current = -1;
-        prevIptvSiblingIdxRef.current = -1;
-      }
-
-      setLastIptvLaunch(request);
-      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
-      const computedLabels =
-        request.variantLabels && request.variantLabels.length === cleanUrls.length
-          ? request.variantLabels
-          : cleanUrls.map((u, idx) => {
-              if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
-              return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
-            });
-
-      const virtualSource: StreamSource = {
-        id: virtualId,
-        name: request.title,
-        url: cleanUrls[0],
-        urls: cleanUrls,
-        category: request.isVod ? 'cinema_vod' : 'tv',
-        enabled: true,
-        cinemaMeta: {
-          ...(request.poster ? { poster: request.poster } : {}),
-          variantLabels: computedLabels,
-        },
-      };
-
-      setIptvVirtualSource(virtualSource);
-      prevActiveSourceIdRef.current = virtualId;
-      triedInCycleRef.current = new Set([virtualId]);
-      triedVariantsInSourceRef.current = new Set([0]);
-      failedAutoOpenAttemptRef.current = '';
-      sourceLoadStartedAtRef.current = Date.now();
-      setActiveVariantIndex(0);
-      setActiveSourceId(virtualId);
-      setReloadNonce((prev) => prev + 1);
-      setWorkspaceMode('iptv');
-      setIsIptvPlaying(true);
-    },
-    [isMultiView],
-  );
-
-  const handlePersistIptvCloudVault = useCallback(
-    async (rawVaultJson: string): Promise<boolean> => {
-      if (!isAdmin || storageMode !== 'cloud' || !supabase) return false;
-
-      const existingVault = sourcesRef.current.find((s) => s.category === 'iptv_vault');
-      if (existingVault) {
-        const res = await updateCloudSource(existingVault.id, {
-          name: 'IPTV Bulut Kasasi',
-          urls: [IPTV_VAULT_PLACEHOLDER_URL],
-          category: 'iptv_vault',
-          enabled: false,
-          iptvVaultRaw: rawVaultJson,
-        });
-        if (res.errorMessage) return false;
-        setSources((prev) =>
-          prev.map((item) =>
-            item.id === existingVault.id ? { ...item, iptvVaultRaw: rawVaultJson } : item,
-          ),
-        );
-        return true;
-      }
-
-      const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
-      const inserted = await insertCloudSource(
-        {
-          name: 'IPTV Bulut Kasasi',
-          urls: [IPTV_VAULT_PLACEHOLDER_URL],
-          category: 'iptv_vault',
-          enabled: false,
-          iptvVaultRaw: rawVaultJson,
-        },
-        sortOrder,
-      );
-      if (inserted.errorMessage || !inserted.source) return false;
-      setSources((prev) => {
-        if (prev.some((s) => s.id === inserted.source!.id)) return prev;
-        return [...prev, inserted.source!];
-      });
-      return true;
-    },
-    [isAdmin, storageMode, supportsCloudOrdering],
-  );
-
-  const handlePromoteIptvFavoriteToLiveTv = useCallback(
-    async (params: {
-      title: string;
-      urls: string[];
-      category: 'music' | 'tv';
-    }): Promise<{ ok: boolean; merged: boolean; totalUrls: number; errorMessage?: string }> => {
-      if (!requireAdmin()) {
-        return {
-          ok: false,
-          merged: false,
-          totalUrls: 0,
-          errorMessage: 'Yonetici yetkisi gerekli.',
-        };
-      }
-
-      const cleanTitle = params.title.trim();
-      const cleanUrls = parseSourceUrlList('', params.urls);
-      if (!cleanTitle || cleanUrls.length === 0) {
-        return {
-          ok: false,
-          merged: false,
-          totalUrls: 0,
-          errorMessage: 'Gecerli kanal adi veya yayin linki bulunamadi.',
-        };
-      }
-
-      const normalizedTitle = normalizeSearchText(cleanTitle);
-      const existingMatch = sourcesRef.current.find(
-        (s) =>
-          s.category !== 'cinema_vod' &&
-          s.category !== 'iptv_vault' &&
-          normalizeSearchText(s.name) === normalizedTitle,
-      );
-
-      if (existingMatch) {
-        const curUrls =
-          existingMatch.urls && existingMatch.urls.length > 0
-            ? existingMatch.urls
-            : [existingMatch.url];
-        const mergedUrls = parseSourceUrlList('', [...curUrls, ...cleanUrls]);
-
-        if (storageMode === 'cloud' && supabase) {
-          const upd = await updateCloudSource(existingMatch.id, {
-            name: existingMatch.name,
-            urls: mergedUrls,
-            category: existingMatch.category,
-            enabled: true,
-            cinemaMeta: existingMatch.cinemaMeta,
-          });
-          if (upd.errorMessage) {
-            return {
-              ok: false,
-              merged: false,
-              totalUrls: 0,
-              errorMessage: upd.errorMessage,
-            };
-          }
-        }
-
-        setSources((prev) =>
-          prev.map((item) =>
-            item.id === existingMatch.id
-              ? { ...item, enabled: true, url: mergedUrls[0], urls: mergedUrls }
-              : item,
-          ),
-        );
-        return { ok: true, merged: true, totalUrls: mergedUrls.length };
-      }
-
-      if (storageMode === 'cloud' && supabase) {
-        const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
-        const ins = await insertCloudSource(
-          {
-            name: cleanTitle,
-            urls: cleanUrls,
-            category: params.category,
-            enabled: true,
-          },
-          sortOrder,
-        );
-        if (ins.errorMessage || !ins.source) {
-          return {
-            ok: false,
-            merged: false,
-            totalUrls: 0,
-            errorMessage: ins.errorMessage || 'Buluta kaydedilemedi.',
-          };
-        }
-        setSources((prev) => [...prev, ins.source!]);
-        return { ok: true, merged: false, totalUrls: cleanUrls.length };
-      }
-
-      const localSource: StreamSource = {
-        id: crypto.randomUUID(),
-        name: cleanTitle,
-        url: cleanUrls[0],
-        urls: cleanUrls,
-        category: params.category,
-        enabled: true,
-      };
-      setSources((prev) => [...prev, localSource]);
-      return { ok: true, merged: false, totalUrls: cleanUrls.length };
-    },
-    [storageMode, supportsCloudOrdering],
-  );
 
   // LG OLED55C34LA webOS Tarayici Gecmisi (popstate) Korumasi:
   // Kumandanin Geri tusu keydown yerine history.back() tetiklerse uygulamadan cikmak yerine kademeli geri doner!
@@ -4005,5 +4070,13 @@ export default function App() {
         />
       </main>
     </div>
+  );
+}
+
+export default function App() {
+  return (
+    <AppCrashBoundary>
+      <AppWorkspace />
+    </AppCrashBoundary>
   );
 }
