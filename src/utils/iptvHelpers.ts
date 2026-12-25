@@ -15,6 +15,9 @@ const IPTV_LAST_HUNT_TS_KEY = 'stream-hub-iptv-lasthunt-ts-v1';
 const IPTV_UI_SESSION_STORAGE_KEY = 'stream-hub-iptv-ui-session-v1';
 
 export const IPTV_VIRTUAL_SOURCE_PREFIX = '__iptv_virtual__:';
+export const MAX_IPTV_SERVERS_POOL = 1000;
+export const MAX_IPTV_FAVORITES_POOL = 500;
+export const MAX_IPTV_HUNTER_SOURCES_POOL = 120;
 
 export function isIptvVirtualSourceId(sourceId: string): boolean {
   return sourceId.startsWith(IPTV_VIRTUAL_SOURCE_PREFIX);
@@ -1020,21 +1023,74 @@ export function loadSavedIptvServers(): IptvServerEntry[] {
   }
 }
 
+// Havuz 1000 sinirini asarsa calisan/aktif sunuculara dokunmadan once kapali ve yayin-kilitli (🔒)
+// olanlari alttan temizler; 1000'in altindayken HICBIR kaydi silmez!
+export function pruneIptvServersToCapacity(
+  list: IptvServerEntry[],
+  maxCapacity = MAX_IPTV_SERVERS_POOL,
+): IptvServerEntry[] {
+  const deduped: IptvServerEntry[] = [];
+  const seenKeys = new Set<string>();
+  for (const srv of list) {
+    const key = buildIptvServerKey(srv);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    deduped.push(srv);
+  }
+
+  if (deduped.length <= maxCapacity) {
+    return deduped;
+  }
+
+  const ordered = sortIptvServersByQuality(deduped);
+  const protectedList: IptvServerEntry[] = [];
+  const droppableDeadOrLocked: IptvServerEntry[] = [];
+
+  for (const srv of ordered) {
+    const isDead = Boolean(srv.health && (!srv.health.reachable || !srv.health.active));
+    const isLocked = isServerConfirmedLocked(srv.health);
+    if (!srv.pinned && srv.kind !== 'local-m3u' && (isDead || isLocked)) {
+      droppableDeadOrLocked.push(srv);
+    } else {
+      protectedList.push(srv);
+    }
+  }
+
+  if (protectedList.length >= maxCapacity) {
+    return protectedList.slice(0, maxCapacity);
+  }
+
+  const remainingSlots = maxCapacity - protectedList.length;
+  return [...protectedList, ...droppableDeadOrLocked.slice(0, remainingSlots)];
+}
+
 export function saveIptvServers(servers: IptvServerEntry[]): void {
   if (typeof window === 'undefined') return;
+  const pruned = pruneIptvServersToCapacity(servers, MAX_IPTV_SERVERS_POOL);
+
+  const buildPayload = (maxLocalM3uChars: number) =>
+    JSON.stringify(
+      pruned.map((s) => {
+        if (s.localM3uContent && s.localM3uContent.length > maxLocalM3uChars) {
+          return {
+            ...s,
+            localM3uContent: s.localM3uContent.slice(0, maxLocalM3uChars),
+          };
+        }
+        return s;
+      }),
+    );
+
   try {
-    const serializable = servers.slice(0, 80).map((s) => {
-      if (s.localM3uContent && s.localM3uContent.length > 350000) {
-        return {
-          ...s,
-          localM3uContent: s.localM3uContent.slice(0, 350000),
-        };
-      }
-      return s;
-    });
-    localStorage.setItem(IPTV_SERVERS_STORAGE_KEY, JSON.stringify(serializable));
+    localStorage.setItem(IPTV_SERVERS_STORAGE_KEY, buildPayload(350000));
   } catch {
-    // Ignore storage quota errors
+    // Tarayici 5 MB localStorage kotasi buyuk yerel .m3u dosyalari yuzunden dolduysa
+    // uzak sunuculari (1000 adet) kaybetmemek icin yerel M3U metin boyutunu daraltip tekrar yaz:
+    try {
+      localStorage.setItem(IPTV_SERVERS_STORAGE_KEY, buildPayload(80000));
+    } catch {
+      // Ignore storage quota errors
+    }
   }
 }
 
@@ -1091,7 +1147,7 @@ export function toggleIptvFavoriteItem(item: Omit<IptvFavoriteItem, 'addedAt'>):
   const exists = current.some((f) => f.favKey === item.favKey);
   const next = exists
     ? current.filter((f) => f.favKey !== item.favKey)
-    : [{ ...item, addedAt: Date.now() }, ...current].slice(0, 200);
+    : [{ ...item, addedAt: Date.now() }, ...current].slice(0, MAX_IPTV_FAVORITES_POOL);
 
   if (typeof window !== 'undefined') {
     try {
@@ -4169,7 +4225,10 @@ export function setLocalIptvVaultUpdatedAt(ts: number): void {
 export function saveIptvFavorites(favorites: IptvFavoriteItem[]): void {
   if (typeof window === 'undefined') return;
   try {
-    localStorage.setItem(IPTV_FAVORITES_STORAGE_KEY, JSON.stringify(favorites.slice(0, 200)));
+    localStorage.setItem(
+      IPTV_FAVORITES_STORAGE_KEY,
+      JSON.stringify(favorites.slice(0, MAX_IPTV_FAVORITES_POOL)),
+    );
   } catch {
     // Ignore storage quota errors
   }
@@ -4183,11 +4242,10 @@ export function serializeIptvCloudVault(input: {
 }): string {
   // Yerel .m3u dosyalarini (local-m3u) veritabanini sisirmemek icin bulut kasasina koyma;
   // uzaktan erisilebilen tum Xtream ve uzak .M3U sunucularini saglik rozetleriyle birlikte esitle!
-  const remoteServers = sortIptvServersByQuality(
-    input.servers.filter((s) => s.kind !== 'local-m3u'),
-  )
-    .slice(0, 65)
-    .map((s) => ({
+  const remoteServers = pruneIptvServersToCapacity(
+    sortIptvServersByQuality(input.servers.filter((s) => s.kind !== 'local-m3u')),
+    MAX_IPTV_SERVERS_POOL,
+  ).map((s) => ({
       id: s.id,
       kind: s.kind,
       name: s.name,
@@ -4208,8 +4266,8 @@ export function serializeIptvCloudVault(input: {
     version: 1,
     updatedAt: input.updatedAt ?? Date.now(),
     servers: remoteServers,
-    hunterSources: input.hunterSources.slice(0, 40),
-    favorites: input.favorites.slice(0, 150),
+    hunterSources: input.hunterSources.slice(0, MAX_IPTV_HUNTER_SOURCES_POOL),
+    favorites: input.favorites.slice(0, MAX_IPTV_FAVORITES_POOL),
   };
 
   return JSON.stringify(payload);

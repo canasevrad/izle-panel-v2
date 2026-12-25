@@ -40,12 +40,14 @@ import {
   loadIptvHunterSources,
   loadIptvUiSession,
   loadSavedIptvServers,
+  MAX_IPTV_SERVERS_POOL,
   organizeIptvServerPool,
   parseBulkHunterTargetsInput,
   parseIptvCloudVault,
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
   prepareIptvStreamUrlsForPlayer,
+  pruneIptvServersToCapacity,
   pullAndStageExtensionIptvQueue,
   saveIptvFavorites,
   saveIptvHunterSources,
@@ -81,6 +83,8 @@ import {
 import { isRemoteBackKey } from '../utils/tvEnvironment';
 
 const TV_PAGE_RENDER_BATCH = 60;
+const POOL_SIDEBAR_RENDER_BATCH = 120;
+const GLOBAL_SEARCH_WAVE_LIMIT = 150;
 
 export type IptvSiblingQueueEntry = {
   itemId: string;
@@ -274,6 +278,8 @@ export function IptvHubSection({
     snap.session.poolSortMode ?? 'smart',
   );
   const [poolSearchQuery, setPoolSearchQuery] = useState<string>('');
+  const [poolRenderLimit, setPoolRenderLimit] = useState<number>(POOL_SIDEBAR_RENDER_BATCH);
+  const [globalRemainingServers, setGlobalRemainingServers] = useState<IptvServerEntry[]>([]);
 
   const [pasteInput, setPasteInput] = useState('');
   const [isAnalyzingPaste, setIsAnalyzingPaste] = useState(false);
@@ -500,12 +506,24 @@ export function IptvHubSection({
       return;
     }
 
-    const localHasNoRemoteServers = !serversLatestRef.current.some((s) => s.kind !== 'local-m3u');
+    const localRemoteServers = serversLatestRef.current.filter((s) => s.kind !== 'local-m3u');
+    const localHasNoRemoteServers = localRemoteServers.length === 0;
     const isNewerVault =
       incomingVault.updatedAt > lastAppliedVaultTsRef.current ||
       (localHasNoRemoteServers && incomingVault.servers.length > 0);
 
     if (!isNewerVault) {
+      // v32'deki 65 sunuculuk eski bulut kasasi limitinden v33 (1000 limit) surumune geciste,
+      // PC'de daha fazla sunucu varsa (orn. 80 adet) eksik kalanlari bir kez bulut kasasina esitle:
+      if (
+        !initialCloudSeedDoneRef.current &&
+        persistCloudVaultRef.current &&
+        localRemoteServers.length > incomingVault.servers.length
+      ) {
+        initialCloudSeedDoneRef.current = true;
+        scheduleCloudVaultPush();
+        return;
+      }
       setCloudSyncState('synced');
       return;
     }
@@ -513,12 +531,12 @@ export function IptvHubSection({
     lastAppliedVaultTsRef.current = incomingVault.updatedAt;
     setLocalIptvVaultUpdatedAt(incomingVault.updatedAt);
 
-    // Yerel .m3u dosyalarini koruyarak buluttaki tum Xtream & uzak M3U sunucularini uygula
+    // Yerel .m3u dosyalarini koruyarak buluttaki tum sunuculari (1000 kapasiteli) uygula
     const localOnlyFiles = serversLatestRef.current.filter((s) => s.kind === 'local-m3u');
-    const mergedServers = sortIptvServersByQuality([
-      ...localOnlyFiles,
-      ...incomingVault.servers,
-    ]);
+    const mergedServers = pruneIptvServersToCapacity(
+      sortIptvServersByQuality([...localOnlyFiles, ...incomingVault.servers]),
+      MAX_IPTV_SERVERS_POOL,
+    );
 
     saveIptvServers(mergedServers);
     saveIptvHunterSources(incomingVault.hunterSources);
@@ -589,7 +607,74 @@ export function IptvHubSection({
     globalSearchAbortRef.current = null;
     setIsGlobalSearching(false);
     setIsGlobalSearchActive(false);
+    setGlobalRemainingServers([]);
   }, []);
+
+  const executeGlobalSearchWave = useCallback(
+    async (
+      waveServers: IptvServerEntry[],
+      cleanQ: string,
+      activeScope: IptvGlobalSearchScope,
+      appendMode: boolean,
+    ) => {
+      if (waveServers.length === 0) return;
+
+      globalSearchAbortRef.current?.abort();
+      const abortCtrl = new AbortController();
+      globalSearchAbortRef.current = abortCtrl;
+
+      const currentBatch = waveServers.slice(0, GLOBAL_SEARCH_WAVE_LIMIT);
+      const leftover = waveServers.slice(GLOBAL_SEARCH_WAVE_LIMIT);
+      setGlobalRemainingServers(leftover);
+
+      setIsGlobalSearchActive(true);
+      setIsGlobalSearching(true);
+      if (!appendMode) {
+        setGlobalSubmittedQuery(cleanQ);
+        setGlobalKindFilter(activeScope);
+        setGlobalServerFilterId('all');
+        setGlobalRawResults([]);
+        setGlobalTotalMatchedCount(0);
+        setGlobalScannedCount(0);
+        setGlobalTargetServerCount(currentBatch.length);
+        iptvRuntimeCache.windowScrollY = 0;
+      } else {
+        setGlobalTargetServerCount((prev) => prev + currentBatch.length);
+      }
+
+      const CONCURRENCY = 5;
+      let cursor = 0;
+
+      const workerLoop = async () => {
+        while (!abortCtrl.signal.aborted) {
+          const myIdx = cursor;
+          cursor += 1;
+          if (myIdx >= currentBatch.length) break;
+
+          const srv = currentBatch[myIdx];
+          const res = await searchSingleIptvServer(srv, cleanQ, activeScope, abortCtrl.signal);
+          if (abortCtrl.signal.aborted) break;
+
+          setGlobalScannedCount((prev) => prev + 1);
+
+          if (res.ok && res.items.length > 0) {
+            setGlobalTotalMatchedCount((prev) => prev + res.totalMatched);
+            setGlobalRawResults((prev) => [...prev, ...res.items]);
+          }
+        }
+      };
+
+      await Promise.all(
+        Array.from({ length: Math.min(CONCURRENCY, currentBatch.length) }, () => workerLoop()),
+      );
+
+      if (globalSearchAbortRef.current === abortCtrl) {
+        globalSearchAbortRef.current = null;
+        setIsGlobalSearching(false);
+      }
+    },
+    [],
+  );
 
   const runGlobalSearchAcrossServers = useCallback(
     async (overrideScope?: IptvGlobalSearchScope, overrideQuery?: string) => {
@@ -598,10 +683,6 @@ export function IptvHubSection({
       if (typeof overrideQuery === 'string') {
         setGlobalSearchInput(overrideQuery);
       }
-
-      globalSearchAbortRef.current?.abort();
-      const abortCtrl = new AbortController();
-      globalSearchAbortRef.current = abortCtrl;
 
       const activeScope = overrideScope ?? globalSearchScope;
       const filteredTargets = onlySearchPlayableServers
@@ -616,52 +697,32 @@ export function IptvHubSection({
         filteredTargets.length > 0 ? filteredTargets : servers,
       );
 
-      setIsGlobalSearchActive(true);
-      setIsGlobalSearching(true);
-      setGlobalSubmittedQuery(cleanQ);
-      setGlobalKindFilter(activeScope);
-      setGlobalServerFilterId('all');
-      setGlobalRawResults([]);
-      setGlobalTotalMatchedCount(0);
-      setGlobalScannedCount(0);
-      setGlobalTargetServerCount(targetServers.length);
-      iptvRuntimeCache.windowScrollY = 0;
-
-      const CONCURRENCY = 4;
-      let cursor = 0;
-      let finishedCount = 0;
-
-      const workerLoop = async () => {
-        while (!abortCtrl.signal.aborted) {
-          const myIdx = cursor;
-          cursor += 1;
-          if (myIdx >= targetServers.length) break;
-
-          const srv = targetServers[myIdx];
-          const res = await searchSingleIptvServer(srv, cleanQ, activeScope, abortCtrl.signal);
-          if (abortCtrl.signal.aborted) break;
-
-          finishedCount += 1;
-          setGlobalScannedCount(finishedCount);
-
-          if (res.ok && res.items.length > 0) {
-            setGlobalTotalMatchedCount((prev) => prev + res.totalMatched);
-            setGlobalRawResults((prev) => [...prev, ...res.items]);
-          }
-        }
-      };
-
-      await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, targetServers.length) }, () => workerLoop()),
-      );
-
-      if (globalSearchAbortRef.current === abortCtrl) {
-        globalSearchAbortRef.current = null;
-        setIsGlobalSearching(false);
-      }
+      await executeGlobalSearchWave(targetServers, cleanQ, activeScope, false);
     },
-    [globalSearchInput, globalSearchScope, onlySearchPlayableServers, servers],
+    [
+      executeGlobalSearchWave,
+      globalSearchInput,
+      globalSearchScope,
+      onlySearchPlayableServers,
+      servers,
+    ],
   );
+
+  const handleContinueGlobalSearchWave = useCallback(() => {
+    if (isGlobalSearching || globalRemainingServers.length === 0 || !globalSubmittedQuery) return;
+    void executeGlobalSearchWave(
+      globalRemainingServers,
+      globalSubmittedQuery,
+      globalSearchScope,
+      true,
+    );
+  }, [
+    executeGlobalSearchWave,
+    globalRemainingServers,
+    globalSearchScope,
+    globalSubmittedQuery,
+    isGlobalSearching,
+  ]);
 
   function handleGlobalSearchFormSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -801,7 +862,10 @@ export function IptvHubSection({
   const persistAndSetServers = useCallback(
     (updater: (prev: IptvServerEntry[]) => IptvServerEntry[]) => {
       setServers((prev) => {
-        const next = sortIptvServersByQuality(updater(prev));
+        const next = pruneIptvServersToCapacity(
+          sortIptvServersByQuality(updater(prev)),
+          MAX_IPTV_SERVERS_POOL,
+        );
         saveIptvServers(next);
         scheduleCloudVaultPush({ servers: next });
         return next;
@@ -978,16 +1042,34 @@ export function IptvHubSection({
       originTitle: string,
       onStatusUpdate: (msg: string) => void,
     ) => {
-      const unique: IptvServerEntry[] = [];
+      const existingByKey = new Map<string, IptvServerEntry>();
+      for (const ex of serversLatestRef.current) {
+        existingByKey.set(buildIptvServerKey(ex), ex);
+      }
+
+      const freshFirst: IptvServerEntry[] = [];
+      const recheckFallback: IptvServerEntry[] = [];
       const seen = new Set<string>();
+
       for (const c of rawCandidates) {
         const k = buildIptvServerKey(c);
-        if (!seen.has(k)) {
-          seen.add(k);
-          unique.push(c);
+        if (seen.has(k)) continue;
+        seen.add(k);
+
+        const prevSrv = existingByKey.get(k);
+        const hasNewPortalMacs =
+          c.kind === 'portal' &&
+          prevSrv?.kind === 'portal' &&
+          (c.macs ?? []).some((m) => !(prevSrv.macs ?? []).includes(m));
+
+        if (!prevSrv || !prevSrv.health || Boolean(c.manualAdded) || hasNewPortalMacs) {
+          freshFirst.push(c);
+        } else {
+          recheckFallback.push(c);
         }
-        if (unique.length >= 28) break;
       }
+
+      const unique = [...freshFirst, ...recheckFallback].slice(0, 60);
 
       if (unique.length === 0) {
         onStatusUpdate(`${originTitle}: Gecerli M3U veya Xtream adayi bulunamadi.`);
@@ -1000,12 +1082,12 @@ export function IptvHubSection({
 
       const quickChecked = await batchVerifyServers(unique, {
         probeStreams: false,
-        concurrency: 4,
+        concurrency: 5,
       });
 
       const apiActive = quickChecked
         .filter((s) => !isApiCatalogIptvServer(s) || Boolean(s.health?.active))
-        .slice(0, 16);
+        .slice(0, 24);
 
       if (apiActive.length === 0) {
         onStatusUpdate(
@@ -1276,31 +1358,60 @@ export function IptvHubSection({
         return;
       }
 
-      const uniqueCandidates: IptvServerEntry[] = [];
+      // Havuzda zaten dogrulanmis olan sunuculari atla ki Oto-Avci her taramada YENI sunuculari yakalayip 1000'lik havuza eklesin!
+      const existingByKey = new Map<string, IptvServerEntry>();
+      for (const ex of serversLatestRef.current) {
+        existingByKey.set(buildIptvServerKey(ex), ex);
+      }
+
+      const brandNewCandidates: IptvServerEntry[] = [];
+      const untestedExistingCandidates: IptvServerEntry[] = [];
       const seen = new Set<string>();
+
       for (const c of allDiscovered) {
         const k = buildIptvServerKey(c);
-        if (!seen.has(k)) {
-          seen.add(k);
-          uniqueCandidates.push(c);
+        if (seen.has(k)) continue;
+        seen.add(k);
+
+        const prevSrv = existingByKey.get(k);
+        const hasNewPortalMacs =
+          c.kind === 'portal' &&
+          prevSrv?.kind === 'portal' &&
+          (c.macs ?? []).some((m) => !(prevSrv.macs ?? []).includes(m));
+
+        if (!prevSrv || hasNewPortalMacs) {
+          brandNewCandidates.push(c);
+        } else if (!prevSrv.health) {
+          untestedExistingCandidates.push(c);
         }
-        if (uniqueCandidates.length >= 28) break;
+      }
+
+      const uniqueCandidates = [...brandNewCandidates, ...untestedExistingCandidates].slice(0, 60);
+
+      if (uniqueCandidates.length === 0) {
+        setIsHunting(false);
+        if (origin === 'manual') {
+          setHunterFeedback(
+            `Taranan kaynaklardaki aktif hesaplar zaten havuzunuzda kayitli (${serversLatestRef.current.length}/${MAX_IPTV_SERVERS_POOL}).`,
+          );
+        }
+        return;
       }
 
       if (origin === 'manual') {
         setHunterFeedback(
-          `1/2: Son ${hunterMaxAgeDays} gunden yakalanan ${uniqueCandidates.length} taze hesabin uyelik durumu kontrol ediliyor...`,
+          `1/2: Havuzda olmayan ${uniqueCandidates.length} YENI aday hesabin uyelik durumu kontrol ediliyor...`,
         );
       }
 
       const quickChecked = await batchVerifyServers(uniqueCandidates, {
         probeStreams: false,
-        concurrency: 4,
+        concurrency: 5,
       });
 
       const apiActiveCandidates = quickChecked
         .filter((s) => s.kind === 'm3u' || Boolean(s.health?.active))
-        .slice(0, 14);
+        .slice(0, 24);
 
       if (apiActiveCandidates.length === 0) {
         setIsHunting(false);
@@ -1878,10 +1989,55 @@ export function IptvHubSection({
     });
   }, [hideDeadServers, poolKindFilter, poolSearchQuery, selectedServerId, servers]);
 
-  const organizedPoolSections = useMemo(
+  useEffect(() => {
+    setPoolRenderLimit(POOL_SIDEBAR_RENDER_BATCH);
+  }, [hideDeadServers, poolKindFilter, poolSearchQuery, poolSortMode]);
+
+  const fullOrderedPoolSections = useMemo(
     () => organizeIptvServerPool(visibleServersInPool, poolSortMode),
     [poolSortMode, visibleServersInPool],
   );
+
+  const totalVisiblePoolCount = useMemo(
+    () => fullOrderedPoolSections.reduce((acc, sec) => acc + sec.servers.length, 0),
+    [fullOrderedPoolSections],
+  );
+
+  const effectivePoolRenderLimit = useMemo(() => {
+    if (!selectedServerId || totalVisiblePoolCount <= poolRenderLimit) return poolRenderLimit;
+    let flatIdx = 0;
+    for (const sec of fullOrderedPoolSections) {
+      for (const srv of sec.servers) {
+        if (srv.id === selectedServerId && flatIdx >= poolRenderLimit) {
+          return (
+            Math.ceil((flatIdx + 1) / POOL_SIDEBAR_RENDER_BATCH) * POOL_SIDEBAR_RENDER_BATCH
+          );
+        }
+        flatIdx += 1;
+      }
+    }
+    return poolRenderLimit;
+  }, [fullOrderedPoolSections, poolRenderLimit, selectedServerId, totalVisiblePoolCount]);
+
+  const organizedPoolSections = useMemo(() => {
+    if (totalVisiblePoolCount <= effectivePoolRenderLimit) {
+      return fullOrderedPoolSections;
+    }
+    let budget = effectivePoolRenderLimit;
+    const slicedSections: typeof fullOrderedPoolSections = [];
+    for (const sec of fullOrderedPoolSections) {
+      if (budget <= 0) break;
+      const taken = sec.servers.slice(0, budget);
+      budget -= taken.length;
+      if (taken.length > 0) {
+        slicedSections.push({
+          ...sec,
+          servers: taken,
+        });
+      }
+    }
+    return slicedSections;
+  }, [effectivePoolRenderLimit, fullOrderedPoolSections, totalVisiblePoolCount]);
 
   const hasDeadOrLockedInPool = useMemo(
     () =>
@@ -2752,7 +2908,12 @@ export function IptvHubSection({
               {/* Duzenli & Gruplu Sunucu Havuzu Listesi */}
               <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
-                  <span className="font-bold text-zinc-200">Sunucu &amp; Liste Havuzum</span>
+                  <span
+                    className="font-bold text-zinc-200"
+                    title={`Maksimum kapasite: ${MAX_IPTV_SERVERS_POOL} sunucu (PC ve LG TV bulut esitlemeli)`}
+                  >
+                    Sunucu Havuzum ({servers.length}/{MAX_IPTV_SERVERS_POOL})
+                  </span>
                   <div className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
@@ -2859,7 +3020,14 @@ export function IptvHubSection({
                   <div
                     ref={poolScrollRef}
                     onScroll={(e) => {
-                      iptvRuntimeCache.poolScrollTop = e.currentTarget.scrollTop;
+                      const el = e.currentTarget;
+                      iptvRuntimeCache.poolScrollTop = el.scrollTop;
+                      if (
+                        totalVisiblePoolCount > effectivePoolRenderLimit &&
+                        el.scrollTop + el.clientHeight >= el.scrollHeight - 180
+                      ) {
+                        setPoolRenderLimit((prev) => prev + POOL_SIDEBAR_RENDER_BATCH);
+                      }
                     }}
                     className="max-h-[56vh] space-y-3 overflow-y-auto pr-1"
                   >
@@ -3032,6 +3200,19 @@ export function IptvHubSection({
                         })}
                       </div>
                     ))}
+
+                    {totalVisiblePoolCount > effectivePoolRenderLimit && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPoolRenderLimit((prev) => prev + POOL_SIDEBAR_RENDER_BATCH)
+                        }
+                        className="w-full rounded-xl border border-emerald-400/50 bg-emerald-500/10 py-2 text-[11px] font-bold text-emerald-100 hover:border-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        Daha Fazla Sunucu Goster (+{POOL_SIDEBAR_RENDER_BATCH} • Kalan:{' '}
+                        {totalVisiblePoolCount - effectivePoolRenderLimit})
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
@@ -3351,6 +3532,16 @@ export function IptvHubSection({
                           ? ` (toplam ${globalTotalMatchedCount} eslesme)`
                           : ''}
                       </span>
+                    )}
+                    {!isGlobalSearching && globalRemainingServers.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleContinueGlobalSearchWave}
+                        className="rounded-lg border border-cyan-400/70 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-bold text-cyan-100 hover:border-cyan-300 hover:bg-cyan-500/25"
+                        title="Siradaki sunucu grubunu da tarayip mevcut sonuclarin uzerine ekler"
+                      >
+                        🔍 Kalan {globalRemainingServers.length} Sunucuyu da Tara
+                      </button>
                     )}
                   </div>
                   <p className="mt-0.5 text-[11px] text-zinc-400">
