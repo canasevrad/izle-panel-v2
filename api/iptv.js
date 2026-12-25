@@ -935,46 +935,203 @@ async function fetchTextWithLimit(targetUrl, maxBytes = MAX_M3U_BYTES, timeoutMs
   }
 }
 
-async function fetchXtreamJson(host, username, password, extraParams = '', timeoutMs = 6500) {
+async function fetchXtreamJson(host, username, password, extraParams = '', timeoutMs = 7500) {
   const cleanHost = normalizeServerHost(host);
   if (!cleanHost || !username || !password) {
-    return { ok: false, status: 400, data: null, error: 'Gecersiz Xtream sunucu bilgisi.' };
+    return {
+      ok: false,
+      status: 400,
+      data: null,
+      networkOrGeoBlocked: false,
+      error: 'Gecersiz Xtream sunucu bilgisi.',
+    };
   }
 
   const endpoint = `${cleanHost}/player_api.php?username=${encodeURIComponent(
     username,
   )}&password=${encodeURIComponent(password)}${extraParams ? `&${extraParams}` : ''}`;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const tryWithUa = async (ua, perAttemptMs) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), perAttemptMs);
+    try {
+      const res = await fetch(endpoint, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: {
+          Accept: 'application/json, text/plain, */*',
+          'User-Agent': ua,
+        },
+        signal: controller.signal,
+      });
 
-  try {
-    const res = await fetch(endpoint, {
-      method: 'GET',
-      redirect: 'follow',
-      headers: {
-        Accept: 'application/json, text/plain, */*',
-        'User-Agent': IPTV_PLAYER_UA,
-      },
-      signal: controller.signal,
-    });
+      if (!res.ok) {
+        return {
+          ok: false,
+          status: res.status,
+          data: null,
+          networkOrGeoBlocked: res.status === 403 || res.status === 429 || res.status >= 500,
+          error: `HTTP ${res.status}`,
+        };
+      }
 
-    if (!res.ok) {
-      return { ok: false, status: res.status, data: null, error: `HTTP ${res.status}` };
+      const rawText = await res.text();
+      const cleaned = String(rawText || '')
+        .replace(/^\uFEFF/, '')
+        .trim();
+      if (!cleaned || cleaned.startsWith('<')) {
+        return {
+          ok: false,
+          status: 502,
+          data: null,
+          networkOrGeoBlocked: true,
+          error: 'HTML veya korumali yanit dondu',
+        };
+      }
+
+      // Bazi PHP paneller JSON oncesine warning satiri basabiliyor; ilk { veya [ karakterinden itibaren coz
+      let jsonSlice = cleaned;
+      const firstBrace = cleaned.indexOf('{');
+      const firstBracket = cleaned.indexOf('[');
+      const startIdx =
+        firstBrace >= 0 && firstBracket >= 0
+          ? Math.min(firstBrace, firstBracket)
+          : Math.max(firstBrace, firstBracket);
+      if (startIdx > 0) {
+        jsonSlice = cleaned.slice(startIdx);
+      }
+
+      const data = JSON.parse(jsonSlice);
+      return { ok: true, status: 200, data, cleanHost, networkOrGeoBlocked: false };
+    } catch (err) {
+      return {
+        ok: false,
+        status: 504,
+        data: null,
+        networkOrGeoBlocked: true,
+        error: err instanceof Error ? err.message : 'Xtream sunucusu yanit vermedi',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const first = await tryWithUa(IPTV_PLAYER_UA, timeoutMs);
+  if (first.ok) return first;
+
+  // Ilk deneme UA filtrelemesine veya gecici ag hatasina takildiysa VLC kimligiyle ikinci sans ver
+  const second = await tryWithUa(VLC_PROBE_UA, Math.min(5500, timeoutMs));
+  if (second.ok) return second;
+
+  return first;
+}
+
+async function fetchXtreamGetPhpM3uFallback(host, username, password, timeoutMs = 7500) {
+  const cleanHost = normalizeServerHost(host);
+  if (!cleanHost || !username || !password) {
+    return { ok: false, usedUrl: '', text: '', networkOrGeoBlocked: false };
+  }
+
+  const candidateUrls = [
+    `${cleanHost}/get.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(
+      password,
+    )}&type=m3u_plus&output=ts`,
+    `${cleanHost}/get.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(
+      password,
+    )}&type=m3u`,
+  ];
+
+  let sawNetworkOr403 = false;
+  for (const u of candidateUrls) {
+    const resVlc = await fetchTextWithLimit(u, MAX_M3U_BYTES, timeoutMs, VLC_PROBE_UA);
+    const res =
+      resVlc.ok && resVlc.text
+        ? resVlc
+        : await fetchTextWithLimit(u, MAX_M3U_BYTES, Math.min(4500, timeoutMs), IPTV_PLAYER_UA);
+
+    if (res.ok && res.text) {
+      const trimmed = res.text.replace(/^\uFEFF/, '').trimStart();
+      if (
+        (trimmed.startsWith('#EXTM3U') || trimmed.includes('#EXTINF:')) &&
+        /https?:\/\//i.test(trimmed)
+      ) {
+        return { ok: true, usedUrl: u, text: res.text, networkOrGeoBlocked: false };
+      }
+    } else if (!res.status || res.status === 403 || res.status >= 500) {
+      sawNetworkOr403 = true;
+    }
+  }
+
+  return { ok: false, usedUrl: '', text: '', networkOrGeoBlocked: sawNetworkOr403 };
+}
+
+function parseSimpleM3uOnNode(rawM3uText) {
+  const lines = String(rawM3uText || '').split(/\r?\n/);
+  const categoriesMap = new Map();
+  const liveItems = [];
+  const vodItems = [];
+  let pending = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const t = lines[i].trim();
+    if (!t) continue;
+    if (t.startsWith('#EXTINF:')) {
+      const logoM = t.match(/tvg-logo="([^"]+)"/i);
+      const groupM = t.match(/group-title="([^"]+)"/i);
+      const cIdx = t.lastIndexOf(',');
+      const title = cIdx >= 0 ? t.slice(cIdx + 1).trim() : 'Kanal';
+      pending = {
+        name: title || 'Kanal',
+        poster: logoM?.[1]?.trim() || '',
+        group: groupM?.[1]?.trim() || 'Genel Liste',
+      };
+      continue;
+    }
+    if (t.startsWith('#')) continue;
+    if (!/^https?:\/\//i.test(t)) {
+      pending = null;
+      continue;
     }
 
-    const data = await res.json();
-    return { ok: true, status: 200, data, cleanHost };
-  } catch (err) {
-    return {
-      ok: false,
-      status: 502,
-      data: null,
-      error: err instanceof Error ? err.message : 'Xtream sunucusu yanit vermedi',
+    const cleanP = t.split('?')[0].toLowerCase();
+    const extMatch = cleanP.match(/\.([a-z0-9]{2,5})$/);
+    const ext = extMatch ? extMatch[1] : 'ts';
+    const isVod =
+      ['mp4', 'mkv', 'avi', 'mov', 'm4v', 'webm'].includes(ext) ||
+      cleanP.includes('/movie/') ||
+      cleanP.includes('/series/');
+    const groupName = pending?.group || 'Genel Liste';
+    const itemKind = isVod ? 'vod' : 'live';
+
+    const catMapKey = `${itemKind}::${groupName}`;
+    categoriesMap.set(catMapKey, {
+      id: groupName,
+      name: groupName,
+      kind: itemKind,
+    });
+
+    const entry = {
+      id: `m3ufb-${liveItems.length + vodItems.length}`,
+      kind: itemKind,
+      name: pending?.name || 'Yayin',
+      poster: pending?.poster || '',
+      rating: '',
+      year: '',
+      ext: isVod ? (ext === 'ts' ? 'mp4' : ext) : ext === 'm3u8' ? 'm3u8' : 'ts',
+      streamUrl: t,
+      group: groupName,
     };
-  } finally {
-    clearTimeout(timer);
+
+    if (isVod) {
+      vodItems.push(entry);
+    } else {
+      liveItems.push(entry);
+    }
+    pending = null;
+    if (liveItems.length + vodItems.length >= 6000) break;
   }
+
+  return { categoriesMap, liveItems, vodItems };
 }
 
 
@@ -1110,14 +1267,44 @@ function hasValidVideoMediaSignature(buf, isLiveStream = false) {
   return false;
 }
 
-async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = true) {
-  const tryOnce = async (ua) => {
+function extractRedirectCookiesNode(headers, existingCookie = '') {
+  const map = new Map();
+  if (existingCookie) {
+    for (const part of existingCookie.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq > 0) {
+        map.set(part.slice(0, eq).trim(), part.slice(eq + 1).trim());
+      }
+    }
+  }
+  const setCookies =
+    typeof headers?.getSetCookie === 'function'
+      ? headers.getSetCookie()
+      : headers?.get('set-cookie')
+      ? [headers.get('set-cookie')]
+      : [];
+  for (const raw of setCookies) {
+    if (!raw) continue;
+    const firstPair = String(raw).split(';')[0] || '';
+    const eq = firstPair.indexOf('=');
+    if (eq > 0) {
+      map.set(firstPair.slice(0, eq).trim(), firstPair.slice(eq + 1).trim());
+    }
+  }
+  return Array.from(map.entries())
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
+}
+
+async function fetchInitialStreamBytes(targetUrl, timeoutMs = 5600, useRange = true) {
+  const tryOnce = async (ua, rangeEnabled, attemptTimeoutMs) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const timer = setTimeout(() => controller.abort(), attemptTimeoutMs);
     let curUrl = targetUrl;
+    let curCookie = '';
 
     try {
-      for (let hop = 0; hop < 4; hop += 1) {
+      for (let hop = 0; hop < 5; hop += 1) {
         let parsed;
         try {
           parsed = new URL(curUrl);
@@ -1131,8 +1318,9 @@ async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = t
         const headers = {
           Accept: '*/*',
           'User-Agent': ua,
+          ...(curCookie ? { Cookie: curCookie } : {}),
         };
-        if (useRange) {
+        if (rangeEnabled) {
           headers.Range = 'bytes=0-16383';
         }
 
@@ -1143,8 +1331,15 @@ async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = t
           signal: controller.signal,
         });
 
+        curCookie = extractRedirectCookiesNode(res.headers, curCookie);
+
         if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
           const nextUrl = new URL(res.headers.get('location').trim(), curUrl).href;
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore
+          }
           if (nextUrl && nextUrl !== curUrl) {
             curUrl = nextUrl;
             continue;
@@ -1152,11 +1347,21 @@ async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = t
         }
 
         if (!res.ok && res.status !== 206) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore
+          }
           return { ok: false, status: res.status };
         }
 
         const cType = String(res.headers.get('content-type') || '').toLowerCase();
         if (cType.includes('text/html') || cType.includes('application/json')) {
+          try {
+            await res.body?.cancel();
+          } catch {
+            // Ignore
+          }
           return { ok: false, status: 403 };
         }
 
@@ -1208,11 +1413,23 @@ async function fetchInitialStreamBytes(targetUrl, timeoutMs = 2200, useRange = t
     }
   };
 
-  const first = await tryOnce(USER_AGENT);
+  // KRITIK: Once gercek IPTV oynatici kimligi (VLC) ile dene!
+  // Bircok Xtream sunucusu Chrome User-Agent gordugunde baglantiyi cevapsiz birakip 504'e dusurur!
+  const first = await tryOnce(VLC_PROBE_UA, useRange, timeoutMs);
   if (first.ok) return first;
-  if (first.status === 401 || first.status === 403 || first.status === 405) {
-    return tryOnce(VLC_PROBE_UA);
+
+  // Range basligina 400/416 donduyse Range olmadan tekrar dene
+  if (useRange && (first.status === 400 || first.status === 416)) {
+    const noRange = await tryOnce(VLC_PROBE_UA, false, Math.min(4200, timeoutMs));
+    if (noRange.ok) return noRange;
   }
+
+  // Zaman asimi disindaki HTTP redlerinde (401/403/404/405/406) IPTVSmartersPro kimligiyle yedek dene
+  if (first.status !== 504) {
+    const second = await tryOnce(IPTV_PLAYER_UA, useRange, Math.min(4200, timeoutMs));
+    if (second.ok) return second;
+  }
+
   return first;
 }
 
@@ -1236,8 +1453,8 @@ function pickFirstNonCommentUriFromM3u8(m3u8Text, baseUrl) {
   return null;
 }
 
-async function verifyLiveCandidatePlayable(candidate, timeoutMs = 2300) {
-  // 1. Varsa dogrudan MPEG-TS (.ts) adresini dene (tek-soket, en hizli dogrulama)
+async function verifyLiveCandidatePlayable(candidate, timeoutMs = 5600) {
+  // 1. Varsa dogrudan MPEG-TS (.ts) adresini VLC kimligiyle ve yeterli uyanma suresiyle dene
   if (candidate.tsUrl) {
     const tsAttempt = await fetchInitialStreamBytes(candidate.tsUrl, timeoutMs, false);
     if (tsAttempt.ok && tsAttempt.buf && tsAttempt.buf.length > 0) {
@@ -1246,7 +1463,7 @@ async function verifyLiveCandidatePlayable(candidate, timeoutMs = 2300) {
         const fullTxt = tsAttempt.buf.toString('utf-8');
         const nextPick = pickFirstNonCommentUriFromM3u8(fullTxt, tsAttempt.finalUrl);
         if (nextPick?.uri) {
-          const segRes = await fetchInitialStreamBytes(nextPick.uri, 1800, true);
+          const segRes = await fetchInitialStreamBytes(nextPick.uri, 3800, true);
           if (segRes.ok && hasValidVideoMediaSignature(segRes.buf, true)) return true;
         }
       } else if (hasValidVideoMediaSignature(tsAttempt.buf, true)) {
@@ -1255,24 +1472,24 @@ async function verifyLiveCandidatePlayable(candidate, timeoutMs = 2300) {
     }
   }
 
-  // 2. HLS (.m3u8) adresini ve icindeki ilk gercek medya parcasini dogrula
+  // 2. HLS (.m3u8) adresini VLC kimligiyle dogrula
   if (candidate.m3u8Url) {
-    const plRes = await fetchTextWithLimit(candidate.m3u8Url, 96000, timeoutMs, USER_AGENT);
+    const plRes = await fetchTextWithLimit(candidate.m3u8Url, 96000, timeoutMs, VLC_PROBE_UA);
     const effectivePl =
       plRes.ok && plRes.text.includes('#EXTM3U')
         ? plRes
-        : await fetchTextWithLimit(candidate.m3u8Url, 96000, 1800, VLC_PROBE_UA);
+        : await fetchTextWithLimit(candidate.m3u8Url, 96000, 3400, IPTV_PLAYER_UA);
 
     if (effectivePl.ok && effectivePl.text.includes('#EXTM3U')) {
       let firstPick = pickFirstNonCommentUriFromM3u8(effectivePl.text, candidate.m3u8Url);
       if (firstPick?.uri && firstPick.isMasterVariant) {
-        const subPl = await fetchTextWithLimit(firstPick.uri, 96000, 1800, USER_AGENT);
+        const subPl = await fetchTextWithLimit(firstPick.uri, 96000, 3400, VLC_PROBE_UA);
         if (subPl.ok && subPl.text.includes('#EXTM3U')) {
           firstPick = pickFirstNonCommentUriFromM3u8(subPl.text, firstPick.uri);
         }
       }
       if (firstPick?.uri) {
-        const segRes = await fetchInitialStreamBytes(firstPick.uri, 1900, true);
+        const segRes = await fetchInitialStreamBytes(firstPick.uri, 4200, true);
         if (segRes.ok && hasValidVideoMediaSignature(segRes.buf, true)) {
           return true;
         }
@@ -1283,50 +1500,56 @@ async function verifyLiveCandidatePlayable(candidate, timeoutMs = 2300) {
   return false;
 }
 
-async function verifyVodCandidatePlayable(candidate, timeoutMs = 2300) {
+async function verifyVodCandidatePlayable(candidate, timeoutMs = 5600) {
   if (!candidate.vodUrl) return false;
   const vodRes = await fetchInitialStreamBytes(candidate.vodUrl, timeoutMs, true);
   if (!vodRes.ok || !vodRes.buf) return false;
   return hasValidVideoMediaSignature(vodRes.buf, false);
 }
 
-async function runSequentialMultiCandidateProbe(liveCandidates, vodCandidates, totalBudgetMs = 9200) {
+async function runSequentialMultiCandidateProbe(
+  liveCandidates,
+  vodCandidates,
+  totalBudgetMs = 16000,
+  maxConnections = 2,
+) {
   const deadline = Date.now() + totalBudgetMs;
+  const slotReleaseDelayMs = maxConnections <= 1 ? 700 : 380;
+  const cappedLive = liveCandidates.slice(0, 3);
+  const cappedVod = vodCandidates.slice(0, 3);
 
   let liveTestedCount = 0;
-  let liveWorks = liveCandidates.length > 0 ? false : null;
+  let liveWorks = cappedLive.length > 0 ? false : null;
   let workingLiveSample = '';
 
-  for (let i = 0; i < liveCandidates.length; i += 1) {
-    if (Date.now() > deadline - 1000) break;
-    const cand = liveCandidates[i];
+  for (let i = 0; i < cappedLive.length; i += 1) {
+    if (Date.now() > deadline - 1800) break;
+    const cand = cappedLive[i];
     liveTestedCount += 1;
-    const ok = await verifyLiveCandidatePlayable(cand, 2100);
+    const ok = await verifyLiveCandidatePlayable(cand, 5400);
+    await sleepMs(slotReleaseDelayMs);
     if (ok) {
       liveWorks = true;
       workingLiveSample = cand.name || '';
-      await sleepMs(65);
       break;
     }
-    await sleepMs(65);
   }
 
   let vodTestedCount = 0;
-  let vodWorks = vodCandidates.length > 0 ? false : null;
+  let vodWorks = cappedVod.length > 0 ? false : null;
   let workingVodSample = '';
 
-  for (let i = 0; i < vodCandidates.length; i += 1) {
-    if (Date.now() > deadline - 700) break;
-    const cand = vodCandidates[i];
+  for (let i = 0; i < cappedVod.length; i += 1) {
+    if (Date.now() > deadline - 1500) break;
+    const cand = cappedVod[i];
     vodTestedCount += 1;
-    const ok = await verifyVodCandidatePlayable(cand, 2100);
+    const ok = await verifyVodCandidatePlayable(cand, 5400);
+    await sleepMs(slotReleaseDelayMs);
     if (ok) {
       vodWorks = true;
       workingVodSample = cand.name || '';
-      await sleepMs(65);
       break;
     }
-    await sleepMs(65);
   }
 
   return {
@@ -1486,6 +1709,8 @@ async function collectXtreamDispersedProbeCandidates(cleanHost, username, passwo
 // Kullanici arka arkaya "LOTR", "Bein", "Fenerbahce" arattiginda ayni sunucuyu tekrar indirmeden milisaniyede yanitlar!
 const xtreamCatalogSearchCache = new Map();
 const XTREAM_SEARCH_CACHE_TTL_MS = 150 * 1000;
+const xtreamCategoryItemsRawCache = new Map();
+const XTREAM_CATEGORY_CACHE_TTL_MS = 150 * 1000;
 
 function foldTrSearchTextNode(input) {
   return String(input || '')
@@ -2351,35 +2576,83 @@ export default async function handler(req, res) {
     });
   }
 
-  // 2. Xtream Sunucu Canlilik, Kapasite + Istege Bagli 5-Adayli Gercek Yayin Dogrulamasi (&probe=1)
+  // 2. Xtream Sunucu Canlilik, Kapasite + VLC-Oncelikli & get.php Yedekli Gercek Yayin Dogrulamasi (&probe=1)
   if (action === 'check_xtream') {
     const host = firstParam(req.query?.host);
     const username = firstParam(req.query?.username);
     const password = firstParam(req.query?.password);
     const shouldProbeStreams = firstParam(req.query?.probe) === '1';
 
-    const apiRes = await fetchXtreamJson(host, username, password, '', 5500);
+    const apiRes = await fetchXtreamJson(host, username, password, '', 7200);
     if (!apiRes.ok || !apiRes.data || typeof apiRes.data !== 'object') {
+      // player_api.php kapali/engelli ise pes etmeden once dogrudan get.php M3U kapisi acik mi kontrol et!
+      const getPhpFb = await fetchXtreamGetPhpM3uFallback(host, username, password, 7500);
+      if (getPhpFb.ok && getPhpFb.text) {
+        const parsedFb = parseSimpleM3uOnNode(getPhpFb.text);
+        let fbProbe = null;
+        if (shouldProbeStreams) {
+          const liveCands = pickDispersedItems(
+            parsedFb.liveItems.filter((it) => !isFakeSeparatorOrBannerTitle(it.name)),
+            3,
+          ).map((it) => ({
+            name: it.name,
+            ...(it.ext === 'm3u8' ? { m3u8Url: it.streamUrl } : { tsUrl: it.streamUrl }),
+          }));
+          const vodCands = pickDispersedItems(
+            parsedFb.vodItems.filter((it) => !isFakeSeparatorOrBannerTitle(it.name)),
+            3,
+          ).map((it) => ({
+            name: it.name,
+            vodUrl: it.streamUrl,
+          }));
+          fbProbe = await runSequentialMultiCandidateProbe(liveCands, vodCands, 14500, 1);
+        }
+
+        res.setHeader('Cache-Control', 'no-store');
+        return res.status(200).json({
+          ok: true,
+          reachable: true,
+          active: true,
+          status: 'M3U_FALLBACK',
+          m3uFallbackUrl: getPhpFb.usedUrl,
+          activeCons: 0,
+          maxCons: 1,
+          expAtMs: null,
+          ...(fbProbe || {}),
+        });
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
       return res.status(200).json({
         ok: true,
         reachable: false,
         active: false,
         status: 'Offline',
+        cloudBlockedPossible: Boolean(apiRes.networkOrGeoBlocked || getPhpFb.networkOrGeoBlocked),
         error: apiRes.error || 'Sunucuya ulasilamadi',
       });
     }
 
     const uInfo = apiRes.data.user_info || {};
+    const statusLower = String(uInfo.status || '').trim().toLowerCase();
+    const explicitlyBadStatus =
+      statusLower === 'expired' ||
+      statusLower === 'banned' ||
+      statusLower === 'disabled' ||
+      statusLower === 'blocked';
     const auth =
-      Number(uInfo.auth || 0) === 1 || String(uInfo.status || '').toLowerCase() === 'active';
+      Number(uInfo.auth || 0) === 1 ||
+      statusLower === 'active' ||
+      (Boolean(apiRes.data.server_info) && uInfo.auth !== 0 && !explicitlyBadStatus);
     const rawStatus = String(uInfo.status || (auth ? 'Active' : 'Invalid'));
-    const isActive = auth && rawStatus.toLowerCase() === 'active';
+    const isActive = auth && !explicitlyBadStatus;
     const activeCons = Number.parseInt(String(uInfo.active_cons ?? '0'), 10) || 0;
-    const maxCons = Number.parseInt(String(uInfo.max_connections ?? '1'), 10) || 1;
+    const maxCons = Math.max(1, Number.parseInt(String(uInfo.max_connections ?? '1'), 10) || 1);
     const expRaw = uInfo.exp_date ? Number.parseInt(String(uInfo.exp_date), 10) : 0;
     const expAtMs = expRaw > 100000000 ? expRaw * 1000 : null;
     const isExpiredByTime = expAtMs !== null && expAtMs < Date.now();
     const accountActive = isActive && !isExpiredByTime;
+    const isSeatCurrentlyFull = accountActive && activeCons >= maxCons;
 
     let probeSummary = null;
     if (accountActive && shouldProbeStreams && apiRes.cleanHost) {
@@ -2388,11 +2661,36 @@ export default async function handler(req, res) {
         username,
         password,
       );
-      probeSummary = await runSequentialMultiCandidateProbe(
+      const rawProbe = await runSequentialMultiCandidateProbe(
         liveCandidates,
         vodCandidates,
-        9200,
+        15500,
+        maxCons,
       );
+
+      if (
+        isSeatCurrentlyFull &&
+        rawProbe.liveWorks !== true &&
+        rawProbe.vodWorks !== true
+      ) {
+        // 1/1 koltuk o an baska bir istemcide doluysa "Yayin Kilitli" damgasi VURMA!
+        probeSummary = {
+          streamProbed: false,
+          liveWorks: null,
+          vodWorks: null,
+          liveTestedCount: rawProbe.liveTestedCount,
+          vodTestedCount: rawProbe.vodTestedCount,
+          workingSampleName: '',
+          probeUncertainReason: 'seat_busy',
+        };
+      } else {
+        probeSummary = {
+          ...rawProbe,
+          ...(rawProbe.liveWorks !== true && rawProbe.vodWorks !== true
+            ? { cloudBlockedPossible: true }
+            : {}),
+        };
+      }
     }
 
     res.setHeader('Cache-Control', 'no-store');
@@ -2512,8 +2810,22 @@ export default async function handler(req, res) {
         ? 'get_live_categories'
         : 'get_vod_categories';
 
-    const apiRes = await fetchXtreamJson(host, username, password, `action=${apiAction}`, 7000);
+    const apiRes = await fetchXtreamJson(host, username, password, `action=${apiAction}`, 7500);
     if (!apiRes.ok || !Array.isArray(apiRes.data)) {
+      if (kind !== 'series') {
+        const fb = await fetchXtreamGetPhpM3uFallback(host, username, password, 7500);
+        if (fb.ok && fb.text) {
+          const parsedFb = parseSimpleM3uOnNode(fb.text);
+          const targetKind = kind === 'live' ? 'live' : 'vod';
+          const fbCats = Array.from(parsedFb.categoriesMap.values())
+            .filter((c) => c.kind === targetKind)
+            .map((c) => ({ id: c.id, name: c.name }));
+          if (fbCats.length > 0) {
+            res.setHeader('Cache-Control', 'no-store');
+            return res.status(200).json({ ok: true, categories: fbCats });
+          }
+        }
+      }
       return res.status(200).json({
         ok: false,
         error: apiRes.error || 'Kategoriler alinamadi.',
@@ -2532,13 +2844,19 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, categories });
   }
 
-  // 4. Xtream Klasor Icerikleri (VOD Film | Dizi | Canli Kanal)
+  // 4. Xtream Klasor Icerikleri (VOD Film | Dizi | Canli Kanal • Sayfalamali offset/limit Destekli)
   if (action === 'xtream_items') {
     const host = firstParam(req.query?.host);
     const username = firstParam(req.query?.username);
     const password = firstParam(req.query?.password);
     const kind = firstParam(req.query?.kind).toLowerCase();
     const categoryId = firstParam(req.query?.categoryId);
+    const offsetRaw = Number.parseInt(firstParam(req.query?.offset) || '0', 10);
+    const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
+    const defaultLimit = categoryId && categoryId !== 'all' ? 600 : 300;
+    const limitRaw = Number.parseInt(firstParam(req.query?.limit) || String(defaultLimit), 10);
+    const limit =
+      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(1200, limitRaw) : defaultLimit;
 
     const apiAction =
       kind === 'series'
@@ -2552,18 +2870,63 @@ export default async function handler(req, res) {
         ? `action=${apiAction}&category_id=${encodeURIComponent(categoryId)}`
         : `action=${apiAction}`;
 
-    const apiRes = await fetchXtreamJson(host, username, password, catQuery, 8500);
-    if (!apiRes.ok || !Array.isArray(apiRes.data)) {
-      return res.status(200).json({
-        ok: false,
-        error: apiRes.error || 'Icerik listesi alinamadi.',
-        items: [],
-      });
+    const cleanHostCheck = normalizeServerHost(host);
+    const rawCacheKey = `${cleanHostCheck}|${username}|${password}|${catQuery}`;
+    const cachedRaw = xtreamCategoryItemsRawCache.get(rawCacheKey);
+
+    let rawDataArray = null;
+    let cleanHost = cleanHostCheck;
+
+    if (cachedRaw && cachedRaw.expiresAt > Date.now()) {
+      rawDataArray = cachedRaw.data;
+      cleanHost = cachedRaw.cleanHost;
+    } else {
+      const apiRes = await fetchXtreamJson(host, username, password, catQuery, 8500);
+      if (!apiRes.ok || !Array.isArray(apiRes.data)) {
+        if (kind !== 'series') {
+          const fb = await fetchXtreamGetPhpM3uFallback(host, username, password, 7500);
+          if (fb.ok && fb.text) {
+            const parsedFb = parseSimpleM3uOnNode(fb.text);
+            const pool = kind === 'live' ? parsedFb.liveItems : parsedFb.vodItems;
+            const filtered =
+              categoryId && categoryId !== 'all'
+                ? pool.filter((it) => it.group === categoryId)
+                : pool;
+            const pageSlice = filtered.slice(offset, offset + limit);
+            res.setHeader('Cache-Control', 'no-store');
+            return res.status(200).json({
+              ok: true,
+              totalAvailable: filtered.length,
+              hasMore: offset + pageSlice.length < filtered.length,
+              nextOffset: offset + pageSlice.length,
+              items: pageSlice,
+            });
+          }
+        }
+        return res.status(200).json({
+          ok: false,
+          error: apiRes.error || 'Icerik listesi alinamadi.',
+          items: [],
+        });
+      }
+      rawDataArray = apiRes.data;
+      cleanHost = apiRes.cleanHost;
+      if (rawDataArray.length <= 80000) {
+        if (xtreamCategoryItemsRawCache.size >= 12) {
+          const oldest = xtreamCategoryItemsRawCache.keys().next().value;
+          if (oldest) xtreamCategoryItemsRawCache.delete(oldest);
+        }
+        xtreamCategoryItemsRawCache.set(rawCacheKey, {
+          data: rawDataArray,
+          cleanHost,
+          expiresAt: Date.now() + XTREAM_CATEGORY_CACHE_TTL_MS,
+        });
+      }
     }
 
-    const cleanHost = apiRes.cleanHost;
-    const limit = categoryId && categoryId !== 'all' ? 600 : 240;
-    const sliced = apiRes.data.slice(0, limit);
+    const sliced = rawDataArray.slice(offset, offset + limit);
+    const nextOffset = offset + sliced.length;
+    const hasMore = nextOffset < rawDataArray.length;
 
     const items = sliced
       .map((raw) => {
@@ -2635,7 +2998,9 @@ export default async function handler(req, res) {
     res.setHeader('Cache-Control', 'public, max-age=180');
     return res.status(200).json({
       ok: true,
-      totalAvailable: apiRes.data.length,
+      totalAvailable: rawDataArray.length,
+      hasMore,
+      nextOffset,
       items,
     });
   }
@@ -3162,12 +3527,19 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, categories });
   }
 
-  // 9. STB Portal Klasor Icerikleri (live | vod | series • Hizli Coklu Sayfa Cekimi)
+  // 9. STB Portal Klasor Icerikleri (live | vod | series • Gercek Sayfalama + Basa Sarma / Tekrar Korumali!)
   if (action === 'portal_items') {
     const rawPortal = firstParam(req.query?.portal);
     const macList = parseMacListIptvNode(firstParam(req.query?.macs));
     const kind = firstParam(req.query?.kind).toLowerCase() || 'vod';
     const categoryId = firstParam(req.query?.categoryId) || '*';
+    const startPageRaw = Number.parseInt(firstParam(req.query?.startPage) || '1', 10);
+    const startPage = Number.isFinite(startPageRaw) && startPageRaw >= 1 ? startPageRaw : 1;
+    const pagesToFetchRaw = Number.parseInt(firstParam(req.query?.pages) || '8', 10);
+    const pagesToFetch =
+      Number.isFinite(pagesToFetchRaw) && pagesToFetchRaw >= 1
+        ? Math.min(12, pagesToFetchRaw)
+        : 8;
 
     const sess = await getFirstActivePortalSession(rawPortal, macList);
     if (!sess) {
@@ -3181,6 +3553,9 @@ export default async function handler(req, res) {
     const portalOrigin = new URL(sess.canonicalPortalUrl).origin;
     const activeMacsForStream = [sess.mac, ...macList.filter((m) => m !== sess.mac)].slice(0, 8);
 
+    // KRITIK: Ust duzey VOD/Dizi listesinde movie_id=0 / season_id=0 GONDERME!
+    // StreamCreed / XUI tabanli portallarda movie_id parametresi isset() kontrolune takilip
+    // p (sayfa) numarasini yok sayarak surekli 1. sayfayi (basa sararak) donduruyordu!
     const fetchPage = async (rpcType, pageNum) => {
       const params =
         rpcType === 'itv'
@@ -3190,16 +3565,15 @@ export default async function handler(req, res) {
               genre: categoryId === 'all' ? '*' : categoryId,
               force_ch_link_check: '0',
               p: String(pageNum),
+              page: String(pageNum),
               sortby: 'number',
             }
           : {
               type: rpcType,
               action: 'get_ordered_list',
               category: categoryId === 'all' ? '*' : categoryId,
-              movie_id: '0',
-              season_id: '0',
-              episode_id: '0',
               p: String(pageNum),
+              page: String(pageNum),
               sortby: 'added',
             };
       return callPortalRpcNode(
@@ -3212,35 +3586,114 @@ export default async function handler(req, res) {
       );
     };
 
-    let targetRpcType = kind === 'live' ? 'itv' : kind === 'series' ? 'series' : 'vod';
-    let p1 = await fetchPage(targetRpcType, 1);
-    let p1Data = Array.isArray(p1.data?.js?.data) ? p1.data.js.data : [];
+    const getRawSignature = (raw) => {
+      const idPart = String(raw?.id ?? '').trim();
+      const cmdPart = String(raw?.cmd ?? '').trim();
+      const namePart = String(raw?.name || raw?.o_name || '').trim();
+      return `${idPart}|${cmdPart || namePart}`;
+    };
 
-    // Bazi portallarda diziler type=vod icinde is_series=1 olarak tutulur
-    if (kind === 'series' && p1Data.length === 0) {
+    let targetRpcType = kind === 'live' ? 'itv' : kind === 'series' ? 'series' : 'vod';
+    let firstRes = await fetchPage(targetRpcType, startPage);
+    let firstData = Array.isArray(firstRes.data?.js?.data) ? firstRes.data.js.data : [];
+
+    if (kind === 'series' && firstData.length === 0) {
       targetRpcType = 'vod';
-      p1 = await fetchPage('vod', 1);
-      p1Data = Array.isArray(p1.data?.js?.data) ? p1.data.js.data : [];
+      firstRes = await fetchPage('vod', startPage);
+      firstData = Array.isArray(firstRes.data?.js?.data) ? firstRes.data.js.data : [];
     }
 
-    const totalItems = Number(p1.data?.js?.total_items ?? p1Data.length);
-    const perPage = Math.max(1, Number(p1.data?.js?.max_page_items ?? (p1Data.length || 14)));
-    const totalPages = Math.ceil(totalItems / perPage);
-    const extraPagesToFetch = Math.min(5, Math.max(0, totalPages - 1));
+    const totalItems = Number(firstRes.data?.js?.total_items ?? firstData.length);
+    const perPage = Math.max(
+      1,
+      Number(firstRes.data?.js?.max_page_items ?? (firstData.length || 14)),
+    );
+    const totalPages = Math.max(1, Math.ceil(totalItems / perPage));
 
-    let combinedRaw = [...p1Data];
-    if (extraPagesToFetch > 0) {
-      const extraPromises = [];
-      for (let pNum = 2; pNum <= 1 + extraPagesToFetch; pNum += 1) {
-        extraPromises.push(fetchPage(targetRpcType, pNum));
+    const seenSignatures = new Set();
+    const combinedRaw = [];
+
+    for (const row of firstData) {
+      const sig = getRawSignature(row);
+      if (!seenSignatures.has(sig)) {
+        seenSignatures.add(sig);
+        combinedRaw.push(row);
       }
-      const extraResults = await Promise.all(extraPromises);
-      for (const er of extraResults) {
-        if (Array.isArray(er.data?.js?.data)) {
-          combinedRaw.push(...er.data.js.data);
+    }
+
+    // Sayfalama p=1'i tekrar mi donduruyor (basa sarma bug'i) kontrol etmek icin startPage > 1 ise p=1 imzasini da cikar
+    if (startPage > 1 && combinedRaw.length > 0) {
+      const p1Check = await fetchPage(targetRpcType, 1);
+      const p1Rows = Array.isArray(p1Check.data?.js?.data) ? p1Check.data.js.data : [];
+      if (p1Rows.length > 0) {
+        const p1Sigs = new Set(p1Rows.map((r) => getRawSignature(r)));
+        const nonRepeating = combinedRaw.filter((r) => !p1Sigs.has(getRawSignature(r)));
+        if (nonRepeating.length === 0) {
+          // Portal sayfa parametresini desteklemiyor ve 1. sayfaya basa sardi! Bos dondur ve hasMore=false yap!
+          res.setHeader('Cache-Control', 'no-store');
+          return res.status(200).json({
+            ok: true,
+            totalAvailable: totalItems,
+            hasMore: false,
+            nextPortalPage: null,
+            items: [],
+          });
         }
       }
     }
+
+    const lastTargetPage = Math.min(totalPages, startPage + pagesToFetch - 1);
+    let highestValidPage = startPage;
+    let portalWrappedOrStopped = firstData.length === 0 || startPage >= totalPages;
+
+    // 4'erli kontrollu dalgalar halinde sonraki sayfalari cek; eger bir sayfa hic yeni kayit getirmezse (basa sardiysa) aninda dur!
+    const WAVE_SIZE = 4;
+    for (
+      let waveStart = startPage + 1;
+      waveStart <= lastTargetPage && !portalWrappedOrStopped;
+      waveStart += WAVE_SIZE
+    ) {
+      const waveEnd = Math.min(lastTargetPage, waveStart + WAVE_SIZE - 1);
+      const pageNums = [];
+      for (let pNum = waveStart; pNum <= waveEnd; pNum += 1) {
+        pageNums.push(pNum);
+      }
+
+      const waveResults = await Promise.all(
+        pageNums.map((pNum) => fetchPage(targetRpcType, pNum)),
+      );
+
+      for (let wIdx = 0; wIdx < waveResults.length; wIdx += 1) {
+        const pageNum = pageNums[wIdx];
+        const rows = Array.isArray(waveResults[wIdx].data?.js?.data)
+          ? waveResults[wIdx].data.js.data
+          : [];
+        if (rows.length === 0) {
+          portalWrappedOrStopped = true;
+          break;
+        }
+
+        let addedFromThisPage = 0;
+        for (const row of rows) {
+          const sig = getRawSignature(row);
+          if (!seenSignatures.has(sig)) {
+            seenSignatures.add(sig);
+            combinedRaw.push(row);
+            addedFromThisPage += 1;
+          }
+        }
+
+        // Eger gelen sayfadaki tum filmler zaten mevcutsa portal 1. sayfaya basa sarmis demektir -> ANINDA DUR!
+        if (addedFromThisPage === 0) {
+          portalWrappedOrStopped = true;
+          break;
+        }
+        highestValidPage = pageNum;
+      }
+    }
+
+    const hasMorePortalPages = !portalWrappedOrStopped && highestValidPage < totalPages;
+    const nextPortalPage = hasMorePortalPages ? highestValidPage + 1 : null;
 
     const items = combinedRaw
       .map((raw, idx) => {
@@ -3336,7 +3789,9 @@ export default async function handler(req, res) {
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).json({
       ok: true,
-      totalAvailable: totalItems,
+      totalAvailable: hasMorePortalPages ? totalItems : Math.max(combinedRaw.length, items.length),
+      hasMore: hasMorePortalPages,
+      nextPortalPage,
       items,
     });
   }

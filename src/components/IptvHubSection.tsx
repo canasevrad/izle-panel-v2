@@ -15,6 +15,7 @@ import {
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
   consumeStagedExtensionIptvBatch,
+  deduplicateCatalogItems,
   discoverFreshIptvHunterSources,
   fetchRemoteRawM3uText,
   fetchXtreamCategories,
@@ -57,7 +58,7 @@ import {
   setLocalIptvVaultUpdatedAt,
   sortGlobalSearchResultsWithTrPriority,
   sortIptvFoldersWithTrPriority,
-  sortIptvItemsWithTrPriority,
+  sortIptvItemsPreservingBatches,
   sortIptvServersByQuality,
   subscribeChromeForumHunter,
   toggleIptvFavoriteItem,
@@ -65,6 +66,7 @@ import {
   type IptvCatalogItem,
   type IptvCategoryFolder,
   type IptvFavoriteItem,
+  type IptvFolderPaginationMeta,
   type IptvGlobalSearchScope,
   type IptvHunterSource,
   type IptvLeftDeckTab,
@@ -109,6 +111,25 @@ type IptvHubSectionProps = {
   onSwitchToCinema: () => void;
 };
 
+function buildIptvRenderViewKey(params: {
+  isGlobalSearchActive: boolean;
+  globalSubmittedQuery: string;
+  globalKindFilter: IptvGlobalSearchScope;
+  globalServerFilterId: string;
+  contextKey: string;
+  selectedFolderId: string;
+  itemSearch: string;
+}): string {
+  if (params.isGlobalSearchActive) {
+    return `global::${params.globalSubmittedQuery.trim().toLowerCase()}::${
+      params.globalKindFilter
+    }::${params.globalServerFilterId}`;
+  }
+  return `folder::${params.contextKey}::${params.selectedFolderId}::${params.itemSearch
+    .trim()
+    .toLowerCase()}`;
+}
+
 function resolveInitialSnapshot() {
   const initialServers = sortIptvServersByQuality(loadSavedIptvServers());
   const session = loadIptvUiSession();
@@ -129,6 +150,7 @@ function resolveInitialSnapshot() {
   let initialFolders: IptvCategoryFolder[] = [];
   let initialFolderId = '';
   let initialItems: IptvCatalogItem[] = [];
+  let initialPagination: IptvFolderPaginationMeta | null = null;
   let initialM3uByFolder: Record<string, IptvCatalogItem[]> = {};
   let initialM3uAll: IptvCatalogItem[] = [];
 
@@ -146,8 +168,9 @@ function resolveInitialSnapshot() {
           ? rememberedFolder
           : orderedInit[0]?.id ?? cachedFolders[0].id;
       initialFolderId = validRemembered;
-      initialItems =
-        iptvRuntimeCache.itemsByContextFolder.get(`${ctxKey}::${validRemembered}`) ?? [];
+      const cacheItemKey = `${ctxKey}::${validRemembered}`;
+      initialItems = iptvRuntimeCache.itemsByContextFolder.get(cacheItemKey) ?? [];
+      initialPagination = iptvRuntimeCache.paginationByContextFolder.get(cacheItemKey) ?? null;
     }
   } else if (matchedServer) {
     const cachedM3u = iptvRuntimeCache.parsedM3uByServerKey.get(serverKey);
@@ -168,8 +191,35 @@ function resolveInitialSnapshot() {
       initialFolderId = validRemembered;
       initialItems =
         validRemembered === '__all__'
-          ? cachedM3u.allItems.slice(0, 500)
+          ? cachedM3u.allItems
           : cachedM3u.itemsByFolder[validRemembered] ?? [];
+    }
+  }
+
+  const gs = iptvRuntimeCache.globalSearch;
+  const initialViewKey = buildIptvRenderViewKey({
+    isGlobalSearchActive: gs.isActive,
+    globalSubmittedQuery: gs.submittedQuery,
+    globalKindFilter: gs.kindFilter,
+    globalServerFilterId: gs.serverFilterId,
+    contextKey: ctxKey,
+    selectedFolderId: initialFolderId,
+    itemSearch: iptvRuntimeCache.itemSearch,
+  });
+
+  let initialRenderLimit =
+    iptvRuntimeCache.renderLimitByViewKey.get(initialViewKey) ?? TV_PAGE_RENDER_BATCH;
+
+  // Filmden geri donuldugunde son oynatilan kart 60'in ilerisindeyse (orn. 145. film),
+  // limit otomatik genisletilir ki sayfa yuksekligi ve kaydirma hizasi birebir korunsun!
+  if (iptvRuntimeCache.lastPlayedItemId) {
+    const poolToCheck = gs.isActive
+      ? gs.results
+      : sortIptvItemsPreservingBatches(initialItems, session.prioritizeTrFolders);
+    const playedIdx = poolToCheck.findIndex((it) => it.id === iptvRuntimeCache.lastPlayedItemId);
+    if (playedIdx >= initialRenderLimit) {
+      initialRenderLimit =
+        Math.ceil((playedIdx + 1) / TV_PAGE_RENDER_BATCH) * TV_PAGE_RENDER_BATCH;
     }
   }
 
@@ -180,8 +230,11 @@ function resolveInitialSnapshot() {
     initialFolders,
     initialFolderId,
     initialItems,
+    initialPagination,
     initialM3uByFolder,
     initialM3uAll,
+    initialViewKey,
+    initialRenderLimit,
   };
 }
 
@@ -312,10 +365,15 @@ export function IptvHubSection({
   const [selectedSeason, setSelectedSeason] = useState<number>(1);
   const [isLoadingEpisodes, setIsLoadingEpisodes] = useState(false);
 
-  const [renderLimit, setRenderLimit] = useState<number>(TV_PAGE_RENDER_BATCH);
+  const [renderLimit, setRenderLimit] = useState<number>(snap.initialRenderLimit);
+  const [folderPagination, setFolderPagination] = useState<IptvFolderPaginationMeta | null>(
+    snap.initialPagination,
+  );
+  const [isLoadingMoreItems, setIsLoadingMoreItems] = useState<boolean>(false);
   const [focusedCardIndex, setFocusedCardIndex] = useState<number>(-1);
   const [focusedEpisodeIndex, setFocusedEpisodeIndex] = useState<number>(0);
   const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'saving' | 'synced'>('idle');
+  const prevViewKeyRef = useRef<string>(snap.initialViewKey);
 
   const poolScrollRef = useRef<HTMLDivElement | null>(null);
   const activeServerCardRef = useRef<HTMLDivElement | null>(null);
@@ -609,14 +667,40 @@ export function IptvHubSection({
       activeServerCardRef.current.scrollIntoView({ block: 'nearest' });
     }
 
-    if (iptvRuntimeCache.windowScrollY > 0) {
-      const targetY = iptvRuntimeCache.windowScrollY;
-      const rafId = window.requestAnimationFrame(() => {
+    const targetY = iptvRuntimeCache.windowScrollY;
+    const playedId = iptvRuntimeCache.lastPlayedItemId;
+
+    let raf1 = 0;
+    let raf2 = 0;
+    if (targetY > 0) {
+      window.scrollTo({ top: targetY, behavior: 'auto' });
+      raf1 = window.requestAnimationFrame(() => {
         window.scrollTo({ top: targetY, behavior: 'auto' });
+        raf2 = window.requestAnimationFrame(() => {
+          if (Math.abs(window.scrollY - targetY) > 120) {
+            window.scrollTo({ top: targetY, behavior: 'auto' });
+          }
+        });
       });
-      return () => window.cancelAnimationFrame(rafId);
+    } else if (playedId) {
+      raf1 = window.requestAnimationFrame(() => {
+        itemCardRefs.current[playedId]?.scrollIntoView({
+          block: 'center',
+          behavior: 'auto',
+        });
+      });
     }
-    return undefined;
+
+    const handleWindowScroll = () => {
+      iptvRuntimeCache.windowScrollY = window.scrollY;
+    };
+    window.addEventListener('scroll', handleWindowScroll, { passive: true });
+
+    return () => {
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
+      window.removeEventListener('scroll', handleWindowScroll);
+    };
   }, []);
 
   const setLeftTab = useCallback((tab: IptvLeftDeckTab) => {
@@ -825,6 +909,7 @@ export function IptvHubSection({
             } else {
               byKey.set(key, {
                 ...prevMatch,
+                ...(cand.manualAdded ? { manualAdded: true } : {}),
                 health: cand.health ?? prevMatch.health,
                 localM3uContent: cand.localM3uContent ?? prevMatch.localM3uContent,
               });
@@ -920,7 +1005,11 @@ export function IptvHubSection({
       });
 
       const trulyPlayable = streamVerified.filter(
-        (s) => s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health),
+        (s) =>
+          s.kind === 'local-m3u' ||
+          Boolean(s.manualAdded) ||
+          Boolean(s.health?.probeUncertainReason) ||
+          isServerStreamVerifiedPlayable(s.health),
       );
       const lockedCount = apiActive.length - trulyPlayable.length;
 
@@ -1002,14 +1091,19 @@ export function IptvHubSection({
     const playableCount = verified.filter(
       (s) => s.kind === 'local-m3u' || isServerStreamVerifiedPlayable(s.health),
     ).length;
+    const uncertainCount = verified.filter((s) => Boolean(s.health?.probeUncertainReason)).length;
     const lockedCount = verified.filter((s) => isServerConfirmedLocked(s.health)).length;
 
     mergeDiscoveredServers(verified, true);
     setPasteInput('');
     setPasteFeedback(
-      lockedCount > 0
-        ? `✓ ${verified.length} kaynak eklendi: ${playableCount} tanesi gercek video oynatiyor, ${lockedCount} tanesinde katalog acik fakat yayinlar kilitli (🔒).`
-        : `✓ ${verified.length} kaynak dogrulandi (${playableCount} tanesi gercek yayin veriyor) ve acildi.`,
+      playableCount > 0
+        ? `✓ ${verified.length} kaynak eklendi (${playableCount} tanesinde canli/VOD video akisi dogrulandi) ve acildi.`
+        : uncertainCount > 0
+        ? `✓ ${verified.length} kaynak havuza eklendi ve acildi (Bulut IP korumasi veya dolu koltuk nedeniyle kilitli damgasi vurulmadi; sagdan klasorleri acip izleyebilirsiniz).`
+        : lockedCount > 0
+        ? `✓ ${verified.length} kaynak eklendi (katalog acik fakat bulut uzerinden denenen yayinlar yanit vermedi).`
+        : `✓ ${verified.length} kaynak havuza eklendi.`,
     );
   }
 
@@ -1631,18 +1725,19 @@ export function IptvHubSection({
     };
   }, [browseKind, catalogRefreshNonce, contextKey, selectedServerKey]);
 
-  // 4. Secili Klasordeki Icerikleri Yukle (Bellek Onbellegi Destekli -> Geri Donuste 0ms!)
+  // 4. Secili Klasordeki Icerikleri Yukle (Bellek Onbellegi + Sunucu Sayfalama Meta Destekli)
   useEffect(() => {
     const srv = selectedServerRef.current;
     if (!srv || !selectedServerKey || !selectedFolderId || !contextKey) {
       setItems([]);
+      setFolderPagination(null);
       return;
     }
 
     if (!isApiCatalogIptvServer(srv)) {
+      setFolderPagination(null);
       if (selectedFolderId === '__all__') {
-        const orderedAll = sortIptvItemsWithTrPriority(rawM3uAllItems, prioritizeTrFolders);
-        setItems(orderedAll.slice(0, 500));
+        setItems(rawM3uAllItems);
       } else {
         setItems(rawM3uItemsByFolder[selectedFolderId] ?? []);
       }
@@ -1654,14 +1749,19 @@ export function IptvHubSection({
     const cachedItems = !forceNetwork
       ? iptvRuntimeCache.itemsByContextFolder.get(itemCacheKey)
       : undefined;
+    const cachedPag = !forceNetwork
+      ? iptvRuntimeCache.paginationByContextFolder.get(itemCacheKey)
+      : undefined;
 
     if (cachedItems) {
       setItems(cachedItems);
+      setFolderPagination(cachedPag ?? null);
       return;
     }
 
     let cancelled = false;
     setIsLoadingItems(true);
+    setFolderPagination(null);
     setCatalogError('');
 
     void (async () => {
@@ -1671,14 +1771,29 @@ export function IptvHubSection({
       if (!res.ok) {
         setCatalogError(res.error || 'Klasor icerikleri okunamadi.');
         setItems([]);
+        setFolderPagination(null);
         return;
       }
+
+      const uniqueFirstBatch = deduplicateCatalogItems([], res.items, 0);
+      const pagMeta: IptvFolderPaginationMeta = {
+        totalAvailable: Math.max(res.totalAvailable, uniqueFirstBatch.length),
+        hasMoreOnServer: res.hasMore && uniqueFirstBatch.length > 0,
+        nextOffset: res.nextOffset,
+        nextPortalPage: res.nextPortalPage,
+      };
+
       if (iptvRuntimeCache.itemsByContextFolder.size > 45) {
         const oldestKey = iptvRuntimeCache.itemsByContextFolder.keys().next().value;
-        if (oldestKey) iptvRuntimeCache.itemsByContextFolder.delete(oldestKey);
+        if (oldestKey) {
+          iptvRuntimeCache.itemsByContextFolder.delete(oldestKey);
+          iptvRuntimeCache.paginationByContextFolder.delete(oldestKey);
+        }
       }
-      iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, res.items);
-      setItems(res.items);
+      iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, uniqueFirstBatch);
+      iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, pagMeta);
+      setItems(uniqueFirstBatch);
+      setFolderPagination(pagMeta);
     })();
 
     return () => {
@@ -1688,7 +1803,6 @@ export function IptvHubSection({
     browseKind,
     catalogRefreshNonce,
     contextKey,
-    prioritizeTrFolders,
     rawM3uAllItems,
     rawM3uItemsByFolder,
     selectedFolderId,
@@ -1730,14 +1844,14 @@ export function IptvHubSection({
   const visibleItems = useMemo(() => {
     const q = normalizeSearchText(itemSearch);
     if (!q) {
-      return sortIptvItemsWithTrPriority(items, prioritizeTrFolders);
+      return sortIptvItemsPreservingBatches(items, prioritizeTrFolders);
     }
     const pool =
       selectedServer && !isApiCatalogIptvServer(selectedServer) && rawM3uAllItems.length > 0
         ? rawM3uAllItems
         : items;
     const filtered = pool.filter((item) => normalizeSearchText(item.name).includes(q));
-    return sortIptvItemsWithTrPriority(filtered, prioritizeTrFolders).slice(0, 300);
+    return sortIptvItemsPreservingBatches(filtered, prioritizeTrFolders).slice(0, 1500);
   }, [itemSearch, items, prioritizeTrFolders, rawM3uAllItems, selectedServer]);
 
   const sortedGlobalResults = useMemo(
@@ -1797,22 +1911,168 @@ export function IptvHubSection({
         if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
         return true;
       })
-      .slice(0, 500);
+      .slice(0, 1500);
   }, [globalKindFilter, globalServerFilterId, sortedGlobalResults]);
 
-  // Katalog veya arama filtresi degistiginde 60 kartlik webOS bellek koruma penceresini ve TV odagini sifirla
+  const activeViewKey = useMemo(
+    () =>
+      buildIptvRenderViewKey({
+        isGlobalSearchActive,
+        globalSubmittedQuery,
+        globalKindFilter,
+        globalServerFilterId,
+        contextKey,
+        selectedFolderId,
+        itemSearch,
+      }),
+    [
+      contextKey,
+      globalKindFilter,
+      globalServerFilterId,
+      globalSubmittedQuery,
+      isGlobalSearchActive,
+      itemSearch,
+      selectedFolderId,
+    ],
+  );
+
+  const updateRenderLimitAndPersist = useCallback(
+    (updater: number | ((prev: number) => number)) => {
+      setRenderLimit((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        iptvRuntimeCache.renderLimitByViewKey.set(activeViewKey, next);
+        return next;
+      });
+    },
+    [activeViewKey],
+  );
+
+  // YALNIZCA kullanici baska bir klasore, sekmeye veya aramaya gectiginde o gorunumun kayitli
+  // renderLimit degerini yukle; filmden geri donuste (ayni activeViewKey) acilmis kart sayisini KORU!
   useEffect(() => {
-    setRenderLimit(TV_PAGE_RENDER_BATCH);
+    if (prevViewKeyRef.current === activeViewKey) return;
+    prevViewKeyRef.current = activeViewKey;
+    const savedLimit =
+      iptvRuntimeCache.renderLimitByViewKey.get(activeViewKey) ?? TV_PAGE_RENDER_BATCH;
+    setRenderLimit(savedLimit);
     setFocusedCardIndex(-1);
+  }, [activeViewKey]);
+
+  const handleLoadMoreGlobalItems = useCallback(() => {
+    const anchorY = typeof window !== 'undefined' ? window.scrollY : 0;
+    updateRenderLimitAndPersist((prev) => prev + TV_PAGE_RENDER_BATCH);
+    if (anchorY > 0) {
+      window.requestAnimationFrame(() => {
+        if (window.scrollY < anchorY - 40) {
+          window.scrollTo({ top: anchorY, behavior: 'auto' });
+        }
+      });
+    }
+  }, [updateRenderLimitAndPersist]);
+
+  const handleLoadMoreFolderItems = useCallback(async () => {
+    if (isLoadingMoreItems) return;
+    const anchorY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const nextLimit = renderLimit + TV_PAGE_RENDER_BATCH;
+    const isSearchingInFolder = Boolean(itemSearch.trim());
+
+    const preserveScrollPosition = () => {
+      if (anchorY > 0 && typeof window !== 'undefined') {
+        window.requestAnimationFrame(() => {
+          if (window.scrollY < anchorY - 40) {
+            window.scrollTo({ top: anchorY, behavior: 'auto' });
+          }
+        });
+      }
+    };
+
+    // Bellekte hazir bekleyen yeterli kart varsa dogrudan pencereyi +60 genislet
+    if (
+      visibleItems.length >= nextLimit ||
+      isSearchingInFolder ||
+      !folderPagination?.hasMoreOnServer ||
+      !selectedServer ||
+      !isApiCatalogIptvServer(selectedServer)
+    ) {
+      updateRenderLimitAndPersist(nextLimit);
+      preserveScrollPosition();
+      // Eger bellekteki kalan kart 60'tan azsa VE sunucuda devam sayfasi varsa arka planda yeni paketi de cek!
+      if (
+        visibleItems.length >= nextLimit ||
+        isSearchingInFolder ||
+        !folderPagination?.hasMoreOnServer ||
+        !selectedServer ||
+        !isApiCatalogIptvServer(selectedServer)
+      ) {
+        return;
+      }
+    }
+
+    if (!selectedServer || !contextKey || !selectedFolderId || !folderPagination) return;
+
+    setIsLoadingMoreItems(true);
+    const res = await fetchXtreamCategoryItems(selectedServer, browseKind, selectedFolderId, {
+      offset: folderPagination.nextOffset,
+      limit: 600,
+      startPage: folderPagination.nextPortalPage ?? undefined,
+      pages: 8,
+    });
+    setIsLoadingMoreItems(false);
+
+    const itemCacheKey = `${contextKey}::${selectedFolderId}`;
+
+    if (!res.ok) {
+      setCatalogError(res.error || 'Devam sayfasi yuklenemedi.');
+      preserveScrollPosition();
+      return;
+    }
+
+    const currentMaxBatch = items.reduce((mx, it) => Math.max(mx, it.pageBatch ?? 0), 0);
+    const uniqueNew = deduplicateCatalogItems(items, res.items, currentMaxBatch + 1);
+
+    if (uniqueNew.length === 0) {
+      // Sunucu basa sardi (ayni filmleri dondurdu) veya gercek son sayfaya ulasildi -> tekrari engelle ve kapat!
+      const doneMeta: IptvFolderPaginationMeta = {
+        totalAvailable: items.length,
+        hasMoreOnServer: false,
+        nextOffset: folderPagination.nextOffset,
+        nextPortalPage: null,
+      };
+      iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, doneMeta);
+      setFolderPagination(doneMeta);
+      updateRenderLimitAndPersist(Math.max(renderLimit, items.length));
+      preserveScrollPosition();
+      return;
+    }
+
+    const mergedItems = [...items, ...uniqueNew];
+    const nextMeta: IptvFolderPaginationMeta = {
+      totalAvailable: res.hasMore
+        ? Math.max(res.totalAvailable, mergedItems.length)
+        : mergedItems.length,
+      hasMoreOnServer: res.hasMore,
+      nextOffset: res.nextOffset,
+      nextPortalPage: res.nextPortalPage,
+    };
+
+    iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, mergedItems);
+    iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, nextMeta);
+    setItems(mergedItems);
+    setFolderPagination(nextMeta);
+    updateRenderLimitAndPersist(nextLimit);
+    preserveScrollPosition();
   }, [
     browseKind,
-    globalKindFilter,
-    globalServerFilterId,
-    globalSubmittedQuery,
-    isGlobalSearchActive,
+    contextKey,
+    folderPagination,
+    isLoadingMoreItems,
     itemSearch,
+    items,
+    renderLimit,
     selectedFolderId,
-    selectedServerKey,
+    selectedServer,
+    updateRenderLimitAndPersist,
+    visibleItems.length,
   ]);
 
   const activeFullGridList = isGlobalSearchActive ? visibleGlobalResults : visibleItems;
@@ -1856,6 +2116,7 @@ export function IptvHubSection({
   function snapshotScrollAndItemBeforePlay(itemId: string) {
     iptvRuntimeCache.windowScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
     iptvRuntimeCache.poolScrollTop = poolScrollRef.current?.scrollTop ?? 0;
+    iptvRuntimeCache.renderLimitByViewKey.set(activeViewKey, renderLimit);
     iptvRuntimeCache.lastPlayedItemId = itemId;
     setLastPlayedItemId(itemId);
     if (selectedServer) {
@@ -2100,11 +2361,12 @@ export function IptvHubSection({
             next = Math.min(activeRenderedList.length - 1, base + cols);
           if (event.key === 'ArrowUp') next = Math.max(0, base - cols);
 
-          if (
-            next >= activeRenderedList.length - cols * 2 &&
-            activeFullGridList.length > activeRenderedList.length
-          ) {
-            setRenderLimit((lim) => lim + TV_PAGE_RENDER_BATCH);
+          if (next >= activeRenderedList.length - cols * 2) {
+            if (activeFullGridList.length > activeRenderedList.length) {
+              updateRenderLimitAndPersist((lim) => lim + TV_PAGE_RENDER_BATCH);
+            } else if (!isGlobalSearchActive && folderPagination?.hasMoreOnServer) {
+              void handleLoadMoreFolderItems();
+            }
           }
 
           const picked = activeRenderedList[next];
@@ -2138,12 +2400,15 @@ export function IptvHubSection({
     closeGlobalSearch,
     focusedCardIndex,
     focusedEpisodeIndex,
+    folderPagination?.hasMoreOnServer,
+    handleLoadMoreFolderItems,
     handleOpenItem,
     isCompactLiveGridActive,
     isGlobalSearchActive,
     launchSeriesEpisodeWithQueue,
     onSwitchToLiveTv,
     seriesEpisodes,
+    updateRenderLimitAndPersist,
   ]);
 
   function handleForceReloadActiveCatalog() {
@@ -2153,10 +2418,17 @@ export function IptvHubSection({
       for (const k of Array.from(iptvRuntimeCache.itemsByContextFolder.keys())) {
         if (k.startsWith(`${contextKey}::`)) {
           iptvRuntimeCache.itemsByContextFolder.delete(k);
+          iptvRuntimeCache.paginationByContextFolder.delete(k);
+        }
+      }
+      for (const vk of Array.from(iptvRuntimeCache.renderLimitByViewKey.keys())) {
+        if (vk.startsWith(`folder::${contextKey}::`)) {
+          iptvRuntimeCache.renderLimitByViewKey.delete(vk);
         }
       }
     }
     iptvRuntimeCache.parsedM3uByServerKey.delete(selectedServerKey);
+    updateRenderLimitAndPersist(TV_PAGE_RENDER_BATCH);
     setCatalogRefreshNonce((n) => n + 1);
   }
 
@@ -3355,11 +3627,11 @@ export function IptvHubSection({
                   <div className="flex justify-center pt-2">
                     <button
                       type="button"
-                      onClick={() => setRenderLimit((prev) => prev + TV_PAGE_RENDER_BATCH)}
+                      onClick={handleLoadMoreGlobalItems}
                       className="rounded-xl border border-emerald-400/60 bg-emerald-500/15 px-5 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
                     >
-                      Daha Fazla Sonuc Goster (+{TV_PAGE_RENDER_BATCH} • Kalan:{' '}
-                      {visibleGlobalResults.length - renderedGlobalResults.length})
+                      Daha Fazla Sonuc Yukle (+{TV_PAGE_RENDER_BATCH} • Gosterilen:{' '}
+                      {renderedGlobalResults.length}/{visibleGlobalResults.length})
                     </button>
                   </div>
                 )}
@@ -3801,15 +4073,24 @@ export function IptvHubSection({
                   })}
                 </div>
 
-                {visibleItems.length > renderedFolderItems.length && (
+                {(visibleItems.length > renderedFolderItems.length ||
+                  (!itemSearch.trim() && Boolean(folderPagination?.hasMoreOnServer))) && (
                   <div className="flex justify-center pt-2">
                     <button
                       type="button"
-                      onClick={() => setRenderLimit((prev) => prev + TV_PAGE_RENDER_BATCH)}
-                      className="rounded-xl border border-emerald-400/60 bg-emerald-500/15 px-5 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
+                      disabled={isLoadingMoreItems}
+                      onClick={() => void handleLoadMoreFolderItems()}
+                      className="rounded-xl border border-emerald-400/60 bg-emerald-500/15 px-5 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25 disabled:opacity-55"
                     >
-                      Daha Fazla Icerik Goster (+{TV_PAGE_RENDER_BATCH} • Kalan:{' '}
-                      {visibleItems.length - renderedFolderItems.length})
+                      {isLoadingMoreItems
+                        ? '⏳ Sunucudan Yeni Icerikler Yukleniyor...'
+                        : `Daha Fazla Icerik Yukle (+${TV_PAGE_RENDER_BATCH} • Gosterilen: ${
+                            renderedFolderItems.length
+                          }/${
+                            !itemSearch.trim() && folderPagination
+                              ? Math.max(folderPagination.totalAvailable, visibleItems.length)
+                              : visibleItems.length
+                          })`}
                     </button>
                   </div>
                 )}

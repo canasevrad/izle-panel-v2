@@ -96,6 +96,7 @@ import {
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
   pullAndStageExtensionIptvQueue,
+  stageManualIptvPasteForHub,
 } from './utils/iptvHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
@@ -845,6 +846,18 @@ export default function App() {
       playerMode: PlayerModeOverride = 'auto',
       variantIdx = 0,
     ): { ok: boolean; label: string } => {
+      // Kullanici tekil kanal yerine get.php?username=... / #EXTM3U / Portal+MAC listesini
+      // Canli TV -> Anlik Link kutusuna yapistirdiysa tek video sanip hata vermek yerine dogrudan 📡 IPTV gezgininde ac!
+      if (isAdmin && rawUrls.length > 0 && stageManualIptvPasteForHub(rawUrls.join('\n'))) {
+        setIsOledStageMode(false);
+        setIsCinemaPlaying(false);
+        setIsIptvPlaying(false);
+        setIptvVirtualSource(null);
+        setPlayerState('idle');
+        setWorkspaceMode('iptv');
+        return { ok: true, label: 'IPTV Listesi Gezginde Acildi' };
+      }
+
       const validUrls = parseSourceUrlList('', rawUrls);
       if (validUrls.length === 0) {
         return { ok: false, label: '' };
@@ -883,7 +896,7 @@ export default function App() {
 
       return { ok: true, label: resolvedTitle };
     },
-    [isMultiView],
+    [isAdmin, isMultiView],
   );
 
   const getPreferredVariantForSource = useCallback(

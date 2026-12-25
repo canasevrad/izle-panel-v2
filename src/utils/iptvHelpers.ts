@@ -1,4 +1,10 @@
-import { upgradeRawStreamUrlForHttpsPlayback } from './huhuHelpers';
+import {
+  getHuhuWorkerBaseUrl,
+  getPanelSelfOrigin,
+  isCloudflareSafeStreamPort,
+  toBase64UrlUtf8,
+  upgradeRawStreamUrlForHttpsPlayback,
+} from './huhuHelpers';
 import { isValidUrl, normalizeUrl } from './streamHelpers';
 
 const IPTV_SERVERS_STORAGE_KEY = 'stream-hub-iptv-servers-v1';
@@ -41,6 +47,9 @@ export type IptvServerHealth = {
   totalMacs?: number;
   workingMacs?: string[];
   canonicalPortalUrl?: string;
+  probeUncertainReason?: 'cloud_geo_block' | 'seat_busy';
+  m3uFallbackUrl?: string;
+  verifiedVia?: 'vercel' | 'istanbul-worker';
 };
 
 export type IptvServerEntry = {
@@ -55,6 +64,7 @@ export type IptvServerEntry = {
   m3uUrl?: string;
   localM3uContent?: string;
   sourceLabel?: string;
+  manualAdded?: boolean;
   addedAt: number;
   pinned?: boolean;
   health?: IptvServerHealth;
@@ -100,6 +110,7 @@ export type IptvCatalogItem = {
   genre?: string;
   serverId?: string;
   serverName?: string;
+  pageBatch?: number;
 };
 
 export type IptvSeriesEpisode = {
@@ -167,9 +178,18 @@ export type GlobalSearchRuntimeSnapshot = {
   targetServerCount: number;
 };
 
+export type IptvFolderPaginationMeta = {
+  totalAvailable: number;
+  hasMoreOnServer: boolean;
+  nextOffset: number;
+  nextPortalPage: number | null;
+};
+
 export const iptvRuntimeCache = {
   foldersByContext: new Map<string, IptvCategoryFolder[]>(),
   itemsByContextFolder: new Map<string, IptvCatalogItem[]>(),
+  paginationByContextFolder: new Map<string, IptvFolderPaginationMeta>(),
+  renderLimitByViewKey: new Map<string, number>(),
   parsedM3uByServerKey: new Map<string, ParsedRawM3uCatalog>(),
   folderSearch: '',
   itemSearch: '',
@@ -405,6 +425,83 @@ export function sortIptvItemsWithTrPriority(
   return blocks.flatMap((b) => b.rows);
 }
 
+// Sunucudan "Daha Fazla Yukle" ile yeni sayfa eklendiginde, daha once gosterilen ustteki
+// filmlerin/kanallarin sirasini bozmadan her sayfa paketini kendi icinde TR oncelikli siralar:
+export function sortIptvItemsPreservingBatches(
+  items: IptvCatalogItem[],
+  prioritizeTr: boolean,
+): IptvCatalogItem[] {
+  if (!prioritizeTr || items.length <= 1) return items;
+
+  const hasMultipleBatches = items.some((it) => (it.pageBatch ?? 0) > 0);
+  if (!hasMultipleBatches) {
+    return sortIptvItemsWithTrPriority(items, prioritizeTr);
+  }
+
+  const byBatch = new Map<number, IptvCatalogItem[]>();
+  for (const it of items) {
+    const b = it.pageBatch ?? 0;
+    const arr = byBatch.get(b);
+    if (arr) {
+      arr.push(it);
+    } else {
+      byBatch.set(b, [it]);
+    }
+  }
+
+  const orderedBatches = Array.from(byBatch.entries()).sort((a, b) => a[0] - b[0]);
+  return orderedBatches.flatMap(([, batchItems]) =>
+    sortIptvItemsWithTrPriority(batchItems, prioritizeTr),
+  );
+}
+
+export function deduplicateCatalogItems(
+  existing: IptvCatalogItem[],
+  incoming: IptvCatalogItem[],
+  batchNumber: number,
+): IptvCatalogItem[] {
+  const seenKeys = new Set<string>();
+  const extractKeyVariants = (it: IptvCatalogItem): string[] => {
+    const keys = [it.id];
+    const cleanUrl = (it.streamUrl || '').trim();
+    if (cleanUrl) {
+      // mode=portal URL'lerinde cmd parametresi ayni filmi yakalar; normal URL'lerde tam streamUrl yakalar
+      const cmdMatch = cleanUrl.match(/[?&]cmd=([^&]+)/);
+      if (cmdMatch?.[1]) {
+        const epMatch = cleanUrl.match(/[?&]ep=([^&]+)/);
+        keys.push(`cmd:${cmdMatch[1]}:${epMatch?.[1] ?? ''}`);
+      } else {
+        keys.push(`url:${cleanUrl}`);
+      }
+    } else if (it.seriesId) {
+      keys.push(`series:${it.seriesId}`);
+    }
+    return keys;
+  };
+
+  for (const ex of existing) {
+    for (const k of extractKeyVariants(ex)) {
+      seenKeys.add(k);
+    }
+  }
+
+  const uniqueNew: IptvCatalogItem[] = [];
+  for (const cand of incoming) {
+    const variants = extractKeyVariants(cand);
+    if (variants.some((k) => seenKeys.has(k))) {
+      continue;
+    }
+    for (const k of variants) {
+      seenKeys.add(k);
+    }
+    uniqueNew.push({
+      ...cand,
+      pageBatch: batchNumber,
+    });
+  }
+  return uniqueNew;
+}
+
 export function normalizeMacAddressClient(rawMac: string): string {
   const hex = String(rawMac || '')
     .toUpperCase()
@@ -486,6 +583,7 @@ export function formatIptvExpiryDate(expAtMs: number | null | undefined): string
 
 export function isServerConfirmedLocked(health?: IptvServerHealth): boolean {
   if (!health || !health.active || !health.streamProbed) return false;
+  if (health.probeUncertainReason) return false;
   return health.liveWorks !== true && health.vodWorks !== true;
 }
 
@@ -499,11 +597,31 @@ export function getServerStreamProbeBadge(health?: IptvServerHealth): {
   tone: 'emerald' | 'cyan' | 'purple' | 'rose';
   tooltip?: string;
 } | null {
-  if (!health || !health.active || !health.streamProbed) return null;
+  if (!health || !health.active) return null;
 
+  if (health.probeUncertainReason === 'seat_busy') {
+    return {
+      label: '⏳ Koltuk Dolu • Yayina Hazir',
+      tone: 'cyan',
+      tooltip:
+        'Hesap aktif fakat test sirasinda tum izleyici koltuklari doluydu; kilitli olarak isaretlenmedi.',
+    };
+  }
+  if (health.probeUncertainReason === 'cloud_geo_block') {
+    return {
+      label: '🌍 TR IP Korumali Olabilir',
+      tone: 'cyan',
+      tooltip:
+        'Yurt disi veri merkezi test istegi engellendi; sunucu silinmedi, klasorleri dogrudan acip deneyebilirsiniz.',
+    };
+  }
+
+  if (!health.streamProbed) return null;
+
+  const viaNote = health.verifiedVia === 'istanbul-worker' ? ' (TR Worker ile dogrulandi)' : '';
   const sampleHint = health.workingSampleName
-    ? `Ornek acilan yayin: ${health.workingSampleName}`
-    : undefined;
+    ? `Ornek acilan yayin: ${health.workingSampleName}${viaNote}`
+    : viaNote || undefined;
 
   if (health.liveWorks === true && health.vodWorks === true) {
     return { label: '✅ Canli + VOD Acik', tone: 'emerald', tooltip: sampleHint };
@@ -545,6 +663,12 @@ export function getServerCapacityBadge(health?: IptvServerHealth): {
   }
   if (health.status === 'M3U') {
     return { label: '🔗 Uzak M3U', tone: 'cyan' };
+  }
+  if (health.status === 'M3U_FALLBACK') {
+    return { label: '🔗 get.php M3U Acik', tone: 'emerald' };
+  }
+  if (health.status === 'GeoProtected') {
+    return { label: '🌍 TR IP Korumali', tone: 'cyan' };
   }
   if (typeof health.verifiedMacCount === 'number' && health.verifiedMacCount > 0) {
     const total = Math.max(health.verifiedMacCount, health.totalMacs ?? health.verifiedMacCount);
@@ -761,6 +885,8 @@ export function parsePastedIptvInput(
   const trimmed = rawText.trim();
   if (!trimmed) return [];
 
+  const isManualOrigin = sourceLabel === 'Manuel';
+
   if (trimmed.startsWith('#EXTM3U') || trimmed.includes('#EXTINF:')) {
     return [
       {
@@ -772,6 +898,7 @@ export function parsePastedIptvInput(
         })})`,
         localM3uContent: trimmed,
         sourceLabel,
+        ...(isManualOrigin ? { manualAdded: true } : {}),
         addedAt: Date.now(),
       },
     ];
@@ -786,6 +913,7 @@ export function parsePastedIptvInput(
     seenKeys.add(k);
     found.push({
       ...draft,
+      ...(isManualOrigin ? { manualAdded: true } : {}),
       id: crypto.randomUUID(),
       addedAt: Date.now(),
     });
@@ -975,6 +1103,40 @@ export function parsePastedIptvInput(
   return found;
 }
 
+// Canli TV -> Anlik Link kutusuna yanlislikla get.php?username=... veya Portal+MAC paketi
+// yapistirildiginda tekil video sanip hata vermek yerine dogrudan 📡 IPTV gezginine yonlendirir:
+export function stageManualIptvPasteForHub(rawInput: string): boolean {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return false;
+
+  const isMultiChannelIptvPayload =
+    trimmed.startsWith('#EXTM3U') ||
+    trimmed.includes('#EXTINF:') ||
+    /(?:get|plus)\.php\?[^#\s]*username=/i.test(trimmed) ||
+    (/\b([0-9A-Fa-f]{2}(?:[:\-][0-9A-Fa-f]{2}){5})\b/.test(trimmed) &&
+      /https?:\/\//i.test(trimmed));
+
+  if (!isMultiChannelIptvPayload) return false;
+
+  const parsed = parsePastedIptvInput(trimmed, 'Manuel');
+  if (parsed.length === 0) return false;
+
+  const prev = iptvRuntimeCache.stagedExtensionBatch;
+  const byKey = new Map<string, IptvServerEntry>();
+  for (const s of [...parsed, ...prev.servers]) {
+    byKey.set(buildIptvServerKey(s), s);
+  }
+  iptvRuntimeCache.stagedExtensionBatch = {
+    servers: Array.from(byKey.values()),
+    trackedSources: prev.trackedSources,
+  };
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('izle-staged-iptv-ready'));
+  }
+  return true;
+}
+
 // -------------------------------------------------------------------------
 // Ham .M3U Icerigini Klasorlu (group-title) ve Tiklanabilir Kataloga Cevirici
 // (Sahte ayrac satirlari kullanici istegiyle GIZLENMEZ, oldugu yerde korunur!)
@@ -1103,6 +1265,22 @@ function expandRelativeTunnelUrl(rawUrl: string): string {
   return trimmed;
 }
 
+function getIstanbulWorkerForUrl(targetUrl?: string): string {
+  if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return '';
+  const workerOrigin = getHuhuWorkerBaseUrl();
+  if (!workerOrigin) return '';
+  return isCloudflareSafeStreamPort(targetUrl) ? workerOrigin : '';
+}
+
+function isStaticVodStreamCandidate(rawUrl: string): boolean {
+  const cleanP = rawUrl.split('?')[0].toLowerCase();
+  if (cleanP.includes('/api/stream?')) return false;
+  return (
+    /\.(mp4|mkv|m4v|mov|webm|avi)$/.test(cleanP) ||
+    /\/(?:movie|series)\/[^/]+\/[^/]+\//i.test(cleanP)
+  );
+}
+
 export function prepareIptvStreamUrlsForPlayer(
   primaryUrl: string,
   fallbackTsUrl?: string,
@@ -1110,8 +1288,24 @@ export function prepareIptvStreamUrlsForPlayer(
   const out: string[] = [];
   if (primaryUrl) {
     const expanded = expandRelativeTunnelUrl(primaryUrl);
+    const istWorker = getIstanbulWorkerForUrl(expanded);
+
+    // TR IP korumali :8080 sunucularda VOD filmlerin ABD Vercel yerine once Istanbul Cloudflare Worker
+    // uzerinden acilmasi icin 1. siraya Worker /direct.mp4 (25461 port yonlendirmelerinde otomatik /api/stream'e devreder!),
+    // 2. siraya dogrudan Vercel Tuneli koy:
+    if (istWorker && isStaticVodStreamCandidate(expanded)) {
+      const panelOrigin = getPanelSelfOrigin();
+      const panelParam = panelOrigin ? `&panel=${encodeURIComponent(panelOrigin)}` : '';
+      const workerVodUrl = `${istWorker}/direct.mp4?u=${toBase64UrlUtf8(
+        expanded,
+      )}&ua=vlc${panelParam}`;
+      out.push(workerVodUrl);
+    }
+
     const up = upgradeRawStreamUrlForHttpsPlayback(expanded).finalUrl || expanded;
-    out.push(up);
+    if (!out.includes(up)) {
+      out.push(up);
+    }
   }
   if (fallbackTsUrl) {
     const expandedFb = expandRelativeTunnelUrl(fallbackTsUrl);
@@ -1122,6 +1316,471 @@ export function prepareIptvStreamUrlsForPlayer(
     }
   }
   return out;
+}
+
+// -------------------------------------------------------------------------
+// Istanbul Cloudflare Worker (Worker v11) uzerinden TR IP Kurtarma & Dogrulama Motoru
+// (ABD Vercel veri merkezini engelleyen tr1/tr2/tr3...:8080 yerli panelleri tarayicidan
+// dogrudan Cloudflare Istanbul dugumu uzerinden VLC kimligiyle acar!)
+// -------------------------------------------------------------------------
+function sleepClientMs(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+async function fetchTextViaIstanbulWorker(
+  workerOrigin: string,
+  targetUrl: string,
+  timeoutMs = 7500,
+): Promise<{ ok: boolean; status: number; text: string }> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const proxyUrl = `${workerOrigin}/direct?u=${toBase64UrlUtf8(targetUrl)}&ua=vlc`;
+    const res = await fetch(proxyUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, text: '' };
+    }
+    const text = await res.text();
+    return { ok: true, status: res.status, text };
+  } catch {
+    return { ok: false, status: 504, text: '' };
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function fetchXtreamJsonViaIstanbulWorker(
+  workerOrigin: string,
+  host: string,
+  username: string,
+  password: string,
+  extraParams = '',
+  timeoutMs = 7500,
+): Promise<{ ok: boolean; data: unknown; cleanHost: string }> {
+  const cleanHost = normalizeHostClient(host);
+  if (!cleanHost) return { ok: false, data: null, cleanHost: '' };
+  const endpoint = `${cleanHost}/player_api.php?username=${encodeURIComponent(
+    username,
+  )}&password=${encodeURIComponent(password)}${extraParams ? `&${extraParams}` : ''}`;
+
+  const res = await fetchTextViaIstanbulWorker(workerOrigin, endpoint, timeoutMs);
+  if (!res.ok || !res.text) return { ok: false, data: null, cleanHost };
+
+  const cleaned = res.text.replace(/^\uFEFF/, '').trim();
+  if (!cleaned || cleaned.startsWith('<')) return { ok: false, data: null, cleanHost };
+
+  try {
+    let jsonSlice = cleaned;
+    const b1 = cleaned.indexOf('{');
+    const b2 = cleaned.indexOf('[');
+    const startIdx = b1 >= 0 && b2 >= 0 ? Math.min(b1, b2) : Math.max(b1, b2);
+    if (startIdx > 0) jsonSlice = cleaned.slice(startIdx);
+    return { ok: true, data: JSON.parse(jsonSlice), cleanHost };
+  } catch {
+    return { ok: false, data: null, cleanHost };
+  }
+}
+
+function hasValidMediaBytesClient(bytes: Uint8Array): boolean {
+  if (!bytes || bytes.byteLength < 188) return false;
+  const headText = new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes.subarray(0, Math.min(96, bytes.byteLength)))
+    .trimStart()
+    .toLowerCase();
+
+  if (
+    headText.startsWith('<!doctype') ||
+    headText.startsWith('<html') ||
+    headText.startsWith('{"') ||
+    headText.startsWith('error') ||
+    headText.startsWith('access denied') ||
+    headText.startsWith('forbidden')
+  ) {
+    return false;
+  }
+  if (headText.startsWith('#extm3u')) {
+    return headText.includes('#extinf') || headText.includes('#ext-x-stream-inf');
+  }
+
+  // MPEG-TS 0x47 sync byte
+  const limit = Math.min(bytes.byteLength - 188, 376);
+  for (let i = 0; i < limit; i += 1) {
+    if (bytes[i] === 0x47 && bytes[i + 188] === 0x47) return true;
+  }
+
+  // MP4 / fMP4 box
+  if (bytes.byteLength >= 12) {
+    const box = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    if (['ftyp', 'moov', 'moof', 'mdat', 'styp', 'free', 'wide'].includes(box)) return true;
+  }
+
+  // MKV / WebM EBML
+  if (
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return true;
+  }
+
+  if (bytes.byteLength >= 512) {
+    let binCount = 0;
+    for (let i = 0; i < 512; i += 1) {
+      if (bytes[i] === 0 || bytes[i] > 127) binCount += 1;
+    }
+    if (binCount >= 24) return true;
+  }
+  return false;
+}
+
+async function probeSingleStreamViaIstanbulWorker(
+  workerOrigin: string,
+  streamUrl: string,
+  isLive: boolean,
+  timeoutMs = 5800,
+): Promise<boolean> {
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const route = isLive ? 'seg' : 'direct';
+    const proxyUrl = `${workerOrigin}/${route}?u=${toBase64UrlUtf8(streamUrl)}&ua=vlc`;
+    const res = await fetch(proxyUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers: isLive ? {} : { Range: 'bytes=0-16383' },
+      signal: ctrl.signal,
+    });
+    if (!res.ok && res.status !== 206) return false;
+
+    const cType = (res.headers.get('content-type') || '').toLowerCase();
+    if (cType.includes('text/html') || cType.includes('application/json')) return false;
+
+    if (!res.body || typeof res.body.getReader !== 'function') {
+      const ab = await res.arrayBuffer();
+      return hasValidMediaBytesClient(new Uint8Array(ab.slice(0, 4096)));
+    }
+
+    const reader = res.body.getReader();
+    const parts: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < 4096) {
+        const { done, value } = await reader.read();
+        if (done || !value) break;
+        parts.push(value);
+        total += value.byteLength;
+        if (total >= 1504) break;
+      }
+    } finally {
+      try {
+        await reader.cancel();
+      } catch {
+        // Ignore
+      }
+      ctrl.abort();
+    }
+
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (const p of parts) {
+      merged.set(p, offset);
+      offset += p.byteLength;
+    }
+    return hasValidMediaBytesClient(merged);
+  } catch {
+    return false;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+function pickClientDispersed<T>(arr: T[], maxCount: number): T[] {
+  if (arr.length <= maxCount) return [...arr];
+  const out: T[] = [];
+  const seen = new Set<number>();
+  for (let k = 0; k < maxCount; k += 1) {
+    const idx = Math.min(arr.length - 1, Math.floor(((k + 0.5) * arr.length) / maxCount));
+    if (!seen.has(idx)) {
+      seen.add(idx);
+      out.push(arr[idx]);
+    }
+  }
+  return out;
+}
+
+async function rescueXtreamCheckViaIstanbulWorker(
+  workerOrigin: string,
+  server: IptvServerEntry,
+  shouldProbe: boolean,
+): Promise<IptvServerHealth | null> {
+  if (!server.host || !server.username || !server.password) return null;
+  const now = Date.now();
+  const cleanHost = normalizeHostClient(server.host);
+
+  const apiRes = await fetchXtreamJsonViaIstanbulWorker(
+    workerOrigin,
+    cleanHost,
+    server.username,
+    server.password,
+    '',
+    7200,
+  );
+
+  // 1. player_api.php kapaliysa get.php M3U listesini Istanbul Worker uzerinden dene!
+  if (!apiRes.ok || !apiRes.data || typeof apiRes.data !== 'object') {
+    const getPhpCandidates = [
+      `${cleanHost}/get.php?username=${encodeURIComponent(
+        server.username,
+      )}&password=${encodeURIComponent(server.password)}&type=m3u_plus&output=ts`,
+      `${cleanHost}/get.php?username=${encodeURIComponent(
+        server.username,
+      )}&password=${encodeURIComponent(server.password)}&type=m3u`,
+    ];
+
+    for (const candUrl of getPhpCandidates) {
+      const m3uRes = await fetchTextViaIstanbulWorker(workerOrigin, candUrl, 8000);
+      if (
+        m3uRes.ok &&
+        m3uRes.text &&
+        (m3uRes.text.includes('#EXTM3U') || m3uRes.text.includes('#EXTINF:'))
+      ) {
+        const parsedCatalog = parseRawM3uToFoldersAndItems(m3uRes.text);
+        if (parsedCatalog.allItems.length > 0) {
+          iptvRuntimeCache.parsedM3uByServerKey.set(buildIptvServerKey(server), parsedCatalog);
+
+          let liveWorks: boolean | null = null;
+          let vodWorks: boolean | null = null;
+          let workingSampleName = '';
+          let liveTestedCount = 0;
+          let vodTestedCount = 0;
+
+          if (shouldProbe) {
+            const liveSamples = pickClientDispersed(
+              parsedCatalog.allItems.filter(
+                (it) => it.kind === 'live' && !isFakeSeparatorItemTitle(it.name),
+              ),
+              2,
+            );
+            const vodSamples = pickClientDispersed(
+              parsedCatalog.allItems.filter(
+                (it) => it.kind === 'vod' && !isFakeSeparatorItemTitle(it.name),
+              ),
+              2,
+            );
+
+            for (const ls of liveSamples) {
+              if (!isCloudflareSafeStreamPort(ls.streamUrl)) continue;
+              liveTestedCount += 1;
+              const ok = await probeSingleStreamViaIstanbulWorker(
+                workerOrigin,
+                ls.streamUrl,
+                true,
+                5600,
+              );
+              await sleepClientMs(500);
+              if (ok) {
+                liveWorks = true;
+                workingSampleName = ls.name;
+                break;
+              }
+              liveWorks = false;
+            }
+
+            for (const vs of vodSamples) {
+              if (!isCloudflareSafeStreamPort(vs.streamUrl)) continue;
+              vodTestedCount += 1;
+              const ok = await probeSingleStreamViaIstanbulWorker(
+                workerOrigin,
+                vs.streamUrl,
+                false,
+                5600,
+              );
+              await sleepClientMs(500);
+              if (ok) {
+                vodWorks = true;
+                if (!workingSampleName) workingSampleName = vs.name;
+                break;
+              }
+              vodWorks = false;
+            }
+          }
+
+          return {
+            checkedAt: now,
+            reachable: true,
+            active: true,
+            status: 'M3U_FALLBACK',
+            m3uFallbackUrl: candUrl,
+            activeCons: 0,
+            maxCons: 1,
+            expAtMs: null,
+            verifiedVia: 'istanbul-worker',
+            streamProbed: shouldProbe && liveTestedCount + vodTestedCount > 0,
+            liveWorks,
+            vodWorks,
+            liveTestedCount,
+            vodTestedCount,
+            workingSampleName,
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  // 2. player_api.php Istanbul Worker uzerinden acildi!
+  const rootObj = apiRes.data as {
+    user_info?: Record<string, unknown>;
+    server_info?: Record<string, unknown>;
+  };
+  const uInfo = rootObj.user_info ?? {};
+  const statusStr = String(uInfo.status ?? 'Active').trim();
+  const statusLow = statusStr.toLowerCase();
+  const isBadStatus = ['expired', 'banned', 'disabled', 'blocked'].includes(statusLow);
+  const authOk =
+    Number(uInfo.auth ?? 0) === 1 ||
+    statusLow === 'active' ||
+    (Boolean(rootObj.server_info) && uInfo.auth !== 0 && !isBadStatus);
+  const activeCons = Number.parseInt(String(uInfo.active_cons ?? '0'), 10) || 0;
+  const maxCons = Math.max(1, Number.parseInt(String(uInfo.max_connections ?? '1'), 10) || 1);
+  const expRaw = uInfo.exp_date ? Number.parseInt(String(uInfo.exp_date), 10) : 0;
+  const expAtMs = expRaw > 100000000 ? expRaw * 1000 : null;
+  const isExpired = expAtMs !== null && expAtMs < now;
+  const accountActive = authOk && !isBadStatus && !isExpired;
+
+  if (!accountActive || !shouldProbe) {
+    return {
+      checkedAt: now,
+      reachable: true,
+      active: accountActive,
+      status: isExpired ? 'Expired' : statusStr,
+      activeCons,
+      maxCons,
+      expAtMs,
+      isTrial: String(uInfo.is_trial ?? '0') === '1',
+      verifiedVia: 'istanbul-worker',
+    };
+  }
+
+  if (activeCons >= maxCons) {
+    return {
+      checkedAt: now,
+      reachable: true,
+      active: true,
+      status: statusStr,
+      activeCons,
+      maxCons,
+      expAtMs,
+      isTrial: String(uInfo.is_trial ?? '0') === '1',
+      streamProbed: false,
+      probeUncertainReason: 'seat_busy',
+      verifiedVia: 'istanbul-worker',
+    };
+  }
+
+  // Canli + VOD orneklerini Istanbul Worker uzerinden çekip gerçek video baytlarini dogrula
+  const [liveListRes, vodListRes] = await Promise.all([
+    fetchXtreamJsonViaIstanbulWorker(
+      workerOrigin,
+      cleanHost,
+      server.username,
+      server.password,
+      'action=get_live_streams',
+      7000,
+    ),
+    fetchXtreamJsonViaIstanbulWorker(
+      workerOrigin,
+      cleanHost,
+      server.username,
+      server.password,
+      'action=get_vod_streams',
+      7000,
+    ),
+  ]);
+
+  const rawLives = Array.isArray(liveListRes.data)
+    ? (liveListRes.data as Array<Record<string, unknown>>).filter(
+        (s) => s?.stream_id && !isFakeSeparatorItemTitle(String(s?.name ?? '')),
+      )
+    : [];
+  const rawVods = Array.isArray(vodListRes.data)
+    ? (vodListRes.data as Array<Record<string, unknown>>).filter(
+        (s) => s?.stream_id && !isFakeSeparatorItemTitle(String(s?.name ?? s?.title ?? '')),
+      )
+    : [];
+
+  const pickedLives = pickClientDispersed(rawLives, 3);
+  const pickedVods = pickClientDispersed(rawVods, 2);
+  const gapMs = maxCons <= 1 ? 650 : 350;
+
+  let liveTestedCount = 0;
+  let liveWorks: boolean | null = pickedLives.length > 0 ? false : null;
+  let workingSampleName = '';
+
+  for (const lv of pickedLives) {
+    const sid = String(lv.stream_id ?? '').trim();
+    if (!sid) continue;
+    liveTestedCount += 1;
+    const tsUrl = `${cleanHost}/live/${encodeURIComponent(server.username)}/${encodeURIComponent(
+      server.password,
+    )}/${sid}.ts`;
+    const ok = await probeSingleStreamViaIstanbulWorker(workerOrigin, tsUrl, true, 5600);
+    await sleepClientMs(gapMs);
+    if (ok) {
+      liveWorks = true;
+      workingSampleName = String(lv.name ?? 'Canli').trim();
+      break;
+    }
+  }
+
+  let vodTestedCount = 0;
+  let vodWorks: boolean | null = pickedVods.length > 0 ? false : null;
+
+  for (const vd of pickedVods) {
+    const sid = String(vd.stream_id ?? '').trim();
+    if (!sid) continue;
+    vodTestedCount += 1;
+    const ext =
+      String(vd.container_extension ?? 'mp4')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9]/g, '') || 'mp4';
+    const vodUrl = `${cleanHost}/movie/${encodeURIComponent(
+      server.username,
+    )}/${encodeURIComponent(server.password)}/${sid}.${ext}`;
+    const ok = await probeSingleStreamViaIstanbulWorker(workerOrigin, vodUrl, false, 5600);
+    await sleepClientMs(gapMs);
+    if (ok) {
+      vodWorks = true;
+      if (!workingSampleName) {
+        workingSampleName = String(vd.name ?? vd.title ?? 'VOD').trim();
+      }
+      break;
+    }
+  }
+
+  return {
+    checkedAt: now,
+    reachable: true,
+    active: true,
+    status: statusStr,
+    activeCons,
+    maxCons,
+    expAtMs,
+    isTrial: String(uInfo.is_trial ?? '0') === '1',
+    verifiedVia: 'istanbul-worker',
+    streamProbed: liveTestedCount + vodTestedCount > 0,
+    liveWorks,
+    vodWorks,
+    liveTestedCount,
+    vodTestedCount,
+    workingSampleName,
+  };
 }
 
 export async function checkXtreamServerHealth(
@@ -1289,6 +1948,9 @@ export async function checkXtreamServerHealth(
     };
   }
 
+  const isManualServer = Boolean(server.manualAdded || server.sourceLabel === 'Manuel');
+  const istWorker = getIstanbulWorkerForUrl(server.host);
+
   try {
     const qs = new URLSearchParams({
       action: 'check_xtream',
@@ -1302,6 +1964,9 @@ export async function checkXtreamServerHealth(
       reachable?: boolean;
       active?: boolean;
       status?: string;
+      m3uFallbackUrl?: string;
+      cloudBlockedPossible?: boolean;
+      probeUncertainReason?: 'cloud_geo_block' | 'seat_busy';
       activeCons?: number;
       maxCons?: number;
       expAtMs?: number | null;
@@ -1314,6 +1979,64 @@ export async function checkXtreamServerHealth(
       workingSampleName?: string;
     };
 
+    const vercelFailedToPlay =
+      !data?.reachable ||
+      (Boolean(data?.active) &&
+        shouldProbe &&
+        data?.liveWorks !== true &&
+        data?.vodWorks !== true &&
+        data?.probeUncertainReason !== 'seat_busy');
+
+    // 1. ABD Vercel sunucusu ulasamadiysa veya yayin bayti alamadiysa (TR IP kilidi!),
+    //    mevcut Cloudflare Worker'in ISTANBUL dugumu uzerinden gercek zamanli kurtar!
+    if (vercelFailedToPlay && istWorker) {
+      const rescued = await rescueXtreamCheckViaIstanbulWorker(istWorker, server, shouldProbe);
+      if (rescued && rescued.reachable) {
+        // Eger Istanbul Worker'dan da hem API acik hem bulut IP engeli varsa manuel yapistirmada kilitli damgasi vurma
+        if (
+          isManualServer &&
+          rescued.active &&
+          shouldProbe &&
+          rescued.liveWorks !== true &&
+          rescued.vodWorks !== true &&
+          !rescued.probeUncertainReason
+        ) {
+          return {
+            ...rescued,
+            streamProbed: false,
+            probeUncertainReason: 'cloud_geo_block',
+          };
+        }
+        return rescued;
+      }
+    }
+
+    // 2. Kullanici kendi oynaticisinda calistigini bildigi bir linki MANUEL yapistirdiysa ve
+    //    bulut veri merkezi IP'si engellendiyse (Invalid/Expired degilse!), "Calismiyor" damgasi VURMA!
+    if (!data?.reachable && isManualServer && data?.cloudBlockedPossible) {
+      return {
+        checkedAt: now,
+        reachable: true,
+        active: true,
+        status: 'GeoProtected',
+        activeCons: 0,
+        maxCons: 1,
+        expAtMs: null,
+        streamProbed: false,
+        probeUncertainReason: 'cloud_geo_block',
+      };
+    }
+
+    const uncertainReason: 'cloud_geo_block' | 'seat_busy' | undefined =
+      data?.probeUncertainReason ??
+      (isManualServer &&
+      Boolean(data?.active) &&
+      shouldProbe &&
+      data?.liveWorks !== true &&
+      data?.vodWorks !== true
+        ? 'cloud_geo_block'
+        : undefined);
+
     return {
       checkedAt: now,
       reachable: Boolean(data?.reachable),
@@ -1323,7 +2046,14 @@ export async function checkXtreamServerHealth(
       maxCons: Number(data?.maxCons ?? 1),
       expAtMs: typeof data?.expAtMs === 'number' ? data.expAtMs : null,
       isTrial: Boolean(data?.isTrial),
-      streamProbed: shouldProbe
+      verifiedVia: 'vercel',
+      ...(typeof data?.m3uFallbackUrl === 'string' && data.m3uFallbackUrl
+        ? { m3uFallbackUrl: data.m3uFallbackUrl }
+        : {}),
+      ...(uncertainReason ? { probeUncertainReason: uncertainReason } : {}),
+      streamProbed: uncertainReason
+        ? false
+        : shouldProbe
         ? Boolean(data?.streamProbed)
         : server.health?.streamProbed,
       liveWorks: shouldProbe
@@ -1349,6 +2079,23 @@ export async function checkXtreamServerHealth(
         : server.health?.workingSampleName,
     };
   } catch {
+    if (istWorker) {
+      const rescued = await rescueXtreamCheckViaIstanbulWorker(istWorker, server, shouldProbe);
+      if (rescued) return rescued;
+    }
+    if (isManualServer) {
+      return {
+        checkedAt: now,
+        reachable: true,
+        active: true,
+        status: 'GeoProtected',
+        activeCons: 0,
+        maxCons: 1,
+        expAtMs: null,
+        streamProbed: false,
+        probeUncertainReason: 'cloud_geo_block',
+      };
+    }
     return {
       checkedAt: now,
       reachable: false,
@@ -2087,6 +2834,64 @@ export async function fetchXtreamCategories(
   if (!server.host || !server.username || !server.password) {
     return { ok: false, categories: [], error: 'Eksik Xtream bilgisi.' };
   }
+
+  const rescueCategoriesViaIstanbulWorker = async (): Promise<{
+    ok: boolean;
+    categories: IptvCategoryFolder[];
+  } | null> => {
+    const istWorker = getIstanbulWorkerForUrl(server.host);
+    if (!istWorker || !server.host || !server.username || !server.password) return null;
+
+    const apiAction =
+      kind === 'series'
+        ? 'get_series_categories'
+        : kind === 'live'
+        ? 'get_live_categories'
+        : 'get_vod_categories';
+
+    const wRes = await fetchXtreamJsonViaIstanbulWorker(
+      istWorker,
+      server.host,
+      server.username,
+      server.password,
+      `action=${apiAction}`,
+      7500,
+    );
+    if (wRes.ok && Array.isArray(wRes.data)) {
+      const categories = (wRes.data as Array<Record<string, unknown>>)
+        .map((c) => ({
+          id: String(c?.category_id ?? '').trim(),
+          name: String(c?.category_name ?? '').trim() || 'Genel',
+        }))
+        .filter((c) => Boolean(c.id));
+      return { ok: true, categories };
+    }
+
+    // player_api.php kapaliysa get.php M3U uzerinden klasor cikar
+    if (kind !== 'series') {
+      const cleanHost = normalizeHostClient(server.host);
+      const getUrl =
+        server.health?.m3uFallbackUrl ||
+        `${cleanHost}/get.php?username=${encodeURIComponent(
+          server.username,
+        )}&password=${encodeURIComponent(server.password)}&type=m3u_plus&output=ts`;
+      const m3uRes = await fetchTextViaIstanbulWorker(istWorker, getUrl, 8000);
+      if (m3uRes.ok && m3uRes.text && m3uRes.text.includes('#EXTINF:')) {
+        const parsed = parseRawM3uToFoldersAndItems(m3uRes.text);
+        iptvRuntimeCache.parsedM3uByServerKey.set(buildIptvServerKey(server), parsed);
+        if (parsed.folders.length > 0) {
+          return { ok: true, categories: parsed.folders };
+        }
+      }
+    }
+    return null;
+  };
+
+  if (server.health?.verifiedVia === 'istanbul-worker') {
+    const directIst = await rescueCategoriesViaIstanbulWorker();
+    if (directIst?.ok) return directIst;
+  }
+
   try {
     const qs = new URLSearchParams({
       action: 'xtream_categories',
@@ -2102,10 +2907,14 @@ export async function fetchXtreamCategories(
       categories?: IptvCategoryFolder[];
     };
     if (!data?.ok || !Array.isArray(data.categories)) {
+      const rescued = await rescueCategoriesViaIstanbulWorker();
+      if (rescued?.ok) return rescued;
       return { ok: false, categories: [], error: data?.error || 'Klasorler alinamadi.' };
     }
     return { ok: true, categories: data.categories };
   } catch {
+    const rescued = await rescueCategoriesViaIstanbulWorker();
+    if (rescued?.ok) return rescued;
     return { ok: false, categories: [], error: 'Sunucu baglanti hatasi.' };
   }
 }
@@ -2114,24 +2923,52 @@ export async function fetchXtreamCategoryItems(
   server: IptvServerEntry,
   kind: IptvBrowseKind,
   categoryId: string,
-): Promise<{ ok: boolean; items: IptvCatalogItem[]; totalAvailable: number; error?: string }> {
+  options?: {
+    offset?: number;
+    limit?: number;
+    startPage?: number;
+    pages?: number;
+  },
+): Promise<{
+  ok: boolean;
+  items: IptvCatalogItem[];
+  totalAvailable: number;
+  hasMore: boolean;
+  nextOffset: number;
+  nextPortalPage: number | null;
+  error?: string;
+}> {
   if (server.kind === 'portal') {
     if (!server.portalUrl || !server.macs || server.macs.length === 0) {
-      return { ok: false, items: [], totalAvailable: 0, error: 'Eksik portal veya MAC bilgisi.' };
+      return {
+        ok: false,
+        items: [],
+        totalAvailable: 0,
+        hasMore: false,
+        nextOffset: 0,
+        nextPortalPage: null,
+        error: 'Eksik portal veya MAC bilgisi.',
+      };
     }
     try {
+      const startPage = options?.startPage && options.startPage >= 1 ? options.startPage : 1;
+      const pages = options?.pages && options.pages >= 1 ? options.pages : 8;
       const qs = new URLSearchParams({
         action: 'portal_items',
         portal: server.portalUrl,
         macs: server.macs.slice(0, 10).join(','),
         kind,
         categoryId,
+        startPage: String(startPage),
+        pages: String(pages),
       });
       const res = await fetch(`/api/iptv?${qs.toString()}`);
       const data = (await res.json()) as {
         ok?: boolean;
         error?: string;
         totalAvailable?: number;
+        hasMore?: boolean;
+        nextPortalPage?: number | null;
         items?: IptvCatalogItem[];
       };
       if (!data?.ok || !Array.isArray(data.items)) {
@@ -2139,6 +2976,9 @@ export async function fetchXtreamCategoryItems(
           ok: false,
           items: [],
           totalAvailable: 0,
+          hasMore: false,
+          nextOffset: 0,
+          nextPortalPage: null,
           error: data?.error || 'Portal icerikleri alinamadi.',
         };
       }
@@ -2146,15 +2986,169 @@ export async function fetchXtreamCategoryItems(
         ok: true,
         items: data.items,
         totalAvailable: Number(data.totalAvailable ?? data.items.length),
+        hasMore: Boolean(data.hasMore && typeof data.nextPortalPage === 'number'),
+        nextOffset: 0,
+        nextPortalPage:
+          typeof data.nextPortalPage === 'number' ? data.nextPortalPage : null,
       };
     } catch {
-      return { ok: false, items: [], totalAvailable: 0, error: 'Portal baglanti hatasi.' };
+      return {
+        ok: false,
+        items: [],
+        totalAvailable: 0,
+        hasMore: false,
+        nextOffset: 0,
+        nextPortalPage: null,
+        error: 'Portal baglanti hatasi.',
+      };
     }
   }
 
   if (!server.host || !server.username || !server.password) {
-    return { ok: false, items: [], totalAvailable: 0, error: 'Eksik Xtream bilgisi.' };
+    return {
+      ok: false,
+      items: [],
+      totalAvailable: 0,
+      hasMore: false,
+      nextOffset: 0,
+      nextPortalPage: null,
+      error: 'Eksik Xtream bilgisi.',
+    };
   }
+
+  const offset = options?.offset && options.offset > 0 ? options.offset : 0;
+  const limit = options?.limit && options.limit > 0 ? options.limit : 600;
+
+  const rescueItemsViaIstanbulWorker = async (): Promise<{
+    ok: boolean;
+    items: IptvCatalogItem[];
+    totalAvailable: number;
+    hasMore: boolean;
+    nextOffset: number;
+    nextPortalPage: null;
+  } | null> => {
+    const istWorker = getIstanbulWorkerForUrl(server.host);
+    if (!istWorker || !server.host || !server.username || !server.password) return null;
+    const cleanHost = normalizeHostClient(server.host);
+    const uEnc = encodeURIComponent(server.username);
+    const pEnc = encodeURIComponent(server.password);
+
+    const apiAction =
+      kind === 'series'
+        ? 'get_series'
+        : kind === 'live'
+        ? 'get_live_streams'
+        : 'get_vod_streams';
+    const catQuery =
+      categoryId && categoryId !== 'all'
+        ? `action=${apiAction}&category_id=${encodeURIComponent(categoryId)}`
+        : `action=${apiAction}`;
+
+    const wRes = await fetchXtreamJsonViaIstanbulWorker(
+      istWorker,
+      cleanHost,
+      server.username,
+      server.password,
+      catQuery,
+      8500,
+    );
+
+    if (wRes.ok && Array.isArray(wRes.data)) {
+      const rawArr = wRes.data as Array<Record<string, unknown>>;
+      const sliced = rawArr.slice(offset, offset + limit);
+      const mapped: IptvCatalogItem[] = [];
+
+      for (const raw of sliced) {
+        if (kind === 'series') {
+          const sid = String(raw?.series_id ?? '').trim();
+          if (!sid) continue;
+          const rNum = Number.parseFloat(String(raw?.rating ?? '0'));
+          mapped.push({
+            id: `series:${sid}`,
+            seriesId: sid,
+            kind: 'series',
+            name: String(raw?.name ?? raw?.title ?? 'Dizi').trim(),
+            poster: String(raw?.cover ?? '').trim(),
+            rating: rNum > 0 ? rNum.toFixed(1) : '',
+            year: String(raw?.releaseDate ?? raw?.year ?? '').slice(0, 4),
+            ext: 'series',
+            streamUrl: '',
+            plot: String(raw?.plot ?? '').trim(),
+            genre: String(raw?.genre ?? '').trim(),
+          });
+        } else if (kind === 'live') {
+          const sid = String(raw?.stream_id ?? '').trim();
+          if (!sid) continue;
+          mapped.push({
+            id: `live:${sid}`,
+            kind: 'live',
+            name: String(raw?.name ?? 'Canli Kanal').trim(),
+            poster: String(raw?.stream_icon ?? '').trim(),
+            rating: '',
+            year: '',
+            ext: 'm3u8',
+            streamUrl: `${cleanHost}/live/${uEnc}/${pEnc}/${sid}.m3u8`,
+            fallbackTsUrl: `${cleanHost}/live/${uEnc}/${pEnc}/${sid}.ts`,
+          });
+        } else {
+          const sid = String(raw?.stream_id ?? '').trim();
+          if (!sid) continue;
+          const ext =
+            String(raw?.container_extension ?? 'mp4')
+              .trim()
+              .toLowerCase()
+              .replace(/[^a-z0-9]/g, '') || 'mp4';
+          const rNum = Number.parseFloat(String(raw?.rating ?? '0'));
+          mapped.push({
+            id: `vod:${sid}`,
+            kind: 'vod',
+            name: String(raw?.name ?? raw?.title ?? 'VOD Film').trim(),
+            poster: String(raw?.stream_icon ?? raw?.cover ?? '').trim(),
+            rating: rNum > 0 ? rNum.toFixed(1) : '',
+            year: String(raw?.year ?? '').slice(0, 4),
+            ext,
+            streamUrl: `${cleanHost}/movie/${uEnc}/${pEnc}/${sid}.${ext}`,
+          });
+        }
+      }
+
+      const nextOff = offset + sliced.length;
+      return {
+        ok: true,
+        items: mapped,
+        totalAvailable: rawArr.length,
+        hasMore: nextOff < rawArr.length,
+        nextOffset: nextOff,
+        nextPortalPage: null,
+      };
+    }
+
+    // get.php M3U yedegi
+    const cachedM3u = iptvRuntimeCache.parsedM3uByServerKey.get(buildIptvServerKey(server));
+    if (cachedM3u) {
+      const folderList =
+        categoryId && categoryId !== 'all'
+          ? cachedM3u.itemsByFolder[categoryId] ?? []
+          : cachedM3u.allItems;
+      const sliced = folderList.slice(offset, offset + limit);
+      const nextOff = offset + sliced.length;
+      return {
+        ok: true,
+        items: sliced,
+        totalAvailable: folderList.length,
+        hasMore: nextOff < folderList.length,
+        nextOffset: nextOff,
+        nextPortalPage: null,
+      };
+    }
+    return null;
+  };
+
+  if (server.health?.verifiedVia === 'istanbul-worker') {
+    const directIst = await rescueItemsViaIstanbulWorker();
+    if (directIst?.ok) return directIst;
+  }
+
   try {
     const qs = new URLSearchParams({
       action: 'xtream_items',
@@ -2163,29 +3157,54 @@ export async function fetchXtreamCategoryItems(
       password: server.password,
       kind,
       categoryId,
+      offset: String(offset),
+      limit: String(limit),
     });
     const res = await fetch(`/api/iptv?${qs.toString()}`);
     const data = (await res.json()) as {
       ok?: boolean;
       error?: string;
       totalAvailable?: number;
+      hasMore?: boolean;
+      nextOffset?: number;
       items?: IptvCatalogItem[];
     };
     if (!data?.ok || !Array.isArray(data.items)) {
+      const rescued = await rescueItemsViaIstanbulWorker();
+      if (rescued?.ok) return rescued;
       return {
         ok: false,
         items: [],
         totalAvailable: 0,
+        hasMore: false,
+        nextOffset: 0,
+        nextPortalPage: null,
         error: data?.error || 'Icerikler alinamadi.',
       };
     }
+    const nextOffset =
+      typeof data.nextOffset === 'number' ? data.nextOffset : offset + data.items.length;
+    const totalAvail = Number(data.totalAvailable ?? data.items.length);
     return {
       ok: true,
       items: data.items,
-      totalAvailable: Number(data.totalAvailable ?? data.items.length),
+      totalAvailable: totalAvail,
+      hasMore: typeof data.hasMore === 'boolean' ? data.hasMore : nextOffset < totalAvail,
+      nextOffset,
+      nextPortalPage: null,
     };
   } catch {
-    return { ok: false, items: [], totalAvailable: 0, error: 'Sunucu baglanti hatasi.' };
+    const rescued = await rescueItemsViaIstanbulWorker();
+    if (rescued?.ok) return rescued;
+    return {
+      ok: false,
+      items: [],
+      totalAvailable: 0,
+      hasMore: false,
+      nextOffset: 0,
+      nextPortalPage: null,
+      error: 'Sunucu baglanti hatasi.',
+    };
   }
 }
 
@@ -2228,6 +3247,84 @@ export async function fetchXtreamSeriesEpisodes(
   if (!server.host || !server.username || !server.password) {
     return { ok: false, episodes: [], error: 'Eksik Xtream bilgisi.' };
   }
+
+  const rescueSeriesViaIstanbulWorker = async (): Promise<{
+    ok: boolean;
+    info?: { name: string; plot: string; cast: string; genre: string; cover: string };
+    episodes: IptvSeriesEpisode[];
+  } | null> => {
+    const istWorker = getIstanbulWorkerForUrl(server.host);
+    if (!istWorker || !server.host || !server.username || !server.password) return null;
+    const cleanHost = normalizeHostClient(server.host);
+    const wRes = await fetchXtreamJsonViaIstanbulWorker(
+      istWorker,
+      cleanHost,
+      server.username,
+      server.password,
+      `action=get_series_info&series_id=${encodeURIComponent(seriesId)}`,
+      8000,
+    );
+    if (!wRes.ok || !wRes.data || typeof wRes.data !== 'object') return null;
+    const root = wRes.data as {
+      info?: Record<string, unknown>;
+      episodes?: Record<string, unknown> | unknown[];
+    };
+    const episodes: IptvSeriesEpisode[] = [];
+    const uEnc = encodeURIComponent(server.username);
+    const pEnc = encodeURIComponent(server.password);
+
+    const pushEp = (epRaw: unknown, fallbackSeason: number) => {
+      if (!epRaw || typeof epRaw !== 'object') return;
+      const ep = epRaw as Record<string, unknown>;
+      const epId = String(ep.id ?? '').trim();
+      if (!epId) return;
+      const ext =
+        String(ep.container_extension ?? 'mp4')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9]/g, '') || 'mp4';
+      const sNum = Number.parseInt(String(ep.season ?? fallbackSeason), 10) || fallbackSeason;
+      const epNum = Number.parseInt(String(ep.episode_num ?? '1'), 10) || 1;
+      episodes.push({
+        id: epId,
+        season: sNum,
+        episode: epNum,
+        title: String(ep.title ?? `${epNum}. Bolum`).trim(),
+        ext,
+        streamUrl: `${cleanHost}/series/${uEnc}/${pEnc}/${epId}.${ext}`,
+      });
+    };
+
+    if (Array.isArray(root.episodes)) {
+      root.episodes.forEach((item, idx) => {
+        if (Array.isArray(item)) item.forEach((ep) => pushEp(ep, idx + 1));
+        else pushEp(item, 1);
+      });
+    } else if (root.episodes && typeof root.episodes === 'object') {
+      for (const [sKey, list] of Object.entries(root.episodes)) {
+        const sNum = Number.parseInt(sKey, 10) || 1;
+        if (Array.isArray(list)) list.forEach((ep) => pushEp(ep, sNum));
+      }
+    }
+    episodes.sort((a, b) => (a.season !== b.season ? a.season - b.season : a.episode - b.episode));
+    return {
+      ok: true,
+      info: {
+        name: String(root.info?.name ?? '').trim(),
+        plot: String(root.info?.plot ?? '').trim(),
+        cast: String(root.info?.cast ?? '').trim(),
+        genre: String(root.info?.genre ?? '').trim(),
+        cover: String(root.info?.cover ?? '').trim(),
+      },
+      episodes,
+    };
+  };
+
+  if (server.health?.verifiedVia === 'istanbul-worker') {
+    const directIst = await rescueSeriesViaIstanbulWorker();
+    if (directIst?.ok) return directIst;
+  }
+
   try {
     const qs = new URLSearchParams({
       action: 'xtream_series_info',
@@ -2244,10 +3341,14 @@ export async function fetchXtreamSeriesEpisodes(
       episodes?: IptvSeriesEpisode[];
     };
     if (!data?.ok || !Array.isArray(data.episodes)) {
+      const rescued = await rescueSeriesViaIstanbulWorker();
+      if (rescued?.ok) return rescued;
       return { ok: false, episodes: [], error: data?.error || 'Dizi bolumleri alinamadi.' };
     }
     return { ok: true, info: data.info, episodes: data.episodes };
   } catch {
+    const rescued = await rescueSeriesViaIstanbulWorker();
+    if (rescued?.ok) return rescued;
     return { ok: false, episodes: [], error: 'Dizi bolum baglanti hatasi.' };
   }
 }
@@ -2258,6 +3359,8 @@ export async function fetchRemoteRawM3uText(m3uUrl: string): Promise<{
   truncated: boolean;
   error?: string;
 }> {
+  const istWorker = getIstanbulWorkerForUrl(m3uUrl);
+
   try {
     const res = await fetch(`/api/iptv?action=fetch_m3u&url=${encodeURIComponent(m3uUrl)}`, {
       cache: 'no-store',
@@ -2269,6 +3372,12 @@ export async function fetchRemoteRawM3uText(m3uUrl: string): Promise<{
       error?: string;
     };
     if (!data?.ok || typeof data.content !== 'string') {
+      if (istWorker) {
+        const wRes = await fetchTextViaIstanbulWorker(istWorker, m3uUrl, 8500);
+        if (wRes.ok && wRes.text && wRes.text.includes('#EXT')) {
+          return { ok: true, content: wRes.text, truncated: false };
+        }
+      }
       return {
         ok: false,
         content: '',
@@ -2278,6 +3387,12 @@ export async function fetchRemoteRawM3uText(m3uUrl: string): Promise<{
     }
     return { ok: true, content: data.content, truncated: Boolean(data.truncated) };
   } catch {
+    if (istWorker) {
+      const wRes = await fetchTextViaIstanbulWorker(istWorker, m3uUrl, 8500);
+      if (wRes.ok && wRes.text && wRes.text.includes('#EXT')) {
+        return { ok: true, content: wRes.text, truncated: false };
+      }
+    }
     return { ok: false, content: '', truncated: false, error: 'M3U baglanti hatasi.' };
   }
 }
@@ -2541,6 +3656,122 @@ export async function searchSingleIptvServer(
         error?: string;
       };
       if (!data?.ok || !Array.isArray(data.items)) {
+        const istWorker = getIstanbulWorkerForUrl(server.host);
+        if (istWorker && server.host && server.username && server.password) {
+          const cleanHost = normalizeHostClient(server.host);
+          const uEnc = encodeURIComponent(server.username);
+          const pEnc = encodeURIComponent(server.password);
+          const scopesToFetch =
+            scope === 'live'
+              ? ['live']
+              : scope === 'vod'
+              ? ['vod']
+              : scope === 'series'
+              ? ['series']
+              : ['live', 'vod', 'series'];
+
+          const fetchedParts = await Promise.all(
+            scopesToFetch.map(async (sc) => {
+              const act =
+                sc === 'series'
+                  ? 'get_series'
+                  : sc === 'live'
+                  ? 'get_live_streams'
+                  : 'get_vod_streams';
+              const wr = await fetchXtreamJsonViaIstanbulWorker(
+                istWorker,
+                cleanHost,
+                server.username!,
+                server.password!,
+                `action=${act}`,
+                7500,
+              );
+              return { sc, rows: Array.isArray(wr.data) ? (wr.data as Array<Record<string, unknown>>) : [] };
+            }),
+          );
+
+          const scoredFb: Array<{ isTr: boolean; score: number; item: IptvCatalogItem }> = [];
+          for (const part of fetchedParts) {
+            for (const raw of part.rows) {
+              const title = String(raw?.name ?? raw?.title ?? '').trim();
+              if (!title || isFakeSeparatorItemTitle(title)) continue;
+              const candItem: Pick<IptvCatalogItem, 'name' | 'group'> = { name: title, group: '' };
+              const scVal = scoreSmartSearchItem(candItem, clauses, foldedQuery);
+              if (scVal <= 0) continue;
+
+              if (part.sc === 'series') {
+                const sid = String(raw?.series_id ?? '').trim();
+                if (!sid) continue;
+                const rNum = Number.parseFloat(String(raw?.rating ?? '0'));
+                const it: IptvCatalogItem = {
+                  id: `${server.id}::series:${sid}`,
+                  seriesId: sid,
+                  kind: 'series',
+                  name: title,
+                  poster: String(raw?.cover ?? '').trim(),
+                  rating: rNum > 0 ? rNum.toFixed(1) : '',
+                  year: String(raw?.releaseDate ?? raw?.year ?? '').slice(0, 4),
+                  ext: 'series',
+                  streamUrl: '',
+                  serverId: server.id,
+                  serverName: server.name,
+                };
+                scoredFb.push({ isTr: isTurkishPriorityItem(it), score: scVal, item: it });
+              } else if (part.sc === 'live') {
+                const sid = String(raw?.stream_id ?? '').trim();
+                if (!sid) continue;
+                const it: IptvCatalogItem = {
+                  id: `${server.id}::live:${sid}`,
+                  kind: 'live',
+                  name: title,
+                  poster: String(raw?.stream_icon ?? '').trim(),
+                  rating: '',
+                  year: '',
+                  ext: 'm3u8',
+                  streamUrl: `${cleanHost}/live/${uEnc}/${pEnc}/${sid}.m3u8`,
+                  fallbackTsUrl: `${cleanHost}/live/${uEnc}/${pEnc}/${sid}.ts`,
+                  serverId: server.id,
+                  serverName: server.name,
+                };
+                scoredFb.push({ isTr: isTurkishPriorityItem(it), score: scVal, item: it });
+              } else {
+                const sid = String(raw?.stream_id ?? '').trim();
+                if (!sid) continue;
+                const ext =
+                  String(raw?.container_extension ?? 'mp4')
+                    .trim()
+                    .toLowerCase()
+                    .replace(/[^a-z0-9]/g, '') || 'mp4';
+                const rNum = Number.parseFloat(String(raw?.rating ?? '0'));
+                const it: IptvCatalogItem = {
+                  id: `${server.id}::vod:${sid}`,
+                  kind: 'vod',
+                  name: title,
+                  poster: String(raw?.stream_icon ?? raw?.cover ?? '').trim(),
+                  rating: rNum > 0 ? rNum.toFixed(1) : '',
+                  year: String(raw?.year ?? '').slice(0, 4),
+                  ext,
+                  streamUrl: `${cleanHost}/movie/${uEnc}/${pEnc}/${sid}.${ext}`,
+                  serverId: server.id,
+                  serverName: server.name,
+                };
+                scoredFb.push({ isTr: isTurkishPriorityItem(it), score: scVal, item: it });
+              }
+            }
+          }
+
+          if (scoredFb.length > 0) {
+            scoredFb.sort((a, b) =>
+              a.isTr !== b.isTr ? (b.isTr ? 1 : 0) - (a.isTr ? 1 : 0) : b.score - a.score,
+            );
+            return {
+              ok: true,
+              items: scoredFb.slice(0, 160).map((x) => x.item),
+              totalMatched: scoredFb.length,
+            };
+          }
+        }
+
         return {
           ok: false,
           items: [],
@@ -2688,6 +3919,7 @@ export function serializeIptvCloudVault(input: {
       ...(s.macs && s.macs.length > 0 ? { macs: s.macs.slice(0, 35) } : {}),
       ...(s.m3uUrl ? { m3uUrl: s.m3uUrl } : {}),
       ...(s.sourceLabel ? { sourceLabel: s.sourceLabel } : {}),
+      ...(s.manualAdded ? { manualAdded: true } : {}),
       addedAt: s.addedAt,
       ...(s.pinned ? { pinned: true } : {}),
       ...(s.health ? { health: s.health } : {}),
