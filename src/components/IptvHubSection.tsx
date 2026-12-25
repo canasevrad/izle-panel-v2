@@ -21,6 +21,7 @@ import {
   fetchXtreamCategories,
   fetchXtreamCategoryItems,
   fetchXtreamSeriesEpisodes,
+  formatCleanIptvServerDisplay,
   formatIptvExpiryDate,
   getIptvAutoHuntEnabled,
   getLastAutoHuntTimestamp,
@@ -39,6 +40,7 @@ import {
   loadIptvHunterSources,
   loadIptvUiSession,
   loadSavedIptvServers,
+  organizeIptvServerPool,
   parseBulkHunterTargetsInput,
   parseIptvCloudVault,
   parsePastedIptvInput,
@@ -69,6 +71,8 @@ import {
   type IptvFolderPaginationMeta,
   type IptvGlobalSearchScope,
   type IptvHunterSource,
+  type IptvPoolKindFilter,
+  type IptvPoolSortMode,
   type IptvLeftDeckTab,
   type IptvSeriesEpisode,
   type IptvServerEntry,
@@ -77,7 +81,6 @@ import {
 import { isRemoteBackKey } from '../utils/tvEnvironment';
 
 const TV_PAGE_RENDER_BATCH = 60;
-const TV_QUICK_SEARCH_TERMS = ['beIN', 'S Sport', 'TRT', 'Ulusal', 'LOTR', '4K', 'Dublaj'] as const;
 
 export type IptvSiblingQueueEntry = {
   itemId: string;
@@ -264,6 +267,13 @@ export function IptvHubSection({
   const [hideDeadServers, setHideDeadServersState] = useState<boolean>(
     snap.session.hideDeadServers,
   );
+  const [poolKindFilter, setPoolKindFilterState] = useState<IptvPoolKindFilter>(
+    snap.session.poolKindFilter ?? 'all',
+  );
+  const [poolSortMode, setPoolSortModeState] = useState<IptvPoolSortMode>(
+    snap.session.poolSortMode ?? 'smart',
+  );
+  const [poolSearchQuery, setPoolSearchQuery] = useState<string>('');
 
   const [pasteInput, setPasteInput] = useState('');
   const [isAnalyzingPaste, setIsAnalyzingPaste] = useState(false);
@@ -714,6 +724,16 @@ export function IptvHubSection({
       saveIptvUiSession({ hideDeadServers: next });
       return next;
     });
+  }, []);
+
+  const setPoolKindFilter = useCallback((next: IptvPoolKindFilter) => {
+    setPoolKindFilterState(next);
+    saveIptvUiSession({ poolKindFilter: next });
+  }, []);
+
+  const setPoolSortMode = useCallback((next: IptvPoolSortMode) => {
+    setPoolSortModeState(next);
+    saveIptvUiSession({ poolSortMode: next });
   }, []);
 
   const setPrioritizeTrFolders = useCallback((updater: (prev: boolean) => boolean) => {
@@ -1809,18 +1829,58 @@ export function IptvHubSection({
     selectedServerKey,
   ]);
 
-  const visibleServersInPool = useMemo(
-    () =>
-      hideDeadServers
-        ? servers.filter(
-            (s) =>
-              s.id === selectedServerId ||
-              s.pinned ||
-              s.kind === 'local-m3u' ||
-              (s.health?.active !== false && !isServerConfirmedLocked(s.health)),
-          )
-        : servers,
-    [hideDeadServers, selectedServerId, servers],
+  const poolKindCounts = useMemo(() => {
+    let xtream = 0;
+    let portal = 0;
+    let m3u = 0;
+    for (const s of servers) {
+      if (
+        hideDeadServers &&
+        s.id !== selectedServerId &&
+        !s.pinned &&
+        s.kind !== 'local-m3u' &&
+        (s.health?.active === false || isServerConfirmedLocked(s.health))
+      ) {
+        continue;
+      }
+      if (s.kind === 'xtream') xtream += 1;
+      else if (s.kind === 'portal') portal += 1;
+      else m3u += 1;
+    }
+    return { all: xtream + portal + m3u, xtream, portal, m3u };
+  }, [hideDeadServers, selectedServerId, servers]);
+
+  const visibleServersInPool = useMemo(() => {
+    const q = normalizeSearchText(poolSearchQuery);
+    return servers.filter((s) => {
+      if (
+        hideDeadServers &&
+        s.id !== selectedServerId &&
+        !s.pinned &&
+        s.kind !== 'local-m3u' &&
+        (s.health?.active === false || isServerConfirmedLocked(s.health))
+      ) {
+        return false;
+      }
+      if (poolKindFilter === 'xtream' && s.kind !== 'xtream') return false;
+      if (poolKindFilter === 'portal' && s.kind !== 'portal') return false;
+      if (poolKindFilter === 'm3u' && s.kind !== 'm3u' && s.kind !== 'local-m3u') return false;
+
+      if (q) {
+        const hay = normalizeSearchText(
+          `${s.name} ${s.host || ''} ${s.username || ''} ${s.portalUrl || ''} ${s.m3uUrl || ''} ${
+            s.sourceLabel || ''
+          }`,
+        );
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [hideDeadServers, poolKindFilter, poolSearchQuery, selectedServerId, servers]);
+
+  const organizedPoolSections = useMemo(
+    () => organizeIptvServerPool(visibleServersInPool, poolSortMode),
+    [poolSortMode, visibleServersInPool],
   );
 
   const hasDeadOrLockedInPool = useMemo(
@@ -2580,36 +2640,11 @@ export function IptvHubSection({
           </form>
         </div>
 
-        {servers.length > 0 && (
-          <div className="mx-auto mt-2 flex max-w-[1650px] flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <span className="text-[11px] font-semibold text-zinc-500">⚡ Tek Tik Ara:</span>
-              {TV_QUICK_SEARCH_TERMS.map((term) => {
-                const activeChip =
-                  isGlobalSearchActive &&
-                  globalSubmittedQuery.trim().toLowerCase() === term.toLowerCase();
-                return (
-                  <button
-                    key={`quick-q-${term}`}
-                    type="button"
-                    onClick={() => void runGlobalSearchAcrossServers(globalSearchScope, term)}
-                    className={`rounded-lg border px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                      activeChip
-                        ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
-                        : 'border-zinc-800 bg-black/80 text-zinc-300 hover:border-emerald-400/60 hover:text-white'
-                    }`}
-                  >
-                    {term}
-                  </button>
-                );
-              })}
-            </div>
-
-            {isTvMode && (
-              <span className="text-[11px] text-emerald-300/90">
-                Kumanda: Ok Tuslari + OK secim • Geri: Onceki ekran • Oynaticida CH+/CH- kanal
-              </span>
-            )}
+        {isTvMode && (
+          <div className="mx-auto mt-1.5 flex max-w-[1650px] justify-end">
+            <span className="text-[11px] text-emerald-300/90">
+              Kumanda: Ok Tuslari + OK secim • Geri: Onceki ekran • Oynaticida CH+/CH- kanal
+            </span>
           </div>
         )}
       </header>
@@ -2714,8 +2749,8 @@ export function IptvHubSection({
                 )}
               </form>
 
-              {/* Sunucu Havuzu Listesi */}
-              <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
+              {/* Duzenli & Gruplu Sunucu Havuzu Listesi */}
+              <div className="space-y-2.5 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-1.5">
                   <span className="font-bold text-zinc-200">Sunucu &amp; Liste Havuzum</span>
                   <div className="flex flex-wrap items-center gap-1">
@@ -2724,14 +2759,14 @@ export function IptvHubSection({
                       disabled={isTestingPool || servers.length === 0}
                       onClick={() => void handleRetestAllPool()}
                       className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] font-semibold text-cyan-200 hover:border-cyan-400 disabled:opacity-50"
-                      title="Tum sunucularda farkli kategorilerden 5 Canli + 5 VOD gercek video testi yapar"
+                      title="Tum sunucularda farkli kategorilerden gercek canli + VOD video testi yapar"
                     >
                       {isTestingPool ? 'Yayin Testi...' : '↻ Yayin Testi'}
                     </button>
                     <button
                       type="button"
                       onClick={() => setHideDeadServers((v) => !v)}
-                      className={`rounded border px-2 py-0.5 text-[10.5px] ${
+                      className={`rounded border px-2 py-0.5 text-[10.5px] font-semibold ${
                         hideDeadServers
                           ? 'border-emerald-400/60 bg-emerald-500/15 text-emerald-200'
                           : 'border-zinc-700 bg-black text-zinc-400'
@@ -2744,7 +2779,7 @@ export function IptvHubSection({
                       <button
                         type="button"
                         onClick={handleCleanDeadAndLockedServers}
-                        className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] text-rose-300 hover:border-rose-400"
+                        className="rounded border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] font-semibold text-rose-300 hover:border-rose-400"
                         title="Sabitlenmemis kapali ve yayin-kilitli (🔒) sunuculari havuzdan sil"
                       >
                         🧹 Temizle
@@ -2753,16 +2788,72 @@ export function IptvHubSection({
                   </div>
                 </div>
 
+                {servers.length > 0 && (
+                  <div className="space-y-1.5">
+                    {/* Tur Filtre Haplari: Tumu | ⚡ Xtream | 🎹 Portal | 🔗 M3U */}
+                    <div className="grid grid-cols-4 gap-1 rounded-lg border border-zinc-800 bg-black p-0.5 text-[10.5px]">
+                      {(
+                        [
+                          { key: 'all', label: `Tumu (${poolKindCounts.all})` },
+                          { key: 'xtream', label: `⚡ Xtream (${poolKindCounts.xtream})` },
+                          { key: 'portal', label: `🎹 Portal (${poolKindCounts.portal})` },
+                          { key: 'm3u', label: `🔗 M3U (${poolKindCounts.m3u})` },
+                        ] as const
+                      ).map((tab) => (
+                        <button
+                          key={`pk-${tab.key}`}
+                          type="button"
+                          onClick={() => setPoolKindFilter(tab.key)}
+                          className={`truncate rounded-md px-1.5 py-1 font-bold transition ${
+                            poolKindFilter === tab.key
+                              ? 'bg-emerald-400 text-zinc-950'
+                              : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Sunucu Ici Hizli Arama + Siralama Secici */}
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="search"
+                        value={poolSearchQuery}
+                        onChange={(e) => setPoolSearchQuery(e.target.value)}
+                        placeholder="Sunucu veya hesap ara..."
+                        className="min-w-0 flex-1 rounded-lg border border-zinc-800 bg-black px-2.5 py-1 text-[11px] text-zinc-100 outline-none focus:border-emerald-400"
+                      />
+                      <select
+                        value={poolSortMode}
+                        onChange={(e) => setPoolSortMode(e.target.value as IptvPoolSortMode)}
+                        className="rounded-lg border border-zinc-800 bg-black px-2 py-1 text-[11px] font-semibold text-zinc-200 outline-none focus:border-emerald-400"
+                        title="Sunucu listesi siralama duzeni"
+                      >
+                        <option value="smart">🏆 Akilli Kalite</option>
+                        <option value="newest">🆕 En Son Eklenen</option>
+                        <option value="expiry">⏳ Bitis Tarihi</option>
+                        <option value="capacity">🟢 Bos Kapasite</option>
+                        <option value="az">🔤 A-Z Isim</option>
+                      </select>
+                    </div>
+                  </div>
+                )}
+
                 {poolStatusText && (
                   <p className="rounded-lg border border-cyan-500/25 bg-black/75 px-2 py-1 text-[10.5px] text-cyan-200">
                     {poolStatusText}
                   </p>
                 )}
 
-                {visibleServersInPool.length === 0 ? (
+                {servers.length === 0 ? (
                   <p className="py-5 text-center text-[11px] text-zinc-500">
                     Henuz IPTV sunucusu veya M3U listesi eklenmedi. Yukariya link yapistirabilir veya
                     &quot;🤖 Oto-Avci&quot; sekmesinden Telegram/Forum kaynagi tarayabilirsiniz.
+                  </p>
+                ) : visibleServersInPool.length === 0 ? (
+                  <p className="py-5 text-center text-[11px] text-zinc-500">
+                    Secili filtreye uyan sunucu bulunamadi.
                   </p>
                 ) : (
                   <div
@@ -2770,150 +2861,177 @@ export function IptvHubSection({
                     onScroll={(e) => {
                       iptvRuntimeCache.poolScrollTop = e.currentTarget.scrollTop;
                     }}
-                    className="max-h-[56vh] space-y-1.5 overflow-y-auto pr-1"
+                    className="max-h-[56vh] space-y-3 overflow-y-auto pr-1"
                   >
-                    {visibleServersInPool.map((srv) => {
-                      const isSelected = srv.id === selectedServerId;
-                      const isSingleTesting = testingSingleServerId === srv.id;
-                      const capBadge =
-                        srv.kind === 'local-m3u'
-                          ? { label: '📂 Yerel M3U', tone: 'cyan' as const }
-                          : srv.kind === 'portal' && !srv.health
-                          ? {
-                              label: `🎹 ${srv.macs?.length ?? 1} MAC`,
-                              tone: 'cyan' as const,
-                            }
-                          : getServerCapacityBadge(srv.health);
-                      const probeBadge = getServerStreamProbeBadge(srv.health);
+                    {organizedPoolSections.map((section) => (
+                      <div key={section.key} className="space-y-1.5">
+                        <div className="flex items-center justify-between px-1">
+                          <span
+                            className={`text-[10.5px] font-extrabold tracking-wide ${
+                              section.tone === 'amber'
+                                ? 'text-amber-300'
+                                : section.tone === 'emerald'
+                                ? 'text-emerald-300'
+                                : section.tone === 'rose'
+                                ? 'text-rose-300/90'
+                                : 'text-cyan-300'
+                            }`}
+                          >
+                            {section.title}
+                          </span>
+                        </div>
 
-                      return (
-                        <div
-                          key={srv.id}
-                          ref={isSelected ? activeServerCardRef : undefined}
-                          onClick={() => {
-                            if (isGlobalSearchActive) {
-                              closeGlobalSearch();
-                            }
-                            if (srv.id !== selectedServerId) {
-                              selectServerAndPersist(srv, true);
-                            }
-                          }}
-                          className={`cursor-pointer rounded-xl border p-2.5 transition ${
-                            isSelected
-                              ? 'border-emerald-400 bg-emerald-950/30 ring-1 ring-emerald-400/50'
-                              : isServerConfirmedLocked(srv.health)
-                              ? 'border-rose-900/50 bg-black/55 opacity-75 hover:opacity-100'
-                              : 'border-zinc-800 bg-black/80 hover:border-zinc-600'
-                          }`}
-                        >
-                          <div className="flex items-start justify-between gap-1.5">
-                            <p className="min-w-0 flex-1 break-words text-xs font-bold text-white">
-                              {srv.pinned ? '📌 ' : ''}
-                              {srv.name}
-                            </p>
-                            <div
-                              className="flex shrink-0 items-center gap-0.5"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              {srv.kind !== 'local-m3u' && (
-                                <button
-                                  type="button"
-                                  disabled={isSingleTesting || isTestingPool}
-                                  onClick={() => void handleRetestSingleServer(srv)}
-                                  className="rounded px-1.5 py-0.5 text-[11px] text-cyan-300 hover:bg-zinc-900 disabled:opacity-40"
-                                  title="Bu sunucuda 5 Canli + 5 VOD gercek yayin testi yap"
-                                >
-                                  {isSingleTesting ? '⏳' : '🎯'}
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleTogglePinServer(srv.id)}
-                                className={`rounded px-1.5 py-0.5 text-[11px] ${
-                                  srv.pinned
-                                    ? 'text-amber-300'
-                                    : 'text-zinc-500 hover:text-zinc-200'
-                                }`}
-                                title={
-                                  srv.pinned ? 'Sabitlemeyi kaldir' : 'Bu sunucuyu ustte sabitle'
+                        {section.servers.map((srv) => {
+                          const isSelected = srv.id === selectedServerId;
+                          const isSingleTesting = testingSingleServerId === srv.id;
+                          const displayInfo = formatCleanIptvServerDisplay(srv);
+                          const capBadge =
+                            srv.kind === 'local-m3u'
+                              ? { label: '📂 Yerel M3U', tone: 'cyan' as const }
+                              : srv.kind === 'portal' && !srv.health
+                              ? {
+                                  label: `🎹 ${srv.macs?.length ?? 1} MAC`,
+                                  tone: 'cyan' as const,
                                 }
-                              >
-                                📌
-                              </button>
-                              {buildXtreamM3uDownloadUrl(srv) && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void navigator.clipboard?.writeText(
-                                      buildXtreamM3uDownloadUrl(srv),
-                                    );
-                                  }}
-                                  className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:text-cyan-200"
-                                  title="Tam M3U adresini panoya kopyala"
-                                >
-                                  📋
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteServer(srv.id)}
-                                className="rounded px-1.5 py-0.5 text-[11px] text-zinc-500 hover:text-rose-300"
-                                title="Havuzdan sil"
-                              >
-                                ✕
-                              </button>
-                            </div>
-                          </div>
+                              : getServerCapacityBadge(srv.health);
+                          const probeBadge = getServerStreamProbeBadge(srv.health);
+                          const isDeadOrLocked =
+                            Boolean(srv.health && (!srv.health.reachable || !srv.health.active)) ||
+                            isServerConfirmedLocked(srv.health);
 
-                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
-                            {probeBadge && (
-                              <span
-                                title={probeBadge.tooltip}
-                                className={`rounded border px-1.5 py-0.5 font-extrabold ${
-                                  probeBadge.tone === 'emerald'
-                                    ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
-                                    : probeBadge.tone === 'cyan'
-                                    ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
-                                    : probeBadge.tone === 'purple'
-                                    ? 'border-purple-400/60 bg-purple-500/20 text-purple-100'
-                                    : 'border-rose-500/60 bg-rose-500/20 text-rose-200'
-                                }`}
-                              >
-                                {probeBadge.label}
-                              </span>
-                            )}
-
-                            <span
-                              className={`rounded border px-1.5 py-0.5 font-bold ${
-                                capBadge.tone === 'emerald'
-                                  ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
-                                  : capBadge.tone === 'cyan'
-                                  ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200'
-                                  : capBadge.tone === 'amber'
-                                  ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
-                                  : capBadge.tone === 'rose'
-                                  ? 'border-rose-500/45 bg-rose-500/10 text-rose-200'
-                                  : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                          return (
+                            <div
+                              key={srv.id}
+                              ref={isSelected ? activeServerCardRef : undefined}
+                              onClick={() => {
+                                if (isGlobalSearchActive) {
+                                  closeGlobalSearch();
+                                }
+                                if (srv.id !== selectedServerId) {
+                                  selectServerAndPersist(srv, true);
+                                }
+                              }}
+                              className={`cursor-pointer rounded-xl border p-2.5 transition ${
+                                isSelected
+                                  ? 'border-emerald-400 bg-emerald-950/35 ring-1 ring-emerald-400/60'
+                                  : isDeadOrLocked
+                                  ? 'border-rose-900/45 bg-black/50 opacity-70 hover:opacity-100'
+                                  : 'border-zinc-800 bg-black/85 hover:border-zinc-600'
                               }`}
                             >
-                              {capBadge.label}
-                            </span>
+                              <div className="flex items-start justify-between gap-1.5">
+                                <div className="min-w-0 flex-1">
+                                  <p className="truncate text-xs font-bold text-white" title={srv.name}>
+                                    {srv.pinned ? '📌 ' : ''}
+                                    <span className="mr-1">{displayInfo.typeIcon}</span>
+                                    {displayInfo.cleanTitle}
+                                  </p>
+                                  {displayInfo.subDetail && (
+                                    <p className="mt-0.5 truncate text-[10.5px] text-zinc-400">
+                                      {displayInfo.subDetail}
+                                    </p>
+                                  )}
+                                </div>
 
-                            {isApiCatalogIptvServer(srv) && srv.health?.expAtMs && (
-                              <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
-                                Bitis: {formatIptvExpiryDate(srv.health.expAtMs)}
-                              </span>
-                            )}
+                                <div
+                                  className="flex shrink-0 items-center gap-0.5"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  {srv.kind !== 'local-m3u' && (
+                                    <button
+                                      type="button"
+                                      disabled={isSingleTesting || isTestingPool}
+                                      onClick={() => void handleRetestSingleServer(srv)}
+                                      className="rounded px-1.5 py-0.5 text-[11px] text-cyan-300 hover:bg-zinc-900 disabled:opacity-40"
+                                      title="Bu sunucuda gercek canli + VOD yayin testi yap"
+                                    >
+                                      {isSingleTesting ? '⏳' : '🎯'}
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleTogglePinServer(srv.id)}
+                                    className={`rounded px-1.5 py-0.5 text-[11px] ${
+                                      srv.pinned
+                                        ? 'text-amber-300'
+                                        : 'text-zinc-500 hover:text-zinc-200'
+                                    }`}
+                                    title={
+                                      srv.pinned ? 'Sabitlemeyi kaldir' : 'En uste sabitle'
+                                    }
+                                  >
+                                    📌
+                                  </button>
+                                  {buildXtreamM3uDownloadUrl(srv) && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        void navigator.clipboard?.writeText(
+                                          buildXtreamM3uDownloadUrl(srv),
+                                        );
+                                      }}
+                                      className="rounded px-1.5 py-0.5 text-[11px] text-zinc-400 hover:text-cyan-200"
+                                      title="Tam adresi panoya kopyala"
+                                    >
+                                      📋
+                                    </button>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteServer(srv.id)}
+                                    className="rounded px-1.5 py-0.5 text-[11px] text-zinc-500 hover:text-rose-300"
+                                    title="Havuzdan sil"
+                                  >
+                                    ✕
+                                  </button>
+                                </div>
+                              </div>
 
-                            {srv.sourceLabel && (
-                              <span className="rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-zinc-400">
-                                {srv.sourceLabel}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
+                              <div className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                                {probeBadge && (
+                                  <span
+                                    title={probeBadge.tooltip}
+                                    className={`rounded border px-1.5 py-0.5 font-extrabold ${
+                                      probeBadge.tone === 'emerald'
+                                        ? 'border-emerald-400/60 bg-emerald-500/20 text-emerald-100'
+                                        : probeBadge.tone === 'cyan'
+                                        ? 'border-cyan-400/60 bg-cyan-500/20 text-cyan-100'
+                                        : probeBadge.tone === 'purple'
+                                        ? 'border-purple-400/60 bg-purple-500/20 text-purple-100'
+                                        : 'border-rose-500/60 bg-rose-500/20 text-rose-200'
+                                    }`}
+                                  >
+                                    {probeBadge.label}
+                                  </span>
+                                )}
+
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 font-bold ${
+                                    capBadge.tone === 'emerald'
+                                      ? 'border-emerald-500/45 bg-emerald-500/10 text-emerald-200'
+                                      : capBadge.tone === 'cyan'
+                                      ? 'border-cyan-500/45 bg-cyan-500/10 text-cyan-200'
+                                      : capBadge.tone === 'amber'
+                                      ? 'border-amber-500/45 bg-amber-500/10 text-amber-200'
+                                      : capBadge.tone === 'rose'
+                                      ? 'border-rose-500/45 bg-rose-500/10 text-rose-200'
+                                      : 'border-zinc-700 bg-zinc-900 text-zinc-400'
+                                  }`}
+                                >
+                                  {capBadge.label}
+                                </span>
+
+                                {isApiCatalogIptvServer(srv) && srv.health?.expAtMs && (
+                                  <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
+                                    Bitis: {formatIptvExpiryDate(srv.health.expAtMs)}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
                   </div>
                 )}
               </div>

@@ -525,6 +525,41 @@ export async function deleteCloudSource(id: string): Promise<{ errorMessage: str
   return { errorMessage: error ? error.message : null };
 }
 
+export async function deleteCloudSourcesBatch(
+  ids: string[],
+  sweepAllCinemaVod = false,
+): Promise<{ errorMessage: string | null }> {
+  if (!supabase) {
+    return { errorMessage: 'Supabase baglantisi yok.' };
+  }
+
+  const uniqueIds = Array.from(new Set(ids.map((id) => id.trim()).filter(Boolean)));
+  const CHUNK_SIZE = 50;
+
+  for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+    const { error } = await supabase.from(SUPABASE_TABLE).delete().in('id', chunk);
+    if (error) {
+      return { errorMessage: error.message };
+    }
+  }
+
+  if (sweepAllCinemaVod) {
+    // Pasif veya gizli kalmis tum [SINEMA_VOD] / cinema_vod satirlarini da supur (Canli TV ve IPTV Vault'a dokunmaz!)
+    const sweepPrefix = await supabase
+      .from(SUPABASE_TABLE)
+      .delete()
+      .ilike('name', '[SINEMA_VOD]%');
+    if (sweepPrefix.error) {
+      return { errorMessage: sweepPrefix.error.message };
+    }
+    await supabase.from(SUPABASE_TABLE).delete().eq('category', 'cinema_vod');
+  }
+
+  notifyRealtimeSync('sources', 'delete');
+  return { errorMessage: null };
+}
+
 export async function persistCloudSourceOrder(
   nextSources: StreamSource[],
 ): Promise<{ errorMessage: string | null }> {

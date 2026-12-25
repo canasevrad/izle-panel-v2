@@ -134,6 +134,9 @@ export type IptvFavoriteItem = {
   addedAt: number;
 };
 
+export type IptvPoolKindFilter = 'all' | 'xtream' | 'portal' | 'm3u';
+export type IptvPoolSortMode = 'smart' | 'newest' | 'expiry' | 'capacity' | 'az';
+
 export type IptvUiSessionState = {
   selectedServerId: string;
   selectedServerKey: string;
@@ -143,6 +146,8 @@ export type IptvUiSessionState = {
   prioritizeTrFolders: boolean;
   trPriorityV2?: boolean;
   hunterMaxAgeDays?: number;
+  poolKindFilter?: IptvPoolKindFilter;
+  poolSortMode?: IptvPoolSortMode;
   selectedFolderByContext: Record<string, string>;
 };
 
@@ -224,6 +229,8 @@ const DEFAULT_UI_SESSION: IptvUiSessionState = {
   prioritizeTrFolders: true,
   trPriorityV2: true,
   hunterMaxAgeDays: 14,
+  poolKindFilter: 'all',
+  poolSortMode: 'smart',
   selectedFolderByContext: {},
 };
 
@@ -271,6 +278,19 @@ export function loadIptvUiSession(): IptvUiSessionState {
         typeof parsed.hunterMaxAgeDays === 'number' && parsed.hunterMaxAgeDays > 0
           ? Math.min(90, Math.round(parsed.hunterMaxAgeDays))
           : 14,
+      poolKindFilter:
+        parsed.poolKindFilter === 'xtream' ||
+        parsed.poolKindFilter === 'portal' ||
+        parsed.poolKindFilter === 'm3u'
+          ? parsed.poolKindFilter
+          : 'all',
+      poolSortMode:
+        parsed.poolSortMode === 'newest' ||
+        parsed.poolSortMode === 'expiry' ||
+        parsed.poolSortMode === 'capacity' ||
+        parsed.poolSortMode === 'az'
+          ? parsed.poolSortMode
+          : 'smart',
       selectedFolderByContext: folderMap,
     };
   } catch {
@@ -691,35 +711,294 @@ export function getServerCapacityBadge(health?: IptvServerHealth): {
   return { label: `🟠 Yogun (${active}/${max})`, tone: 'amber' };
 }
 
-export function sortIptvServersByQuality(list: IptvServerEntry[]): IptvServerEntry[] {
-  const rank = (s: IptvServerEntry): number => {
-    let score = s.pinned ? 20000 : 0;
-    if (s.kind === 'local-m3u') return score + 1800;
-    if (!s.health) return score + 200;
-    if (!s.health.reachable || !s.health.active) return score - 3000;
+export function computeIptvServerSmartScore(s: IptvServerEntry): number {
+  let score = s.pinned ? 50000 : 0;
 
-    if (isServerConfirmedLocked(s.health)) {
-      return score - 900;
-    }
+  if (s.kind === 'local-m3u') return score + 2400;
 
-    if (s.health.liveWorks === true && s.health.vodWorks === true) {
-      score += 4500;
-    } else if (s.health.liveWorks === true || s.health.vodWorks === true) {
-      score += 3200;
-    } else {
-      score += 1000;
-    }
+  // Test edilmemis sunucular M3U ve denenecekler katmaninda dursun
+  if (!s.health) {
+    return score + (isApiCatalogIptvServer(s) ? 1400 : 1100);
+  }
 
-    if (s.kind === 'portal') {
-      const macBonus = Math.min(20, s.health.verifiedMacCount ?? s.macs?.length ?? 1) * 25;
-      return score + macBonus;
-    }
+  // Kapali veya suresi dolmus sunucular en alta
+  if (!s.health.reachable || !s.health.active) {
+    return score - 5000;
+  }
 
+  // Katalogu acik ama yayini kilitli (🔒) sunucular kapalilarin hemen ustunde, calisanlarin altinda
+  if (isServerConfirmedLocked(s.health)) {
+    return score - 1500;
+  }
+
+  // API Kataloglu sunuculari (Xtream & Portal) duz statik M3U listelerinin onunde tut
+  const kindBase = s.kind === 'xtream' ? 900 : s.kind === 'portal' ? 850 : 200;
+  score += kindBase;
+
+  if (s.health.liveWorks === true && s.health.vodWorks === true) {
+    score += 5500;
+  } else if (s.health.liveWorks === true || s.health.vodWorks === true) {
+    score += 4000;
+  } else if (s.health.probeUncertainReason) {
+    score += 2100;
+  } else {
+    score += 1700;
+  }
+
+  if (s.kind === 'portal') {
+    const macBonus = Math.min(25, s.health.verifiedMacCount ?? s.macs?.length ?? 1) * 24;
+    score += macBonus;
+  } else if (s.kind === 'xtream') {
     const freeSlots = Math.max(1, s.health.maxCons) - s.health.activeCons;
-    score += Math.min(50, freeSlots) * 15 - Math.min(50, s.health.activeCons) * 5;
-    return score;
+    score += Math.min(60, freeSlots) * 18 - Math.min(40, s.health.activeCons) * 5;
+  }
+
+  // Bitis tarihi daha uzun olan hesaba hafif arti puan
+  if (s.health.expAtMs && s.health.expAtMs > Date.now()) {
+    const daysLeft = Math.min(365, Math.floor((s.health.expAtMs - Date.now()) / (86400 * 1000)));
+    score += daysLeft;
+  }
+
+  return score;
+}
+
+export function sortIptvServersByQuality(list: IptvServerEntry[]): IptvServerEntry[] {
+  return [...list].sort((a, b) => {
+    const diff = computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
+    if (diff !== 0) return diff;
+    return (b.addedAt || 0) - (a.addedAt || 0);
+  });
+}
+
+export function formatCleanIptvServerDisplay(srv: IptvServerEntry): {
+  typeIcon: string;
+  cleanTitle: string;
+  subDetail: string;
+} {
+  if (srv.kind === 'xtream') {
+    let hostLabel = (srv.host || srv.name || '')
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '')
+      .replace(/:8080$|:80$|:443$/, '');
+    if (!hostLabel) hostLabel = srv.name;
+    const userPart = srv.username ? `👤 ${srv.username}` : '';
+    const srcPart =
+      srv.sourceLabel && srv.sourceLabel !== srv.username ? srv.sourceLabel : '';
+    const subDetail = [userPart, srcPart].filter(Boolean).join(' • ');
+    return {
+      typeIcon: '⚡',
+      cleanTitle: hostLabel,
+      subDetail,
+    };
+  }
+
+  if (srv.kind === 'portal') {
+    const hostLabel = (srv.portalUrl || srv.name || '')
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '')
+      .replace(/:80$|:443$/, '');
+    const macTotal = srv.macs?.length ?? 1;
+    const macVerified = srv.health?.verifiedMacCount;
+    const macText =
+      typeof macVerified === 'number' && macVerified > 0
+        ? `${macVerified}/${macTotal} MAC havuzu`
+        : `${macTotal} MAC havuzu`;
+    const subDetail = [macText, srv.sourceLabel || ''].filter(Boolean).join(' • ');
+    return {
+      typeIcon: '🎹',
+      cleanTitle: hostLabel || srv.name,
+      subDetail,
+    };
+  }
+
+  if (srv.kind === 'local-m3u') {
+    return {
+      typeIcon: '📂',
+      cleanTitle: srv.name.replace(/^📂\s*/, ''),
+      subDetail: 'Yerel M3U Dosyasi',
+    };
+  }
+
+  // Uzak M3U Listesi
+  let m3uTitle = srv.name;
+  if (srv.m3uUrl) {
+    try {
+      const p = new URL(srv.m3uUrl);
+      const hostShort = p.hostname.replace(/^www\./, '');
+      const parts = p.pathname.split('/').filter(Boolean);
+      const fileSlug = parts[parts.length - 1] || 'liste.m3u';
+      if (hostShort === 'raw.githubusercontent.com' && parts.length >= 2) {
+        m3uTitle = `${parts[0]}/${fileSlug}`;
+      } else {
+        m3uTitle = `${hostShort} • ${fileSlug}`;
+      }
+    } catch {
+      // Keep srv.name
+    }
+  }
+  return {
+    typeIcon: '🔗',
+    cleanTitle: m3uTitle,
+    subDetail: srv.sourceLabel || 'Uzak M3U Listesi',
   };
-  return [...list].sort((a, b) => rank(b) - rank(a));
+}
+
+export type IptvPoolSectionKey = 'pinned' | 'verified_api' | 'm3u_and_untested' | 'dead_or_locked';
+
+export type IptvOrganizedPoolSection = {
+  key: IptvPoolSectionKey;
+  title: string;
+  tone: 'amber' | 'emerald' | 'cyan' | 'rose';
+  servers: IptvServerEntry[];
+};
+
+export function sortIptvServersByMode(
+  list: IptvServerEntry[],
+  sortMode: IptvPoolSortMode,
+): IptvServerEntry[] {
+  const getFreeCapacity = (s: IptvServerEntry): number => {
+    if (!s.health || !s.health.active) return -1;
+    if (s.kind === 'portal') return s.health.verifiedMacCount ?? s.macs?.length ?? 1;
+    if (s.kind === 'xtream') return Math.max(0, s.health.maxCons - s.health.activeCons);
+    return 1;
+  };
+
+  return [...list].sort((a, b) => {
+    // Sabitlenenler her siralama modunda en tepede kalir
+    if (Boolean(a.pinned) !== Boolean(b.pinned)) {
+      return a.pinned ? -1 : 1;
+    }
+
+    if (sortMode === 'newest') {
+      return (b.addedAt || 0) - (a.addedAt || 0);
+    }
+
+    if (sortMode === 'az') {
+      const dispA = formatCleanIptvServerDisplay(a).cleanTitle;
+      const dispB = formatCleanIptvServerDisplay(b).cleanTitle;
+      return dispA.localeCompare(dispB, 'tr', { sensitivity: 'base' });
+    }
+
+    if (sortMode === 'expiry') {
+      const expA = a.health?.active ? a.health?.expAtMs ?? 4102444800000 : -1;
+      const expB = b.health?.active ? b.health?.expAtMs ?? 4102444800000 : -1;
+      if (expB !== expA) return expB - expA;
+      return computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
+    }
+
+    if (sortMode === 'capacity') {
+      const capDiff = getFreeCapacity(b) - getFreeCapacity(a);
+      if (capDiff !== 0) return capDiff;
+      return computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
+    }
+
+    const scoreDiff = computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
+    if (scoreDiff !== 0) return scoreDiff;
+    return (b.addedAt || 0) - (a.addedAt || 0);
+  });
+}
+
+export function organizeIptvServerPool(
+  servers: IptvServerEntry[],
+  sortMode: IptvPoolSortMode,
+): IptvOrganizedPoolSection[] {
+  const sorted = sortIptvServersByMode(servers, sortMode);
+
+  // "Akilli Kalite" modunda sunuculari 4 net baslik altinda grupla ki Xtream/Portal ile M3U ve oluler birbirine karismasin!
+  if (sortMode !== 'smart') {
+    const pinned = sorted.filter((s) => Boolean(s.pinned));
+    const rest = sorted.filter((s) => !s.pinned);
+    const sections: IptvOrganizedPoolSection[] = [];
+    if (pinned.length > 0) {
+      sections.push({
+        key: 'pinned',
+        title: `📌 Sabitlenenler (${pinned.length})`,
+        tone: 'amber',
+        servers: pinned,
+      });
+    }
+    if (rest.length > 0) {
+      const modeTitle =
+        sortMode === 'newest'
+          ? '🆕 En Son Eklenen Sirasi'
+          : sortMode === 'expiry'
+          ? '⏳ Bitis Tarihine Gore'
+          : sortMode === 'capacity'
+          ? '🟢 Bos Kapasiteye Gore'
+          : '🔤 Alfabetik Sira (A-Z)';
+      sections.push({
+        key: 'verified_api',
+        title: `${modeTitle} (${rest.length})`,
+        tone: 'cyan',
+        servers: rest,
+      });
+    }
+    return sections;
+  }
+
+  const pinned: IptvServerEntry[] = [];
+  const verifiedApi: IptvServerEntry[] = [];
+  const m3uAndUntested: IptvServerEntry[] = [];
+  const deadOrLocked: IptvServerEntry[] = [];
+
+  for (const s of sorted) {
+    if (s.pinned) {
+      pinned.push(s);
+      continue;
+    }
+    const isDead = Boolean(s.health && (!s.health.reachable || !s.health.active));
+    const isLocked = isServerConfirmedLocked(s.health);
+
+    if (isDead || isLocked) {
+      deadOrLocked.push(s);
+      continue;
+    }
+
+    if (
+      isApiCatalogIptvServer(s) &&
+      (isServerStreamVerifiedPlayable(s.health) || Boolean(s.health?.probeUncertainReason))
+    ) {
+      verifiedApi.push(s);
+      continue;
+    }
+
+    m3uAndUntested.push(s);
+  }
+
+  const out: IptvOrganizedPoolSection[] = [];
+  if (pinned.length > 0) {
+    out.push({
+      key: 'pinned',
+      title: `📌 Sabitlenenler (${pinned.length})`,
+      tone: 'amber',
+      servers: pinned,
+    });
+  }
+  if (verifiedApi.length > 0) {
+    out.push({
+      key: 'verified_api',
+      title: `🟢 Calisan Sunucular • Xtream & Portal (${verifiedApi.length})`,
+      tone: 'emerald',
+      servers: verifiedApi,
+    });
+  }
+  if (m3uAndUntested.length > 0) {
+    out.push({
+      key: 'm3u_and_untested',
+      title: `🔗 M3U Listeleri & Denenecekler (${m3uAndUntested.length})`,
+      tone: 'cyan',
+      servers: m3uAndUntested,
+    });
+  }
+  if (deadOrLocked.length > 0) {
+    out.push({
+      key: 'dead_or_locked',
+      title: `🔒 Kilitli & Kapalilar (${deadOrLocked.length})`,
+      tone: 'rose',
+      servers: deadOrLocked,
+    });
+  }
+  return out;
 }
 
 // -------------------------------------------------------------------------

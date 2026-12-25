@@ -366,6 +366,53 @@ export function removeCinemaProgressEntry(
   return writeCinemaProgressMap(scope, next);
 }
 
+export function clearCinemaLocalStateForKeys(
+  scope: string,
+  itemKeysToClear: ReadonlyArray<string>,
+  wipeAll = false,
+): {
+  nextProgressMap: Record<string, CinemaWatchProgress>;
+  nextWatchlist: CinemaWatchlistEntry[];
+} {
+  const cleanScope = scope || 'local';
+  if (wipeAll) {
+    if (typeof window !== 'undefined') {
+      try {
+        localStorage.removeItem(`${CINEMA_PROGRESS_PREFIX_V2}${cleanScope}`);
+        localStorage.removeItem(`${CINEMA_WATCHLIST_PREFIX_V1}${cleanScope}`);
+      } catch {
+        // Ignore storage errors
+      }
+    }
+    return { nextProgressMap: {}, nextWatchlist: [] };
+  }
+
+  const keySet = new Set(itemKeysToClear);
+  const currentProg = loadCinemaProgressMap(cleanScope);
+  const nextProgressMap: Record<string, CinemaWatchProgress> = {};
+  for (const [k, v] of Object.entries(currentProg)) {
+    if (!keySet.has(k)) {
+      nextProgressMap[k] = v;
+    }
+  }
+  writeCinemaProgressMap(cleanScope, nextProgressMap);
+
+  const currentWatch = loadCinemaWatchlist(cleanScope);
+  const nextWatchlist = currentWatch.filter((w) => !keySet.has(w.key));
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(
+        `${CINEMA_WATCHLIST_PREFIX_V1}${cleanScope}`,
+        JSON.stringify(nextWatchlist),
+      );
+    } catch {
+      // Ignore storage errors
+    }
+  }
+
+  return { nextProgressMap, nextWatchlist };
+}
+
 export function normalizeStremioManifestUrl(rawInput: string): string {
   let trimmed = rawInput.trim();
   if (!trimmed) return '';

@@ -69,6 +69,10 @@ type CinemaHubSectionProps = {
   onSaveCinemaItem: (payload: CinemaEditorSubmitPayload) => Promise<boolean>;
   onBulkImportCinemaItems: (items: BulkCinemaImportItem[]) => Promise<number>;
   onDeleteCustomCinemaItem: (sourceId: string) => Promise<void>;
+  onBulkDeleteCinemaItems: (
+    targetIds: string[],
+    wipeAllCinema: boolean,
+  ) => Promise<{ ok: boolean; deletedCount: number; errorMessage?: string }>;
 };
 
 export function CinemaHubSection({
@@ -89,6 +93,7 @@ export function CinemaHubSection({
   onSaveCinemaItem,
   onBulkImportCinemaItems,
   onDeleteCustomCinemaItem,
+  onBulkDeleteCinemaItems,
 }: CinemaHubSectionProps) {
   const [filterTab, setFilterTab] = useState<ArchiveFilterKey>('all');
   const [selectedGenre, setSelectedGenre] = useState('all');
@@ -103,6 +108,9 @@ export function CinemaHubSection({
 
   const [isVodImportOpen, setIsVodImportOpen] = useState(false);
   const [isImportingBatch, setIsImportingBatch] = useState(false);
+  const [isConfirmingClearOpen, setIsConfirmingClearOpen] = useState(false);
+  const [isClearingArchive, setIsClearingArchive] = useState(false);
+  const [archiveNotice, setArchiveNotice] = useState('');
   const [focusedCardIndex, setFocusedCardIndex] = useState<number>(-1);
 
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
@@ -362,7 +370,40 @@ export function CinemaHubSection({
     setIsImportingBatch(true);
     const count = await onBulkImportCinemaItems(items);
     setIsImportingBatch(false);
+    if (count > 0) {
+      setArchiveNotice(`✓ ${count} film/dizi kisisel sinema arsivine eklendi.`);
+    }
     return count;
+  }
+
+  async function handleExecuteBulkClear(onlyFiltered: boolean) {
+    if (isClearingArchive) return;
+    const targets = onlyFiltered ? filteredSources : customCinemaSources;
+    const ids = targets.map((s) => s.id);
+    if (ids.length === 0 && onlyFiltered) return;
+
+    setIsClearingArchive(true);
+    setArchiveNotice('⏳ Sinema arsivi temizleniyor...');
+    const res = await onBulkDeleteCinemaItems(ids, !onlyFiltered);
+    setIsClearingArchive(false);
+    setIsConfirmingClearOpen(false);
+    setDetailSourceId(null);
+
+    if (!res.ok) {
+      setArchiveNotice(`⚠️ Silme islemi tamamlanamadi: ${res.errorMessage || 'Bilinmeyen hata'}`);
+      return;
+    }
+
+    if (!onlyFiltered) {
+      setFilterTab('all');
+      setSelectedGenre('all');
+      setSearchQuery('');
+      setArchiveNotice(
+        `✓ ${res.deletedCount} kayit silindi; Sinema vitrini ve izleme gecmisi tamamen bosaltildi.`,
+      );
+    } else {
+      setArchiveNotice(`✓ Secili filtredeki ${res.deletedCount} kayit silindi.`);
+    }
   }
 
   return (
@@ -444,9 +485,78 @@ export function CinemaHubSection({
               >
                 📥 Arsive .M3U Aktar
               </button>
+              {customCinemaSources.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isClearingArchive}
+                  onClick={() => setIsConfirmingClearOpen((v) => !v)}
+                  className={`rounded-xl border px-3 py-1.5 text-xs font-bold transition disabled:opacity-50 ${
+                    isConfirmingClearOpen
+                      ? 'border-rose-400 bg-rose-500/25 text-rose-100'
+                      : 'border-rose-500/50 bg-rose-950/40 text-rose-200 hover:border-rose-400 hover:bg-rose-500/20'
+                  }`}
+                  title="Yuklenen M3U filmlerini ve kisisel sinema arsivini tek tikla bosalt"
+                >
+                  🗑️ Arsivi Bosalt ({customCinemaSources.length})
+                </button>
+              )}
             </div>
           )}
         </div>
+
+        {isAdmin && isConfirmingClearOpen && customCinemaSources.length > 0 && (
+          <div className="mx-auto mt-2.5 flex max-w-[1600px] flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/55 bg-rose-950/35 px-3.5 py-2.5 text-xs">
+            <span className="font-semibold text-rose-100">
+              ⚠️ Sinema vitrinindeki kayitlari kalici olarak silmek istiyor musunuz? (Canli TV ve IPTV sunuculariniza dokunulmaz)
+            </span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {filteredSources.length > 0 &&
+                filteredSources.length < customCinemaSources.length && (
+                  <button
+                    type="button"
+                    disabled={isClearingArchive}
+                    onClick={() => void handleExecuteBulkClear(true)}
+                    className="rounded-lg border border-amber-400/70 bg-amber-500/20 px-3 py-1.5 font-bold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50"
+                  >
+                    {isClearingArchive
+                      ? 'Siliniyor...'
+                      : `🗑️ Sadece Filtrelenenleri Sil (${filteredSources.length})`}
+                  </button>
+                )}
+              <button
+                type="button"
+                disabled={isClearingArchive}
+                onClick={() => void handleExecuteBulkClear(false)}
+                className="rounded-lg bg-rose-500 px-3.5 py-1.5 font-extrabold text-white hover:bg-rose-400 disabled:opacity-50"
+              >
+                {isClearingArchive
+                  ? '⏳ Bosaltiliyor...'
+                  : `💥 Evet, Tumunu Bosalt (${customCinemaSources.length})`}
+              </button>
+              <button
+                type="button"
+                disabled={isClearingArchive}
+                onClick={() => setIsConfirmingClearOpen(false)}
+                className="rounded-lg border border-zinc-700 bg-black px-3 py-1.5 font-semibold text-zinc-300 hover:border-zinc-500 hover:text-white"
+              >
+                Vazgec
+              </button>
+            </div>
+          </div>
+        )}
+
+        {archiveNotice && (
+          <div className="mx-auto mt-2 flex max-w-[1600px] items-center justify-between gap-2 rounded-xl border border-purple-400/40 bg-purple-950/25 px-3.5 py-2 text-xs text-purple-100">
+            <span>{archiveNotice}</span>
+            <button
+              type="button"
+              onClick={() => setArchiveNotice('')}
+              className="rounded px-1.5 py-0.5 text-zinc-400 hover:text-white"
+            >
+              ✕
+            </button>
+          </div>
+        )}
 
         {customCinemaSources.length > 0 && (
           <div className="mx-auto mt-2.5 flex max-w-[1600px] flex-wrap items-center gap-1.5">
@@ -672,21 +782,36 @@ export function CinemaHubSection({
                             <span />
                           )}
 
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onToggleWatchlist(catItem);
-                            }}
-                            className={`rounded-md bg-zinc-950/80 px-1.5 py-0.5 text-xs transition ${
-                              isFav
-                                ? 'text-amber-400'
-                                : 'text-zinc-400 opacity-85 hover:text-amber-300'
-                            }`}
-                            title={isFav ? 'Favorilerden cikar' : 'Favorilere ekle'}
-                          >
-                            {isFav ? '★' : '☆'}
-                          </button>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onToggleWatchlist(catItem);
+                              }}
+                              className={`rounded-md bg-zinc-950/80 px-1.5 py-0.5 text-xs transition ${
+                                isFav
+                                  ? 'text-amber-400'
+                                  : 'text-zinc-400 opacity-85 hover:text-amber-300'
+                              }`}
+                              title={isFav ? 'Favorilerden cikar' : 'Favorilere ekle'}
+                            >
+                              {isFav ? '★' : '☆'}
+                            </button>
+                            {isAdmin && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void onDeleteCustomCinemaItem(source.id);
+                                }}
+                                className="rounded-md bg-zinc-950/80 px-1.5 py-0.5 text-xs text-zinc-400 opacity-0 transition group-hover:opacity-100 hover:bg-rose-500/25 hover:text-rose-300 focus:opacity-100"
+                                title="Bu kaydi arsivden sil"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {meta?.mediaType === 'series' ? (

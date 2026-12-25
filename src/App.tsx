@@ -33,6 +33,7 @@ import { useTvRemoteCast } from './hooks/useTvRemoteCast';
 import {
   ADMIN_EMAIL,
   deleteCloudSource,
+  deleteCloudSourcesBatch,
   fetchAccessLogs,
   fetchCloudSources,
   fetchViewerEmails,
@@ -64,6 +65,7 @@ import type {
 } from './types/stream';
 import {
   CINEMA_VIRTUAL_SOURCE_PREFIX,
+  clearCinemaLocalStateForKeys,
   customSourceToCatalogItem,
   getCinemaItemKey,
   isCinemaVirtualSourceId,
@@ -3194,6 +3196,57 @@ export default function App() {
     return addedSources.length;
   }
 
+  async function handleBulkDeleteCinemaItems(
+    targetIds: string[],
+    wipeAllCinema: boolean,
+  ): Promise<{ ok: boolean; deletedCount: number; errorMessage?: string }> {
+    if (!requireAdmin()) {
+      return { ok: false, deletedCount: 0, errorMessage: 'Admin yetkisi gerekli.' };
+    }
+
+    const allCinemaInState = sources.filter((s) => s.category === 'cinema_vod');
+    const idSet = wipeAllCinema
+      ? new Set(allCinemaInState.map((s) => s.id))
+      : new Set(targetIds);
+
+    const sourcesToRemove = sources.filter(
+      (s) => s.category === 'cinema_vod' && (wipeAllCinema || idSet.has(s.id)),
+    );
+    const idsToDelete = sourcesToRemove.map((s) => s.id);
+
+    if (storageMode === 'cloud' && supabase && (idsToDelete.length > 0 || wipeAllCinema)) {
+      const cloudRes = await deleteCloudSourcesBatch(idsToDelete, wipeAllCinema);
+      if (cloudRes.errorMessage) {
+        return { ok: false, deletedCount: 0, errorMessage: cloudRes.errorMessage };
+      }
+    }
+
+    const itemKeys = sourcesToRemove.map((s) =>
+      getCinemaItemKey(customSourceToCatalogItem(s)),
+    );
+    const cleanedLocal = clearCinemaLocalStateForKeys(favoriteScope, itemKeys, wipeAllCinema);
+    setCinemaProgressMap(cleanedLocal.nextProgressMap);
+    setCinemaWatchlist(cleanedLocal.nextWatchlist);
+
+    setSources((prev) =>
+      prev.filter((s) =>
+        wipeAllCinema ? s.category !== 'cinema_vod' : !idSet.has(s.id),
+      ),
+    );
+
+    if (
+      wipeAllCinema ||
+      (activeCinemaItemKey && itemKeys.includes(activeCinemaItemKey))
+    ) {
+      setCinemaVirtualSource(null);
+      setActiveCinemaItemKey('');
+      setIsCinemaPlaying(false);
+      setActiveSourceId((prev) => (isCinemaVirtualSourceId(prev) ? '' : prev));
+    }
+
+    return { ok: true, deletedCount: sourcesToRemove.length };
+  }
+
   function openActiveSourceInNewTab() {
     if (!activeSource) return;
     const popup = window.open(activeSource.url, '_blank', 'noopener,noreferrer');
@@ -3236,6 +3289,7 @@ export default function App() {
         onSaveCinemaItem={handleSaveCinemaItem}
         onBulkImportCinemaItems={handleBulkImportCinemaItems}
         onDeleteCustomCinemaItem={handleRemoveSource}
+        onBulkDeleteCinemaItems={handleBulkDeleteCinemaItems}
       />
     );
   }
