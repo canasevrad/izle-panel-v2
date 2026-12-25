@@ -2247,14 +2247,20 @@ ${pinnedChildUrl}
         return res.status(errStatus).send(`Upstream segment HTTP ${errStatus}`);
       }
 
+      const isExplicitTsPath =
+        cleanTargetPath.endsWith('.ts') ||
+        cleanTargetPath.endsWith('.m2ts') ||
+        cleanTargetPath.endsWith('.mpg') ||
+        cleanTargetPath.endsWith('.mpeg');
       const fallbackMime = cleanTargetPath.endsWith('.mkv')
         ? 'video/x-matroska'
         : cleanTargetPath.endsWith('.webm')
         ? 'video/webm'
-        : cleanTargetPath.endsWith('.mp4') ||
-          cleanTargetPath.endsWith('.m4v') ||
-          cleanTargetPath.endsWith('.mov') ||
-          extHintParam === 'mp4'
+        : !isExplicitTsPath &&
+          (cleanTargetPath.endsWith('.mp4') ||
+            cleanTargetPath.endsWith('.m4v') ||
+            cleanTargetPath.endsWith('.mov') ||
+            extHintParam === 'mp4')
         ? 'video/mp4'
         : 'video/mp2t';
 

@@ -252,6 +252,52 @@ export function unwrapWorkerProxiedStreamUrl(
   }
 }
 
+// VLC, PotPlayer veya pano kopyalama icin Worker (/direct.mp4?u=..., /seg?u=...) veya
+// Vercel Tunel (/api/stream?mode=seg&u=..., mode=m3u8&u=...) icindeki gercek ham yayin URL'sini cikarir.
+// Dinamik STB Portal (mode=portal) veya Huhu /play/ linklerinde ise dogrudan tam HTTPS tunel adresini dondurur.
+export function unwrapAnyProxiedStreamUrl(rawUrl: string): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return '';
+
+  const baseOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://localhost';
+
+  const fullUrl = trimmed.startsWith('/') ? `${baseOrigin}${trimmed}` : trimmed;
+
+  const workerUnwrapped = unwrapWorkerProxiedStreamUrl(fullUrl);
+  if (workerUnwrapped?.rawStreamUrl) {
+    return workerUnwrapped.rawStreamUrl;
+  }
+
+  try {
+    const parsed = new URL(fullUrl);
+    if (parsed.pathname === '/api/stream') {
+      const mode = (parsed.searchParams.get('mode') || '').toLowerCase();
+      if (mode === 'portal' || mode === 'play') {
+        return parsed.href;
+      }
+      const origB64 = parsed.searchParams.get('orig');
+      if (origB64) {
+        const decodedOrig = fromBase64UrlUtf8(origB64).trim();
+        if (/^https?:\/\//i.test(decodedOrig)) return decodedOrig;
+      }
+      const uB64 = parsed.searchParams.get('u');
+      if (uB64) {
+        const decodedU = fromBase64UrlUtf8(uB64).trim();
+        if (/^https?:\/\//i.test(decodedU)) return decodedU;
+      }
+      const directParam = (parsed.searchParams.get('url') || '').trim();
+      if (/^https?:\/\//i.test(directParam)) return directParam;
+    }
+  } catch {
+    // Keep fullUrl
+  }
+
+  return fullUrl;
+}
+
 export function upgradeRawStreamUrlForHttpsPlayback(
   rawInput: string,
   options?: {

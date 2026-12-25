@@ -386,6 +386,9 @@ export default function App() {
 
   const playbackMode = useMemo<'iframe' | 'video'>(() => {
     if (!activeSource) return 'iframe';
+    if (isIptvVirtualSourceId(activeSource.id)) {
+      return getPlayerModeOverride(activeSource.url) === 'iframe' ? 'iframe' : 'video';
+    }
     return isDirectMediaUrl(activeSource.url) ? 'video' : 'iframe';
   }, [activeSource]);
 

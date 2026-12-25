@@ -28,6 +28,7 @@ import {
   loadRemoteSubtitleAsVttBlobUrl,
   parseSeasonEpisodeTag,
 } from '../utils/cinemaHelpers';
+import { unwrapAnyProxiedStreamUrl } from '../utils/huhuHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import { isIptvVirtualSourceId } from '../utils/iptvHelpers';
 import {
@@ -238,6 +239,18 @@ export function PlayerSection({
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const [isBlackVideoCodecWarning, setIsBlackVideoCodecWarning] = useState(false);
+  const [isBlackVideoWarningDismissed, setIsBlackVideoWarningDismissed] = useState(false);
+  const [isExternalMenuOpen, setIsExternalMenuOpen] = useState(false);
+  const externalMenuRef = useRef<HTMLDivElement | null>(null);
+  const triedBlackVideoVariantsRef = useRef<Set<number>>(new Set());
+  const activeVariantIndexLiveRef = useRef<number>(activeVariantIndex);
+  activeVariantIndexLiveRef.current = activeVariantIndex;
+  const activeVariantCountLiveRef = useRef<number>(activeVariantCount);
+  activeVariantCountLiveRef.current = activeVariantCount;
+  const onSelectVariantLiveRef = useRef(onSelectVariant);
+  onSelectVariantLiveRef.current = onSelectVariant;
+
   const [isSubtitleMenuOpen, setIsSubtitleMenuOpen] = useState(false);
   const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off');
   const [activeSubtitleLabel, setActiveSubtitleLabel] = useState<string>('Turkce');
@@ -306,6 +319,39 @@ export function PlayerSection({
       window.removeEventListener('keydown', handleSubEsc);
     };
   }, [isSubtitleMenuOpen]);
+
+  useEffect(() => {
+    if (!isExternalMenuOpen) return;
+
+    function handleExtOutside(event: MouseEvent) {
+      const target = event.target as Node | null;
+      if (externalMenuRef.current && target && !externalMenuRef.current.contains(target)) {
+        setIsExternalMenuOpen(false);
+      }
+    }
+
+    function handleExtEsc(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setIsExternalMenuOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleExtOutside);
+    window.addEventListener('keydown', handleExtEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleExtOutside);
+      window.removeEventListener('keydown', handleExtEsc);
+    };
+  }, [isExternalMenuOpen]);
+
+  useEffect(() => {
+    triedBlackVideoVariantsRef.current = new Set([activeVariantIndexLiveRef.current]);
+  }, [activeSource?.id]);
+
+  useEffect(() => {
+    setIsBlackVideoCodecWarning(false);
+    setIsBlackVideoWarningDismissed(false);
+  }, [activeSource?.id, activeSource?.url, reloadNonce]);
 
   const replaceSubtitleBlob = useCallback((nextBlobUrl: string) => {
     if (subtitleBlobUrlRef.current) {
@@ -610,9 +656,11 @@ export function PlayerSection({
 
   const effectivePlaybackMode: 'video' | 'iframe' = !activeSource
     ? playbackMode
-    : modeOverride === 'auto'
-    ? detectAutoPlaybackMode(activeSource.url)
-    : modeOverride;
+    : modeOverride === 'iframe'
+    ? 'iframe'
+    : modeOverride === 'video' || isIptvVirtualSourceId(activeSource.id) || isIptvWorkspace
+    ? 'video'
+    : detectAutoPlaybackMode(activeSource.url);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1026,6 +1074,53 @@ export function PlayerSection({
     showActionNotice(result.message);
   }, [canTogglePip, videoRef, showActionNotice]);
 
+  const rawExternalStreamUrl = activeSource ? unwrapAnyProxiedStreamUrl(activeSource.url) : '';
+
+  const handleLaunchVlcM3u = useCallback(() => {
+    if (!activeSource || !rawExternalStreamUrl) return;
+    const safeTitle = (activeSource.name || 'Yayin').replace(/[\r\n]+/g, ' ').trim();
+    const fileSlug =
+      safeTitle
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 36) || 'yayin';
+    const m3uBody = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${rawExternalStreamUrl}\n`;
+    const blob = new Blob([m3uBody], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = blobUrl;
+    link.download = `izle-${fileSlug}.m3u`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 6000);
+    setIsExternalMenuOpen(false);
+    showActionNotice(
+      '🟠 .m3u dosyasi indirildi; tiklayip VLC ile acin (Chrome indirmelerde "Her zaman ac" secerseniz tek tikla acar).',
+    );
+  }, [activeSource, rawExternalStreamUrl, showActionNotice]);
+
+  const handleLaunchPotPlayer = useCallback(() => {
+    if (!rawExternalStreamUrl) return;
+    const link = document.createElement('a');
+    link.href = `potplayer://${rawExternalStreamUrl}`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setIsExternalMenuOpen(false);
+    showActionNotice('🟡 PotPlayer baslatiliyor...');
+  }, [rawExternalStreamUrl, showActionNotice]);
+
+  const handleCopyRawStreamUrl = useCallback(() => {
+    if (!rawExternalStreamUrl) return;
+    void navigator.clipboard?.writeText(rawExternalStreamUrl);
+    setIsExternalMenuOpen(false);
+    showActionNotice(
+      '✓ Ham yayin linki kopyalandi (VLC icinde Ctrl+N yapip yapistirabilirsiniz).',
+    );
+  }, [rawExternalStreamUrl, showActionNotice]);
+
   const handleSeekToLive = useCallback((): { ok: boolean; message: string } => {
     if (!canViewContent) {
       return { ok: false, message: 'Giris yapilmamis.' };
@@ -1325,6 +1420,32 @@ export function PlayerSection({
           recoveryClearTimerRef.current = null;
         }, 3500);
       },
+      onBlackVideoDetected: () => {
+        const titleLower = (activeSource.name || '').toLowerCase();
+        if (/\b(radyo|radio)\b/.test(titleLower)) {
+          return;
+        }
+
+        const curVar = activeVariantIndexLiveRef.current;
+        const varCount = activeVariantCountLiveRef.current;
+        triedBlackVideoVariantsRef.current.add(curVar);
+
+        if (varCount > 1) {
+          for (let step = 1; step < varCount; step += 1) {
+            const candidateIdx = (curVar + step) % varCount;
+            if (!triedBlackVideoVariantsRef.current.has(candidateIdx)) {
+              triedBlackVideoVariantsRef.current.add(candidateIdx);
+              setRecoveryNotice(
+                'Goruntu karesi gelmedi (H.265/HEVC), alternatif akis deneniyor...',
+              );
+              onSelectVariantLiveRef.current(candidateIdx);
+              return;
+            }
+          }
+        }
+
+        setIsBlackVideoCodecWarning(true);
+      },
       },
       {
         initialAutoCatchUp: autoCatchUpRef.current,
@@ -1395,6 +1516,9 @@ export function PlayerSection({
     if (!video) return;
 
     const updateResolution = (announceIfChanged = false) => {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        setIsBlackVideoCodecWarning(false);
+      }
       const nextRes = formatResolution(video.videoWidth, video.videoHeight);
       setVideoResolution(nextRes);
       setVideoQualityTier(getResolutionTierLabel(video.videoWidth, video.videoHeight));
@@ -2217,6 +2341,79 @@ export function PlayerSection({
             )}
 
             {!isMultiView &&
+              !isTvMode &&
+              canViewContent &&
+              activeSource?.enabled &&
+              effectivePlaybackMode === 'video' &&
+              Boolean(rawExternalStreamUrl) && (
+                <div ref={externalMenuRef} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setIsExternalMenuOpen((prev) => !prev)}
+                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      isBlackVideoCodecWarning
+                        ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                        : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-amber-400 hover:text-amber-200'
+                    }`}
+                    title="H.265 / HEVC / 5.1 yayinlari PC'de VLC veya PotPlayer ile dogrudan ac"
+                  >
+                    🟠 VLC / Harici
+                  </button>
+
+                  {isExternalMenuOpen && (
+                    <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-2 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3 text-xs text-zinc-200 shadow-xl">
+                      <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
+                        <span className="font-bold text-amber-200">
+                          🟠 PC Harici Oynatici (H.265 / 5.1)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsExternalMenuOpen(false)}
+                          className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                        >
+                          ✕
+                        </button>
+                      </div>
+
+                      <p className="text-[11px] leading-snug text-zinc-400">
+                        Tarayicida siyah ekran veren <strong>H.265 (HEVC 10-bit)</strong> veya{' '}
+                        <strong>MKV / DTS 5.1</strong> yayinlari kayipsiz acar:
+                      </p>
+
+                      <div className="space-y-1.5">
+                        <button
+                          type="button"
+                          onClick={handleLaunchVlcM3u}
+                          className="flex w-full items-center justify-between rounded-lg bg-amber-400 px-3 py-2 font-bold text-zinc-950 transition hover:bg-amber-300"
+                        >
+                          <span>🟠 VLC / Media Player (.m3u)</span>
+                          <span className="text-[10px] font-extrabold">AC</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleLaunchPotPlayer}
+                          className="flex w-full items-center justify-between rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-1.5 font-semibold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/20"
+                        >
+                          <span>🟡 PotPlayer ile Ac</span>
+                          <span className="text-[10px] text-amber-300">URI</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleCopyRawStreamUrl}
+                          className="flex w-full items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                        >
+                          <span>📋 Ham Yayin Linkini Kopyala</span>
+                          <span className="text-[10px] text-zinc-400">Ctrl+N</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+            {!isMultiView &&
               canViewContent &&
               activeSource?.enabled &&
               effectivePlaybackMode === 'video' &&
@@ -2759,6 +2956,79 @@ export function PlayerSection({
                 <span>🔇</span>
                 <span>Sesi Acmak Icin Tiklayin (OK)</span>
               </button>
+            )}
+
+          {/* H.265 / HEVC / MKV Karanlik Ekran (Ses/Sure Akiyor Fakat Goruntu Karesi Yok) Kurtarma Karti */}
+          {!isMultiView &&
+            !isTvMode &&
+            canViewContent &&
+            activeSource?.enabled &&
+            effectivePlaybackMode === 'video' &&
+            isBlackVideoCodecWarning &&
+            !isBlackVideoWarningDismissed &&
+            playerState !== 'failed' && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="absolute inset-x-4 top-1/2 z-30 mx-auto max-w-lg -translate-y-1/2 rounded-2xl border border-amber-400/60 bg-zinc-950/95 p-4 text-xs text-zinc-100 shadow-2xl"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="text-sm font-extrabold text-amber-200">
+                      🎬 Ses/Sure Akiyor Ama Goruntu Karanlik mi? (H.265 / HEVC)
+                    </p>
+                    <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-300">
+                      Bu yayin muhtemelen PC tarayicisinin cozemedigi{' '}
+                      <strong>H.265 (HEVC 10-bit)</strong> veya <strong>MPEG-2 / MKV</strong>{' '}
+                      goruntu kodegi kullaniyor. Tek tikla goruntulu acabilirsiniz:
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsBlackVideoWarningDismissed(true)}
+                    className="rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-500 hover:text-white"
+                    title="Radyo dinliyorsaniz veya bu uyariyi gizlemek istiyorsaniz kapatin"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleLaunchVlcM3u}
+                    className="rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
+                  >
+                    🟠 VLC ile Ac (.m3u)
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleLaunchPotPlayer}
+                    className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/25"
+                  >
+                    🟡 PotPlayer&apos;da Ac
+                  </button>
+
+                  {canCastToTv && (
+                    <button
+                      type="button"
+                      onClick={onCastActiveSourceToTv}
+                      className="rounded-xl border border-emerald-400/65 bg-emerald-500/15 px-3 py-2 text-xs font-bold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25"
+                    >
+                      📺 LG TV&apos;de Ac
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleCopyRawStreamUrl}
+                    className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                  >
+                    📋 Linki Kopyala
+                  </button>
+                </div>
+              </div>
             )}
 
           {/* Gecici Kurtarma / Aksiyon Bildirimi */}

@@ -416,6 +416,14 @@ export function isStaticDirectMediaUrl(url: string): boolean {
   ) {
     return true;
   }
+  try {
+    const parsed = new URL(url);
+    if (/^\/(?:movie|series)\/[^/]+\/[^/]+\/[^/?#]+$/i.test(parsed.pathname)) {
+      return true;
+    }
+  } catch {
+    // Ignore invalid URL
+  }
   return false;
 }
 
@@ -486,12 +494,24 @@ export function isExtensionlessIptvUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     const ext = getUrlPathExtension(url);
+    const path = parsed.pathname.toLowerCase();
+    const search = parsed.search;
+
+    // IPTV .php yayin kapilari (live.php, movie.php, play.php, stream.php, load.php) iframe'e DUSMEMELI!
+    if (
+      ext === 'php' &&
+      /\/(?:live|movie|play|stream|clients_live|load)\.php$/i.test(path) &&
+      /(?:^|[?&])(?:stream|id|mac|cmd|channel|extension|output)=/i.test(search)
+    ) {
+      return true;
+    }
+
     if (ext && WEB_PAGE_EXTENSIONS.has(ext)) return false;
 
-    const path = parsed.pathname.toLowerCase();
     if (
       path.includes('/live2/play/') ||
       path.includes('/play/live') ||
+      /^\/(?:live|movie|series)\/[^/]+\/[^/]+\/[^/.]+$/i.test(path) ||
       /^\/(hls|stream|iptv)\/[^/]+$/i.test(path)
     ) {
       return true;
@@ -558,6 +578,7 @@ export function detectAutoPlaybackMode(url: string): 'video' | 'iframe' {
     url.includes('/seg?u=') ||
     url.includes('/direct.mp4?') ||
     url.includes('/direct.ts?') ||
+    url.includes('/direct?') ||
     isHuhuPlayUrl(url) ||
     isHlsUrl(url) ||
     isStaticDirectMediaUrl(url) ||

@@ -2737,7 +2737,7 @@ export function IptvHubSection({
                 autoComplete="off"
                 value={globalSearchInput}
                 onChange={(e) => setGlobalSearchInput(e.target.value)}
-                placeholder="Tum sunucularda ara (orn: LOTR, Bein, Fenerbahce, Gladyator)..."
+                placeholder="Tum sunucularda ara (orn: GoT, LOTR, BJK, beIN)..."
                 className="w-full rounded-xl border border-emerald-500/45 bg-black py-1.5 pl-3.5 pr-8 text-xs text-zinc-100 outline-none transition focus:border-emerald-400 sm:text-sm"
               />
               {globalSearchInput && (
@@ -4027,7 +4027,7 @@ export function IptvHubSection({
                   type="search"
                   value={folderSearch}
                   onChange={(e) => setFolderSearch(e.target.value)}
-                  placeholder="Klasor filtrele (orn: Sports, Adult, DE, UK, TR)..."
+                  placeholder="Klasor filtrele (orn: TR, Spor, Sinema, Belgesel, 4K)..."
                   className="w-56 rounded-xl border border-zinc-800 bg-black px-3 py-1.5 text-xs text-zinc-100 outline-none focus:border-emerald-400"
                 />
 

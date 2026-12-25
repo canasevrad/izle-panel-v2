@@ -1168,7 +1168,7 @@ function isInfoBannerCategoryName(rawCatName) {
   return /^\s*[-=*#•|]*\s*(INFO|INFORMATION|DUYURU|B[İI]LG[İI]|WELCOME|EXPIR)\b/i.test(s);
 }
 
-// Dil veya kategori ayrimi yapmaksizin (yabanci, adult, spor, ulusal fark etmez)
+// Dil veya kategori ayrimi yapmaksizin (yabanci, spor, sinema, ulusal fark etmez)
 // listenin %10, %30, %50, %70, %90 noktalarindan daginik aday secer.
 function pickDispersedItems(list, maxCount = 5) {
   if (!Array.isArray(list) || list.length === 0) return [];
@@ -1610,7 +1610,7 @@ async function collectXtreamDispersedProbeCandidates(cleanHost, username, passwo
   const liveCandidates = [];
   const seenLiveIds = new Set();
 
-  // Her daginik kategorinin ortasindan sahte ayrac olmayan gercek yayin sec (dil/ulke/adult ayrimi yok!)
+  // Her daginik kategorinin ortasindan sahte ayrac olmayan gercek yayin sec (dil/ulke ayrimi yok!)
   const validLivePools = liveLists
     .map((r) =>
       Array.isArray(r.data)

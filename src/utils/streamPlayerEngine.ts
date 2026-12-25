@@ -201,6 +201,7 @@ export type StreamEngineCallbacks = {
   onEngineResolved?: (engineLabel: string) => void;
   onReconnecting?: (attempt: number, maxAttempts: number, reason: string) => void;
   onReconnected?: () => void;
+  onBlackVideoDetected?: (reason: string) => void;
 };
 
 export type AttachStreamOptions = {
@@ -350,6 +351,10 @@ export function attachStreamToVideo(
   let lastObservedTime = -1;
   let stalledMs = 0;
   let healthyPlayMs = 0;
+  let lastZeroVideoSampleTime = -1;
+  let zeroVideoPlayingAccumMs = 0;
+  let triedHlsAvcLevelFallback = false;
+  let notifiedBlackVideoOnce = false;
 
   const emitLiveStateIfChanged = (next: LiveEdgeStateSnapshot, force = false) => {
     if (disposed) return;
@@ -510,6 +515,9 @@ export function attachStreamToVideo(
   let huhuPreRefreshTimerId: number | null = null;
 
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
+    if (targetUrl.includes('mode=portal') && targetUrl.includes('kind=vod')) {
+      return ['native', 'hls', 'mpegts'];
+    }
     if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
     if (
       Boolean(parseWorkerBackedHuhuUrl(targetUrl)) ||
@@ -1290,21 +1298,89 @@ export function attachStreamToVideo(
   watchdogIntervalId = window.setInterval(() => {
     if (disposed) return;
     const activeKind = engineOrder[currentStepIndex];
-    if (activeKind === 'native') return;
 
     if (!hasMediaLoaded || fallbackPending || recovering || reconnectDelayTimerId !== null) {
       stalledMs = 0;
+      zeroVideoPlayingAccumMs = 0;
       lastObservedTime = video.currentTime;
+      lastZeroVideoSampleTime = video.currentTime;
       return;
     }
 
     if (video.paused || video.ended || video.seeking) {
       stalledMs = 0;
       lastObservedTime = video.currentTime;
+      lastZeroVideoSampleTime = video.currentTime;
       return;
     }
 
     const currentTime = video.currentTime;
+
+    // KARANLIK EKRAN / H.265 HEVC KODEK TESPITI:
+    // Yayin suresi ilerliyor (ses oynuyor) fakat 3 saniye boyunca videoWidth === 0 (goruntu karesi yok) kaliyorsa:
+    if (
+      lastZeroVideoSampleTime >= 0 &&
+      currentTime - lastZeroVideoSampleTime > 0.25
+    ) {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        zeroVideoPlayingAccumMs = 0;
+        notifiedBlackVideoOnce = false;
+      } else {
+        zeroVideoPlayingAccumMs += WATCHDOG_INTERVAL_MS;
+        if (zeroVideoPlayingAccumMs >= 3000) {
+          // 1. HLS coklu kalite listesinde H.264 (avc1) katmani varsa otomatik ona gec:
+          if (
+            activeKind === 'hls' &&
+            hlsInstance &&
+            !triedHlsAvcLevelFallback &&
+            hlsInstance.levels.length > 1
+          ) {
+            const avcIdx = hlsInstance.levels.findIndex((lvl, idx) => {
+              const vc = (lvl.videoCodec || '').toLowerCase();
+              if (idx === hlsInstance!.currentLevel) return false;
+              return vc.startsWith('avc1') || (Boolean(vc) && !/hev1|hvc1/.test(vc));
+            });
+            if (avcIdx >= 0) {
+              triedHlsAvcLevelFallback = true;
+              zeroVideoPlayingAccumMs = 0;
+              qualitySelection = avcIdx;
+              hlsInstance.currentLevel = avcIdx;
+              callbacks.onReconnecting?.(
+                1,
+                1,
+                'H.265 goruntu acilmadi, H.264 uyumlu kaliteye geciliyor',
+              );
+              lastZeroVideoSampleTime = currentTime;
+              return;
+            }
+          }
+
+          // 2. Sirada baska motor varsa (orn. mpegts -> hls veya portal vod native -> hls/mpegts) onu dene:
+          if (currentStepIndex + 1 < engineOrder.length) {
+            zeroVideoPlayingAccumMs = 0;
+            fallbackPending = true;
+            currentStepIndex += 1;
+            startEngine(engineOrder[currentStepIndex], {
+              isReconnect: false,
+              savedMuted: desiredMuted,
+              savedVolume: desiredVolume,
+            });
+            return;
+          }
+
+          // 3. Ust katmana bildir (alternatif .m3u8/.ts varyanti varsa otomatik gecer, yoksa VLC/LG TV kurtarma barini acar):
+          if (!notifiedBlackVideoOnce) {
+            notifiedBlackVideoOnce = true;
+            callbacks.onBlackVideoDetected?.(
+              'Ses/sure akiyor fakat tarayici bu yayinin goruntu kodegini (H.265 / HEVC) cozemedi.',
+            );
+          }
+        }
+      }
+    }
+    lastZeroVideoSampleTime = currentTime;
+
+    if (activeKind === 'native') return;
     if (lastObservedTime >= 0 && Math.abs(currentTime - lastObservedTime) < 0.04) {
       stalledMs += WATCHDOG_INTERVAL_MS;
       healthyPlayMs = 0;
