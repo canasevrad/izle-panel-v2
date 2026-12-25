@@ -11,12 +11,15 @@ import type { StorageMode } from '../types/stream';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import {
+  buildAllPlayableUrlsForFavorite,
   buildIptvServerKey,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
   consumeStagedExtensionIptvBatch,
   deduplicateCatalogItems,
   discoverFreshIptvHunterSources,
+  EVERGREEN_OPEN_MUSIC_M3U_URLS,
+  exportFavoritesAsM3uContent,
   fetchRemoteRawM3uText,
   fetchXtreamCategories,
   fetchXtreamCategoryItems,
@@ -28,6 +31,7 @@ import {
   getLocalIptvVaultUpdatedAt,
   getServerCapacityBadge,
   getServerStreamProbeBadge,
+  harvestAndHealSingleFavorite,
   hasStagedExtensionIptvBatch,
   iptvRuntimeCache,
   isApiCatalogIptvServer,
@@ -49,6 +53,7 @@ import {
   prepareIptvStreamUrlsForPlayer,
   pruneIptvServersToCapacity,
   pullAndStageExtensionIptvQueue,
+  resolveFavoriteCategory,
   saveIptvFavorites,
   saveIptvHunterSources,
   saveIptvServers,
@@ -69,6 +74,7 @@ import {
   type IptvBrowseKind,
   type IptvCatalogItem,
   type IptvCategoryFolder,
+  type IptvFavoriteFilterTab,
   type IptvFavoriteItem,
   type IptvFolderPaginationMeta,
   type IptvGlobalSearchScope,
@@ -90,6 +96,8 @@ export type IptvSiblingQueueEntry = {
   itemId: string;
   title: string;
   urls: string[];
+  variantLabels?: string[];
+  favoriteKey?: string;
   isVod: boolean;
   poster?: string;
 };
@@ -97,6 +105,8 @@ export type IptvSiblingQueueEntry = {
 export type IptvPlaybackLaunchRequest = {
   title: string;
   urls: string[];
+  variantLabels?: string[];
+  favoriteKey?: string;
   isVod: boolean;
   poster?: string;
   siblingQueue?: IptvSiblingQueueEntry[];
@@ -113,6 +123,11 @@ type IptvHubSectionProps = {
   canCastToTv: boolean;
   onCastIptvStreamToTv: (params: { urls: string[]; title: string }) => void;
   onLaunchIptvPlayback: (request: IptvPlaybackLaunchRequest) => void;
+  onPromoteFavoriteToLiveTv?: (params: {
+    title: string;
+    urls: string[];
+    category: 'music' | 'tv';
+  }) => Promise<{ ok: boolean; merged: boolean; totalUrls: number; errorMessage?: string }>;
   onResumeActivePlayer?: () => void;
   onSwitchToLiveTv: () => void;
   onSwitchToCinema: () => void;
@@ -255,6 +270,7 @@ export function IptvHubSection({
   canCastToTv,
   onCastIptvStreamToTv,
   onLaunchIptvPlayback,
+  onPromoteFavoriteToLiveTv,
   onResumeActivePlayer,
   onSwitchToLiveTv,
   onSwitchToCinema,
@@ -311,6 +327,13 @@ export function IptvHubSection({
   const [iptvFavorites, setIptvFavorites] = useState<IptvFavoriteItem[]>(() =>
     loadIptvFavorites(),
   );
+  const [favFilterTab, setFavFilterTabState] = useState<IptvFavoriteFilterTab>(
+    snap.session.favFilterTab ?? 'all',
+  );
+  const [isHealingFavorites, setIsHealingFavorites] = useState(false);
+  const [healingSingleFavKey, setHealingSingleFavKey] = useState('');
+  const [promotingFavKey, setPromotingFavKey] = useState('');
+  const [favStationFeedback, setFavStationFeedback] = useState('');
 
   // Sag Katalog Gezgini Durumlari (Kalici Oturum + Bellek Onbellegi Destekli)
   const [browseKind, setBrowseKindState] = useState<IptvBrowseKind>(snap.session.browseKind);
@@ -422,10 +445,21 @@ export function IptvHubSection({
     [servers],
   );
 
-  const favoriteKeySet = useMemo(
-    () => new Set(iptvFavorites.map((f) => f.favKey)),
-    [iptvFavorites],
-  );
+  const favoriteKeySet = useMemo(() => {
+    const keys = new Set<string>();
+    for (const f of iptvFavorites) {
+      keys.add(f.favKey);
+      if (f.streamUrl) {
+        keys.add(`${f.kind}:${f.streamUrl}`);
+      }
+      for (const b of f.backupStreams ?? []) {
+        if (b?.streamUrl) {
+          keys.add(`${f.kind}:${b.streamUrl}`);
+        }
+      }
+    }
+    return keys;
+  }, [iptvFavorites]);
 
   const serversLatestRef = useRef(servers);
   serversLatestRef.current = servers;
@@ -883,14 +917,277 @@ export function IptvHubSection({
     [scheduleCloudVaultPush],
   );
 
-  const handleToggleFavoriteAndSync = useCallback(
-    (item: Omit<IptvFavoriteItem, 'addedAt'>) => {
-      const nextFavs = toggleIptvFavoriteItem(item);
-      setIptvFavorites(nextFavs);
-      scheduleCloudVaultPush({ favorites: nextFavs });
+  const persistAndSetFavorites = useCallback(
+    (updater: IptvFavoriteItem[] | ((prev: IptvFavoriteItem[]) => IptvFavoriteItem[])) => {
+      setIptvFavorites((prev) => {
+        const next = typeof updater === 'function' ? updater(prev) : updater;
+        saveIptvFavorites(next);
+        scheduleCloudVaultPush({ favorites: next });
+        return next;
+      });
     },
     [scheduleCloudVaultPush],
   );
+
+  const setFavFilterTab = useCallback((tab: IptvFavoriteFilterTab) => {
+    setFavFilterTabState(tab);
+    saveIptvUiSession({ favFilterTab: tab });
+  }, []);
+
+  const handleToggleFavoriteAndSync = useCallback(
+    (item: Omit<IptvFavoriteItem, 'addedAt'>) => {
+      const existedBefore = favoritesLatestRef.current.some(
+        (f) => f.favKey === item.favKey || (item.streamUrl && f.streamUrl === item.streamUrl),
+      );
+      const nextFavs = toggleIptvFavoriteItem(item);
+      setIptvFavorites(nextFavs);
+      scheduleCloudVaultPush({ favorites: nextFavs });
+
+      // YENI v35: Canli / Muzik kanali favoriye eklendigi anda arka planda sessizce diger aktif
+      // sunuculardaki ve acik .m3u listelerindeki yedek kopyalarini toplayip fav.backupStreams'e kaydet!
+      if (!existedBefore && item.kind === 'live' && serversLatestRef.current.length > 1) {
+        const addedEntry = nextFavs.find((f) => f.favKey === item.favKey);
+        if (addedEntry) {
+          void (async () => {
+            const res = await harvestAndHealSingleFavorite(addedEntry, serversLatestRef.current, {
+              verifyPrimaryFirst: false,
+              forceReplacePrimary: false,
+              probeReplacementBytes: false,
+            });
+            if (res.changed && res.backupCount > 0) {
+              persistAndSetFavorites((curList) =>
+                curList.map((f) => (f.favKey === addedEntry.favKey ? res.updated : f)),
+              );
+            }
+          })();
+        }
+      }
+    },
+    [persistAndSetFavorites, scheduleCloudVaultPush],
+  );
+
+  const favCategoryCounts = useMemo(() => {
+    let music = 0;
+    let live = 0;
+    let vod = 0;
+    for (const f of iptvFavorites) {
+      const cat = resolveFavoriteCategory(f);
+      if (cat === 'music') music += 1;
+      else if (cat === 'vod') vod += 1;
+      else live += 1;
+    }
+    return { all: iptvFavorites.length, music, live, vod };
+  }, [iptvFavorites]);
+
+  const filteredFavorites = useMemo(() => {
+    if (favFilterTab === 'all') return iptvFavorites;
+    return iptvFavorites.filter((f) => resolveFavoriteCategory(f) === favFilterTab);
+  }, [favFilterTab, iptvFavorites]);
+
+  const hasEvergreenMusicPackInPool = useMemo(() => {
+    const musicUrlLow = EVERGREEN_OPEN_MUSIC_M3U_URLS[0].url.toLowerCase();
+    return servers.some((s) => (s.m3uUrl || '').trim().toLowerCase() === musicUrlLow);
+  }, [servers]);
+
+  const handleAddEvergreenMusicSources = useCallback(() => {
+    const existingUrls = new Set(
+      serversLatestRef.current.map((s) => (s.m3uUrl || '').trim().toLowerCase()).filter(Boolean),
+    );
+    const toAdd: IptvServerEntry[] = [];
+    for (const item of EVERGREEN_OPEN_MUSIC_M3U_URLS) {
+      if (existingUrls.has(item.url.toLowerCase())) continue;
+      toAdd.push({
+        id: crypto.randomUUID(),
+        kind: 'm3u',
+        name: item.name,
+        m3uUrl: item.url,
+        sourceLabel: 'Kalici Acik Kaynak',
+        pinned: true,
+        addedAt: Date.now(),
+        health: {
+          checkedAt: Date.now(),
+          reachable: true,
+          active: true,
+          status: 'M3U',
+          activeCons: 0,
+          maxCons: 1,
+          expAtMs: null,
+        },
+      });
+    }
+    if (toAdd.length === 0) {
+      setFavStationFeedback('✓ Acik Muzik M3U paketi zaten sunucu havuzunuzda ekli.');
+      return;
+    }
+    persistAndSetServers((prev) => [...toAdd, ...prev]);
+    setFavStationFeedback(
+      `✓ ${toAdd.length} kalici acik M3U kaynagi (iptv-org Muzik & TR) havuza sabitlendi! Simdi "🩺 Onar & Yedekle" ile kalici yedekleri baglayabilirsiniz.`,
+    );
+  }, [persistAndSetServers]);
+
+  const handleHealSingleFavorite = useCallback(
+    async (fav: IptvFavoriteItem) => {
+      if (isHealingFavorites || healingSingleFavKey) return;
+      setHealingSingleFavKey(fav.favKey);
+      setFavStationFeedback(
+        `🩺 "${fav.cleanDisplayTitle || fav.name}" kontrol ediliyor ve farkli sunuculardan yedek toplaniyor...`,
+      );
+
+      const res = await harvestAndHealSingleFavorite(fav, serversLatestRef.current, {
+        verifyPrimaryFirst: true,
+        forceReplacePrimary: false,
+        probeReplacementBytes: true,
+      });
+
+      persistAndSetFavorites((prev) =>
+        prev.map((item) => (item.favKey === fav.favKey ? res.updated : item)),
+      );
+      setHealingSingleFavKey('');
+
+      if (res.healedPrimary) {
+        setFavStationFeedback(
+          `✓ "${fav.cleanDisplayTitle || fav.name}" dusen link yeni sunucudan (${
+            res.updated.serverName
+          }) onarildi + ${res.backupCount} yedek baglandi!`,
+        );
+      } else if (res.primaryAlive) {
+        setFavStationFeedback(
+          `✓ "${fav.cleanDisplayTitle || fav.name}" ana yayini aktif • ${
+            res.backupCount
+          } farkli sunucudan yedek hazir.`,
+        );
+      } else {
+        setFavStationFeedback(
+          `🔍 "${
+            fav.cleanDisplayTitle || fav.name
+          }" su anki sunucularda aktif kopya bulunamadi; silinmedi, yeni sunucu eklendiginde otomatik canlanir.`,
+        );
+      }
+    },
+    [healingSingleFavKey, isHealingFavorites, persistAndSetFavorites],
+  );
+
+  const handleHealVisibleFavorites = useCallback(async () => {
+    if (isHealingFavorites || filteredFavorites.length === 0) return;
+    setIsHealingFavorites(true);
+    const targets = [...filteredFavorites];
+
+    let healedCount = 0;
+    let totalBackupsLinked = 0;
+    let waitingCount = 0;
+    const updatedByKey = new Map<string, IptvFavoriteItem>();
+
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      setFavStationFeedback(
+        `🩺 Favoriler kontrol edilip yedekleniyor (${i + 1}/${targets.length}): ${
+          target.cleanDisplayTitle || target.name
+        }...`,
+      );
+      const res = await harvestAndHealSingleFavorite(target, serversLatestRef.current, {
+        verifyPrimaryFirst: true,
+        forceReplacePrimary: false,
+        probeReplacementBytes: true,
+      });
+      updatedByKey.set(target.favKey, res.updated);
+      if (res.healedPrimary) healedCount += 1;
+      if (!res.primaryAlive) waitingCount += 1;
+      totalBackupsLinked += res.backupCount;
+    }
+
+    persistAndSetFavorites((prev) =>
+      prev.map((item) => updatedByKey.get(item.favKey) ?? item),
+    );
+    setIsHealingFavorites(false);
+    setFavStationFeedback(
+      `✓ Bakim tamamlandi: ${healedCount} dusen kanal taze sunucudan onarildi, toplam ${totalBackupsLinked} yedek akis baglandi${
+        waitingCount > 0 ? ` (${waitingCount} kanal yeni sunucu bekliyor)` : ''
+      }.`,
+    );
+  }, [filteredFavorites, isHealingFavorites, persistAndSetFavorites]);
+
+  const handleToggleFavoriteMusicTag = useCallback(
+    (fav: IptvFavoriteItem) => {
+      if (fav.kind === 'vod') return;
+      const curCat = resolveFavoriteCategory(fav);
+      const nextCat = curCat === 'music' ? 'live' : 'music';
+      persistAndSetFavorites((prev) =>
+        prev.map((item) =>
+          item.favKey === fav.favKey ? { ...item, favCategory: nextCat } : item,
+        ),
+      );
+    },
+    [persistAndSetFavorites],
+  );
+
+  const handlePromoteFavoriteCardToLiveTv = useCallback(
+    async (fav: IptvFavoriteItem) => {
+      if (!onPromoteFavoriteToLiveTv || fav.kind === 'vod' || promotingFavKey) return;
+      setPromotingFavKey(fav.favKey);
+      let workingFav = fav;
+
+      // Henuz yedek toplanmamissa sabitlemeden hemen once diger sunuculardan yedeklerini de topla!
+      if ((fav.backupStreams?.length ?? 0) === 0 && serversLatestRef.current.length > 1) {
+        const harvested = await harvestAndHealSingleFavorite(fav, serversLatestRef.current, {
+          verifyPrimaryFirst: false,
+          forceReplacePrimary: false,
+          probeReplacementBytes: false,
+        });
+        workingFav = harvested.updated;
+        if (harvested.changed) {
+          persistAndSetFavorites((prev) =>
+            prev.map((item) => (item.favKey === fav.favKey ? workingFav : item)),
+          );
+        }
+      }
+
+      const built = buildAllPlayableUrlsForFavorite(workingFav);
+      const targetCat = resolveFavoriteCategory(workingFav) === 'music' ? 'music' : 'tv';
+      const cleanTitle = (workingFav.cleanDisplayTitle || workingFav.name).trim();
+
+      const res = await onPromoteFavoriteToLiveTv({
+        title: cleanTitle,
+        urls: built.urls,
+        category: targetCat,
+      });
+      setPromotingFavKey('');
+
+      if (!res.ok) {
+        setFavStationFeedback(res.errorMessage || 'Canli TV listesine aktarilamadi.');
+        return;
+      }
+
+      setFavStationFeedback(
+        res.merged
+          ? `✓ "${cleanTitle}" Canli TV (${
+              targetCat === 'music' ? '🎵 Muzik' : '📺 TV'
+            }) listesindeki mevcut kanala yedekleriyle birlestirildi (${res.totalUrls} link)!`
+          : `✓ "${cleanTitle}" ${res.totalUrls} sunucu linkiyle Canli TV -> ${
+              targetCat === 'music' ? '🎵 Muzik' : '📺 TV'
+            } ekranina kalici eklendi!`,
+      );
+    },
+    [onPromoteFavoriteToLiveTv, persistAndSetFavorites, promotingFavKey],
+  );
+
+  const handleExportFavoritesM3u = useCallback(() => {
+    const listToExport = filteredFavorites.length > 0 ? filteredFavorites : iptvFavorites;
+    if (listToExport.length === 0) return;
+    const m3uText = exportFavoritesAsM3uContent(listToExport);
+    const blob = new Blob([m3uText], { type: 'audio/x-mpegurl;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const suffix = favFilterTab === 'music' ? 'muzik' : favFilterTab;
+    a.href = blobUrl;
+    a.download = `izle-favoriler-${suffix}-${new Date().toISOString().slice(0, 10)}.m3u`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 6000);
+    setFavStationFeedback(
+      `📥 ${listToExport.length} favori kanal (yedekleriyle birlikte) .m3u dosyasi olarak indirildi.`,
+    );
+  }, [favFilterTab, filteredFavorites, iptvFavorites]);
 
   // Hizli API kontrolu (probeStreams=false) veya 5-Adayli Daginik Gercek Yayin Dogrulamasi (probeStreams=true)
   const batchVerifyServers = useCallback(
@@ -3441,68 +3738,240 @@ export function IptvHubSection({
             </div>
           )}
 
-          {/* SOL SEKME 3: BAGIMSIZ IPTV FAVORILERI */}
+          {/* SOL SEKME 3: AKILLI & KENDI KENDINI ONARAN IPTV / MUZIK FAVORILERI */}
           {leftTab === 'favorites' && (
-            <div className="space-y-2 rounded-xl border border-zinc-800 bg-zinc-900/50 p-3 text-xs">
-              <p className="font-bold text-amber-200">
-                ★ IPTV Favorilerim (Canli TV &amp; Sinema&apos;dan Bagimsiz)
-              </p>
+            <div className="space-y-2.5 rounded-xl border border-amber-500/30 bg-zinc-900/60 p-3 text-xs">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <p className="font-bold text-amber-200">
+                    ★ Akilli Favoriler &amp; Muzik Istasyonu
+                  </p>
+                  {iptvFavorites.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleExportFavoritesM3u}
+                      className="rounded-lg border border-zinc-700 bg-black px-2 py-0.5 text-[10.5px] font-semibold text-zinc-200 hover:border-amber-400 hover:text-amber-200"
+                      title="Secili favorileri (yedekleriyle birlikte) .m3u yedek dosyasi olarak indir"
+                    >
+                      📥 .M3U Yedek
+                    </button>
+                  )}
+                </div>
+                <p className="text-[10.5px] leading-snug text-zinc-400">
+                  Kanallari tek bir linke degil <strong>kanal kimligine</strong> baglar; link ucarsa
+                  havuzdaki diger sunuculardan ve acik M3U kaynaklarindan otomatik onarir.
+                </p>
+              </div>
+
+              {/* Kategori Haplari: Tumu | 🎵 Muzik | 📺 Canli | 🎬 VOD */}
+              <div className="grid grid-cols-4 gap-1 rounded-lg border border-zinc-800 bg-black p-0.5 text-[10.5px]">
+                {(
+                  [
+                    { key: 'all', label: `Tumu (${favCategoryCounts.all})` },
+                    { key: 'music', label: `🎵 Muzik (${favCategoryCounts.music})` },
+                    { key: 'live', label: `📺 Canli (${favCategoryCounts.live})` },
+                    { key: 'vod', label: `🎬 VOD (${favCategoryCounts.vod})` },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={`fav-tab-${tab.key}`}
+                    type="button"
+                    onClick={() => setFavFilterTab(tab.key)}
+                    className={`truncate rounded-md px-1.5 py-1 font-bold transition ${
+                      favFilterTab === tab.key
+                        ? 'bg-amber-400 text-zinc-950'
+                        : 'text-zinc-400 hover:bg-zinc-900 hover:text-zinc-200'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Oto-Onarim & Kalici Acik Muzik Omurgasi Butonlari */}
+              <div className="flex flex-wrap items-center gap-1.5">
+                {filteredFavorites.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isHealingFavorites || Boolean(healingSingleFavKey)}
+                    onClick={() => void handleHealVisibleFavorites()}
+                    className="flex-1 rounded-lg border border-emerald-400/65 bg-emerald-500/15 px-2.5 py-1.5 text-[11px] font-extrabold text-emerald-100 transition hover:border-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                    title="Ucan linkleri taze sunuculardan onarir ve her kanal icin coklu yedek sunucu toplar"
+                  >
+                    {isHealingFavorites
+                      ? '🩺 Onariliyor & Yedekleniyor...'
+                      : `🩺 Onar & Coklu Yedekle (${filteredFavorites.length})`}
+                  </button>
+                )}
+
+                {!hasEvergreenMusicPackInPool && (
+                  <button
+                    type="button"
+                    onClick={handleAddEvergreenMusicSources}
+                    className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2.5 py-1.5 text-[10.5px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
+                    title="Gecici IPTV hesaplari kapansa bile muzik kanallarinin calismaya devam etmesi icin acik iptv-org Muzik & TR M3U kaynaklarini havuza sabitler"
+                  >
+                    🎵 +Acik Muzik Havuzu
+                  </button>
+                )}
+              </div>
+
+              {favStationFeedback && (
+                <p className="rounded-lg border border-amber-400/35 bg-black/85 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-100">
+                  {favStationFeedback}
+                </p>
+              )}
+
               {iptvFavorites.length === 0 ? (
                 <p className="py-5 text-center text-[11px] text-zinc-500">
-                  Sagdaki IPTV katalogunda begendiginiz film veya kanallarin ☆ yildizina basarak buraya
-                  sabitleyebilirsiniz.
+                  Sagdaki IPTV katalogunda begendiginiz muzik, TV veya film kartlarinin ☆ yildizina
+                  basarak buraya ekleyin; sistem diger sunuculardaki yedeklerini otomatik toplar.
+                </p>
+              ) : filteredFavorites.length === 0 ? (
+                <p className="py-5 text-center text-[11px] text-zinc-500">
+                  Bu grupta henuz favori yok. Canli kanallardaki 🎵 simgesine basarak istediginiz
+                  kanali Muzik grubuna alabilirsiniz.
                 </p>
               ) : (
-                <div className="max-h-[65vh] space-y-1.5 overflow-y-auto pr-1">
-                  {iptvFavorites.map((fav) => (
-                    <div
-                      key={fav.favKey}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-zinc-800 bg-black/85 p-2"
-                    >
+                <div className="max-h-[62vh] space-y-1.5 overflow-y-auto pr-1">
+                  {filteredFavorites.map((fav) => {
+                    const cat = resolveFavoriteCategory(fav);
+                    const backupCount = fav.backupStreams?.length ?? 0;
+                    const isSingleHealing = healingSingleFavKey === fav.favKey;
+                    const isPromoting = promotingFavKey === fav.favKey;
+
+                    return (
                       <div
-                        onClick={() => {
-                          snapshotScrollAndItemBeforePlay(fav.favKey);
-                          const urls = prepareIptvStreamUrlsForPlayer(
-                            fav.streamUrl,
-                            fav.fallbackTsUrl,
-                          );
-                          const favQueue: IptvSiblingQueueEntry[] = iptvFavorites
-                            .map((f) => ({
-                              itemId: f.favKey,
-                              title: f.name,
-                              urls: prepareIptvStreamUrlsForPlayer(f.streamUrl, f.fallbackTsUrl),
-                              isVod: f.kind === 'vod',
-                              poster: f.poster || undefined,
-                            }))
-                            .filter((entry) => entry.urls.length > 0);
-                          const favIdx = favQueue.findIndex((entry) => entry.itemId === fav.favKey);
-                          onLaunchIptvPlayback({
-                            title: fav.name,
-                            urls,
-                            isVod: fav.kind === 'vod',
-                            poster: fav.poster || undefined,
-                            siblingQueue: favQueue.length > 0 ? favQueue : undefined,
-                            siblingIndex: favIdx >= 0 ? favIdx : 0,
-                          });
-                        }}
-                        className="min-w-0 flex-1 cursor-pointer"
+                        key={fav.favKey}
+                        className="rounded-xl border border-zinc-800 bg-black/85 p-2 transition hover:border-amber-400/55"
                       >
-                        <p className="truncate font-semibold text-white">▶ {fav.name}</p>
-                        <p className="truncate text-[10px] text-zinc-400">
-                          {fav.kind === 'vod' ? '🎬 VOD' : '📺 Canli'} • {fav.ext.toUpperCase()} •{' '}
-                          {fav.serverName}
-                        </p>
+                        <div className="flex items-start justify-between gap-1.5">
+                          <div
+                            onClick={() => {
+                              snapshotScrollAndItemBeforePlay(fav.favKey);
+                              const builtTarget = buildAllPlayableUrlsForFavorite(fav);
+                              const favQueue: IptvSiblingQueueEntry[] = filteredFavorites
+                                .map((f) => {
+                                  const b = buildAllPlayableUrlsForFavorite(f);
+                                  return {
+                                    itemId: f.favKey,
+                                    title: f.cleanDisplayTitle || f.name,
+                                    urls: b.urls,
+                                    variantLabels: b.variantLabels,
+                                    favoriteKey: f.favKey,
+                                    isVod: f.kind === 'vod',
+                                    poster: f.poster || undefined,
+                                  };
+                                })
+                                .filter((entry) => entry.urls.length > 0);
+                              const favIdx = favQueue.findIndex(
+                                (entry) => entry.itemId === fav.favKey,
+                              );
+                              onLaunchIptvPlayback({
+                                title: fav.cleanDisplayTitle || fav.name,
+                                urls: builtTarget.urls,
+                                variantLabels: builtTarget.variantLabels,
+                                favoriteKey: fav.favKey,
+                                isVod: fav.kind === 'vod',
+                                poster: fav.poster || undefined,
+                                siblingQueue: favQueue.length > 0 ? favQueue : undefined,
+                                siblingIndex: favIdx >= 0 ? favIdx : 0,
+                              });
+                            }}
+                            className="min-w-0 flex-1 cursor-pointer"
+                          >
+                            <p className="truncate font-bold text-white" title={fav.name}>
+                              {cat === 'music' ? '🎵 ' : cat === 'vod' ? '🎬 ' : '📺 '}
+                              {fav.cleanDisplayTitle || fav.name}
+                            </p>
+                            <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                              <span className="max-w-[140px] truncate rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-zinc-300">
+                                {fav.serverName}
+                              </span>
+
+                              {backupCount > 0 && (
+                                <span
+                                  className="rounded border border-emerald-500/45 bg-emerald-500/15 px-1.5 py-0.5 font-bold text-emerald-200"
+                                  title={`${backupCount} farkli sunucudan hazir yedek bagli; ana link ucarsa kesintisiz yedekten acar`}
+                                >
+                                  🛡️ +{backupCount} Yedek
+                                </span>
+                              )}
+
+                              {fav.healStatus === 'healed' && (
+                                <span className="rounded border border-cyan-400/50 bg-cyan-500/15 px-1.5 py-0.5 font-semibold text-cyan-200">
+                                  🩺 Onarildi
+                                </span>
+                              )}
+
+                              {fav.healStatus === 'waiting_backup' && (
+                                <span
+                                  className="rounded border border-amber-400/55 bg-amber-500/15 px-1.5 py-0.5 font-semibold text-amber-200"
+                                  title="Son denemede aktif sunucu bulunamadi; favori silinmedi, yeni sunucu eklendiginde onarilir"
+                                >
+                                  🔍 Yedek Bekliyor
+                                </span>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex shrink-0 items-center gap-0.5">
+                            <button
+                              type="button"
+                              disabled={isHealingFavorites || isSingleHealing}
+                              onClick={() => void handleHealSingleFavorite(fav)}
+                              className="rounded px-1.5 py-0.5 text-[11px] text-emerald-300 hover:bg-zinc-900 disabled:opacity-40"
+                              title="Bu kanalin linkini test et, ucmussa onar ve diger sunuculardan yedek topla"
+                            >
+                              {isSingleHealing ? '⏳' : '🩺'}
+                            </button>
+
+                            {fav.kind === 'live' && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleFavoriteMusicTag(fav)}
+                                className={`rounded px-1.5 py-0.5 text-[11px] ${
+                                  cat === 'music'
+                                    ? 'bg-purple-500/25 text-purple-200'
+                                    : 'text-zinc-500 hover:bg-zinc-900 hover:text-purple-200'
+                                }`}
+                                title={
+                                  cat === 'music'
+                                    ? 'Muzik grubundan cikar (Normal Canli TV yap)'
+                                    : '🎵 Muzik grubuna tasi'
+                                }
+                              >
+                                🎵
+                              </button>
+                            )}
+
+                            {fav.kind === 'live' && onPromoteFavoriteToLiveTv && (
+                              <button
+                                type="button"
+                                disabled={isPromoting}
+                                onClick={() => void handlePromoteFavoriteCardToLiveTv(fav)}
+                                className="rounded px-1.5 py-0.5 text-[11px] text-cyan-300 hover:bg-zinc-900 disabled:opacity-40"
+                                title={`Tum yedek linkleriyle birlikte ana 📺 Canli TV (${
+                                  cat === 'music' ? 'Muzik' : 'TV'
+                                }) ekranina kalici kanal olarak sabitle`}
+                              >
+                                {isPromoting ? '⏳' : '📺'}
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => handleToggleFavoriteAndSync(fav)}
+                              className="rounded px-1.5 py-0.5 text-xs text-amber-300 hover:bg-zinc-900"
+                              title="Favorilerden cikar"
+                            >
+                              ★
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => handleToggleFavoriteAndSync(fav)}
-                        className="rounded px-1.5 py-0.5 text-xs text-amber-300 hover:bg-zinc-900"
-                        title="Favorilerden cikar"
-                      >
-                        ★
-                      </button>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -3749,6 +4218,7 @@ export function IptvHubSection({
                                     name: item.name,
                                     poster: item.poster,
                                     kind: 'live',
+                                    group: item.group,
                                     ext: item.ext,
                                     streamUrl: item.streamUrl,
                                     fallbackTsUrl: item.fallbackTsUrl,
@@ -3868,6 +4338,7 @@ export function IptvHubSection({
                                       name: item.name,
                                       poster: item.poster,
                                       kind: item.kind === 'live' ? 'live' : 'vod',
+                                      group: item.group,
                                       ext: item.ext,
                                       streamUrl: item.streamUrl,
                                       fallbackTsUrl: item.fallbackTsUrl,
@@ -4214,6 +4685,9 @@ export function IptvHubSection({
                                     name: item.name,
                                     poster: item.poster,
                                     kind: 'live',
+                                    group:
+                                      item.group ||
+                                      folders.find((f) => f.id === selectedFolderId)?.name,
                                     ext: item.ext,
                                     streamUrl: item.streamUrl,
                                     fallbackTsUrl: item.fallbackTsUrl,

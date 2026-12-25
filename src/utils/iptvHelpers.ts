@@ -125,15 +125,32 @@ export type IptvSeriesEpisode = {
   streamUrl: string;
 };
 
+export type IptvFavoriteCategory = 'music' | 'live' | 'vod';
+export type IptvFavoriteFilterTab = 'all' | 'music' | 'live' | 'vod';
+
+export type IptvFavoriteBackupEntry = {
+  streamUrl: string;
+  fallbackTsUrl?: string;
+  serverName: string;
+  isPermanentM3u?: boolean;
+};
+
 export type IptvFavoriteItem = {
   favKey: string;
   name: string;
+  cleanDisplayTitle?: string;
+  cleanQuery?: string;
   poster: string;
   kind: 'vod' | 'live';
+  favCategory?: IptvFavoriteCategory;
+  group?: string;
   ext: string;
   streamUrl: string;
   fallbackTsUrl?: string;
   serverName: string;
+  backupStreams?: IptvFavoriteBackupEntry[];
+  lastHealedAt?: number;
+  healStatus?: 'healthy' | 'healed' | 'waiting_backup';
   addedAt: number;
 };
 
@@ -151,6 +168,7 @@ export type IptvUiSessionState = {
   hunterMaxAgeDays?: number;
   poolKindFilter?: IptvPoolKindFilter;
   poolSortMode?: IptvPoolSortMode;
+  favFilterTab?: IptvFavoriteFilterTab;
   selectedFolderByContext: Record<string, string>;
 };
 
@@ -234,6 +252,7 @@ const DEFAULT_UI_SESSION: IptvUiSessionState = {
   hunterMaxAgeDays: 14,
   poolKindFilter: 'all',
   poolSortMode: 'smart',
+  favFilterTab: 'all',
   selectedFolderByContext: {},
 };
 
@@ -294,6 +313,12 @@ export function loadIptvUiSession(): IptvUiSessionState {
         parsed.poolSortMode === 'az'
           ? parsed.poolSortMode
           : 'smart',
+      favFilterTab:
+        parsed.favFilterTab === 'music' ||
+        parsed.favFilterTab === 'live' ||
+        parsed.favFilterTab === 'vod'
+          ? parsed.favFilterTab
+          : 'all',
       selectedFolderByContext: folderMap,
     };
   } catch {
@@ -1142,12 +1167,177 @@ export function loadIptvFavorites(): IptvFavoriteItem[] {
   }
 }
 
-export function toggleIptvFavoriteItem(item: Omit<IptvFavoriteItem, 'addedAt'>): IptvFavoriteItem[] {
+const CHANNEL_NOISE_TOKENS = new Set([
+  'tr',
+  'turkce',
+  'uk',
+  'us',
+  'usa',
+  'de',
+  'fr',
+  'nl',
+  'az',
+  'eu',
+  'ar',
+  'ru',
+  'vip',
+  'uhd',
+  'fhd',
+  'hd',
+  'sd',
+  'hevc',
+  'h265',
+  'h264',
+  'avc',
+  'raw',
+  'hq',
+  '4k',
+  '8k',
+  '1080p',
+  '1080i',
+  '720p',
+  '576p',
+  '480p',
+  '2160p',
+  '50fps',
+  '60fps',
+  'yedek',
+  'backup',
+  'low',
+  'multi',
+  'org',
+  'orj',
+]);
+
+function foldAsciiChannelText(input: string): string {
+  return String(input || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+function normalizeCompoundBrandTokens(foldedQuery: string): string {
+  return foldedQuery
+    .replace(/\bpowerturk\b/g, 'power turk')
+    .replace(/\bdreamturk\b/g, 'dream turk')
+    .replace(/\bnumber1\b/g, 'number 1')
+    .replace(/\bnr1\b/g, 'number 1')
+    .replace(/\bcnnturk\b/g, 'cnn turk')
+    .replace(/\bhaberturk\b/g, 'haber turk')
+    .replace(/\bbeinsports\b/g, 'bein sports')
+    .replace(/\bssport\b/g, 's sport')
+    .replace(/\btrtmuzik\b/g, 'trt muzik')
+    .replace(/\bkralpop\b/g, 'kral pop')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function extractCleanChannelIdentity(rawName: string): {
+  cleanDisplayTitle: string;
+  cleanQuery: string;
+} {
+  let s = String(rawName || '').trim();
+  if (!s) return { cleanDisplayTitle: 'Kanal', cleanQuery: '' };
+
+  s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(
+    /^(?:(?:TR|UK|US|DE|FR|NL|AZ|EU|VIP|MUSIC|MUZIK|MÜZİK)\s*[:|\-•┃\]>]+\s*)+/i,
+    '',
+  );
+  s = s.replace(/^\d{1,4}\s*[.\-:|]\s*(?=[A-Za-zÇĞİÖŞÜçğıöşü])/, '');
+  s = s.replace(
+    /[\[(]\s*(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|1080P|720P|50FPS|60FPS|VIP|BACKUP|YEDEK|TR)[^)\]]*[\])]/gi,
+    ' ',
+  );
+
+  const rawTokens = s.split(/[\s|┃/•\-_:]+/);
+  const keptDisplay: string[] = [];
+  const keptQuery: string[] = [];
+
+  for (const tok of rawTokens) {
+    const cleanTok = tok.replace(/^[\[({<>.,!?'"★☆]+|[\])}<>.,!?'"★☆]+$/g, '');
+    if (!cleanTok) continue;
+    const folded = foldAsciiChannelText(cleanTok);
+    const foldedNoDot = folded.replace(/\./g, '');
+    if (CHANNEL_NOISE_TOKENS.has(foldedNoDot)) continue;
+
+    keptDisplay.push(cleanTok);
+    const subParts = folded.split(/[^a-z0-9]+/).filter(Boolean);
+    for (const sp of subParts) {
+      if (!CHANNEL_NOISE_TOKENS.has(sp)) {
+        keptQuery.push(sp);
+      }
+    }
+  }
+
+  if (keptQuery.length === 0) {
+    const fb = normalizeCompoundBrandTokens(
+      foldAsciiChannelText(rawName)
+        .replace(/[^a-z0-9]+/g, ' ')
+        .trim(),
+    );
+    return { cleanDisplayTitle: rawName.trim(), cleanQuery: fb };
+  }
+
+  return {
+    cleanDisplayTitle: keptDisplay.join(' '),
+    cleanQuery: normalizeCompoundBrandTokens(keptQuery.join(' ')),
+  };
+}
+
+const MUSIC_CHANNEL_DETECTION_REGEX =
+  /\b(muzik|music|musik|radyo|radio|kral\s*pop|kral\s*tv|kral\s*fm|kral\s*world|powerturk|power\s*turk|power\s*tv|power\s*fm|power\s*love|power\s*dance|power\s*100|dream\s*turk|dream\s*tv|number\s*1|number1|nr1|trt\s*muzik|trt\s*nagme|trt\s*turku|tatlises|milyon\s*tv|tempo\s*tv|akustik|arabesk|damar|mtv|vh1|deluxe\s*music|mezzo|stingray|clubbing|trace\s*urban|trace\s*latina|mcm\s*top|kiss\s*tv|box\s*hits|4music|jukebox|vevo|konser|concert|schlager|lofi|chillout|hit\s*tv)\b/i;
+
+export function detectIsMusicFavorite(name: string, group?: string): boolean {
+  const hay = foldAsciiChannelText(`${name || ''} ${group || ''}`);
+  return MUSIC_CHANNEL_DETECTION_REGEX.test(hay);
+}
+
+export function resolveFavoriteCategory(
+  item: Pick<IptvFavoriteItem, 'name' | 'kind' | 'favCategory' | 'group'>,
+): IptvFavoriteCategory {
+  if (item.kind === 'vod') return 'vod';
+  if (item.favCategory === 'music' || item.favCategory === 'live') {
+    return item.favCategory;
+  }
+  return detectIsMusicFavorite(item.name, item.group) ? 'music' : 'live';
+}
+
+export function enrichIptvFavoriteItem(
+  draft: Omit<IptvFavoriteItem, 'addedAt'> & { addedAt?: number },
+): IptvFavoriteItem {
+  const identity = extractCleanChannelIdentity(draft.name);
+  const favCategory = resolveFavoriteCategory(draft);
+  return {
+    ...draft,
+    cleanDisplayTitle: draft.cleanDisplayTitle || identity.cleanDisplayTitle,
+    cleanQuery: draft.cleanQuery || identity.cleanQuery,
+    favCategory,
+    healStatus: draft.healStatus ?? 'healthy',
+    addedAt: draft.addedAt ?? Date.now(),
+  };
+}
+
+export function toggleIptvFavoriteItem(
+  item: Omit<IptvFavoriteItem, 'addedAt'>,
+): IptvFavoriteItem[] {
   const current = loadIptvFavorites();
-  const exists = current.some((f) => f.favKey === item.favKey);
+  const exists = current.some(
+    (f) => f.favKey === item.favKey || (item.streamUrl && f.streamUrl === item.streamUrl),
+  );
   const next = exists
-    ? current.filter((f) => f.favKey !== item.favKey)
-    : [{ ...item, addedAt: Date.now() }, ...current].slice(0, MAX_IPTV_FAVORITES_POOL);
+    ? current.filter(
+        (f) => f.favKey !== item.favKey && (!item.streamUrl || f.streamUrl !== item.streamUrl),
+      )
+    : [enrichIptvFavoriteItem(item), ...current].slice(0, MAX_IPTV_FAVORITES_POOL);
 
   if (typeof window !== 'undefined') {
     try {
@@ -4187,6 +4377,510 @@ export async function searchSingleIptvServer(
     ok: true,
     items: scored.slice(0, 180).map((s) => s.item),
     totalMatched: scored.length,
+  };
+}
+
+
+// -------------------------------------------------------------------------
+// Kendi Kendini Onaran (Auto-Heal) Akilli Favori & Muzik Yedekleme Motoru
+// Kayitli kanal linki uctugunda veya 1/1 koltugu doldugunda havuzdaki acik .m3u
+// (iptv-org music.m3u vb.) ve aktif Xtream/Portal sunucularindan yeni yayini bulup baglar!
+// -------------------------------------------------------------------------
+export const EVERGREEN_OPEN_MUSIC_M3U_URLS: ReadonlyArray<{
+  url: string;
+  name: string;
+}> = [
+  {
+    url: 'https://iptv-org.github.io/iptv/categories/music.m3u',
+    name: 'iptv-org • music.m3u (Acik Muzik Havuzu)',
+  },
+  {
+    url: 'https://iptv-org.github.io/iptv/languages/tur.m3u',
+    name: 'iptv-org • tur.m3u (Acik Turkce Havuz)',
+  },
+];
+
+function extractStreamHostKey(rawUrl: string, fallbackServerName = ''): string {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return fallbackServerName.toLowerCase();
+  if (trimmed.includes('mode=portal')) {
+    const pMatch = trimmed.match(/[?&]p=([^&]+)/);
+    if (pMatch?.[1]) return `portal:${pMatch[1]}`;
+  }
+  try {
+    const p = new URL(trimmed, 'https://localhost');
+    return p.host.toLowerCase();
+  } catch {
+    return fallbackServerName.toLowerCase() || trimmed.slice(0, 32).toLowerCase();
+  }
+}
+
+export function buildAllPlayableUrlsForFavorite(fav: IptvFavoriteItem): {
+  urls: string[];
+  variantLabels: string[];
+} {
+  const urls: string[] = [];
+  const variantLabels: string[] = [];
+  const seen = new Set<string>();
+
+  const appendPrepared = (
+    primary: string,
+    fallbackTs: string | undefined,
+    baseLabel: string,
+  ) => {
+    const prepared = prepareIptvStreamUrlsForPlayer(primary, fallbackTs);
+    prepared.forEach((u, idx) => {
+      const key = u.trim();
+      if (!key || seen.has(key)) return;
+      seen.add(key);
+      urls.push(key);
+      variantLabels.push(idx === 0 ? baseLabel : `${baseLabel} (Alt)`);
+    });
+  };
+
+  const cleanPrimarySrv = (fav.serverName || 'Ana Sunucu')
+    .replace(/^https?:\/\//i, '')
+    .slice(0, 26);
+  appendPrepared(fav.streamUrl, fav.fallbackTsUrl, `Ana • ${cleanPrimarySrv}`);
+
+  for (let i = 0; i < (fav.backupStreams?.length ?? 0); i += 1) {
+    if (urls.length >= 10) break;
+    const b = fav.backupStreams![i];
+    const cleanB = (b.serverName || `Sunucu ${i + 2}`)
+      .replace(/^https?:\/\//i, '')
+      .slice(0, 24);
+    const prefix = b.isPermanentM3u ? `Yedek ${i + 1} (Acik M3U)` : `Yedek ${i + 1}`;
+    appendPrepared(b.streamUrl, b.fallbackTsUrl, `${prefix} • ${cleanB}`);
+  }
+
+  return { urls, variantLabels };
+}
+
+export function exportFavoritesAsM3uContent(favorites: IptvFavoriteItem[]): string {
+  const lines: string[] = ['#EXTM3U'];
+
+  for (const fav of favorites) {
+    if (!fav.streamUrl) continue;
+    const cat = resolveFavoriteCategory(fav);
+    const groupTitle =
+      cat === 'music'
+        ? 'Muzik Favorilerim'
+        : cat === 'vod'
+        ? 'VOD Film Favorilerim'
+        : 'Canli TV Favorilerim';
+    const title = (fav.cleanDisplayTitle || fav.name || 'Kanal').replace(/[\r\n]+/g, ' ').trim();
+    const logoAttr = fav.poster ? ` tvg-logo="${fav.poster.replace(/"/g, '')}"` : '';
+
+    const primaryUrl = fav.streamUrl.startsWith('/api/stream?')
+      ? `${getPanelSelfOrigin()}${fav.streamUrl}`
+      : fav.streamUrl;
+    lines.push(`#EXTINF:-1${logoAttr} group-title="${groupTitle}",${title}`);
+    lines.push(primaryUrl);
+
+    for (let i = 0; i < Math.min(fav.backupStreams?.length ?? 0, 3); i += 1) {
+      const b = fav.backupStreams![i];
+      if (!b?.streamUrl) continue;
+      const bUrl = b.streamUrl.startsWith('/api/stream?')
+        ? `${getPanelSelfOrigin()}${b.streamUrl}`
+        : b.streamUrl;
+      lines.push(
+        `#EXTINF:-1${logoAttr} group-title="${groupTitle} (Yedekler)",${title} [Yedek ${
+          i + 1
+        } - ${b.serverName}]`,
+      );
+      lines.push(bUrl);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+function stripOptionalTrailingTvToken(tokens: string[]): string[] {
+  if (tokens.length >= 3 && tokens[tokens.length - 1] === 'tv') {
+    return tokens.slice(0, -1);
+  }
+  return tokens;
+}
+
+export function scoreFavoriteReplacementMatch(
+  fav: IptvFavoriteItem,
+  candidate: IptvCatalogItem,
+  isPermanentM3uServer: boolean,
+): number {
+  if (candidate.kind !== fav.kind) return 0;
+  if (!candidate.streamUrl || isFakeSeparatorItemTitle(candidate.name)) return 0;
+
+  const targetIdentity = extractCleanChannelIdentity(fav.name);
+  const targetQuery = normalizeCompoundBrandTokens(fav.cleanQuery || targetIdentity.cleanQuery);
+  const candIdentity = extractCleanChannelIdentity(candidate.name);
+  const candQuery = candIdentity.cleanQuery;
+
+  if (!targetQuery || !candQuery) return 0;
+
+  const targetTokens = targetQuery.split(/\s+/).filter(Boolean);
+  const candTokens = candQuery.split(/\s+/).filter(Boolean);
+  if (targetTokens.length === 0 || candTokens.length === 0) return 0;
+
+  // 1. Sayisal ve on-yil (80s, 90s, 1, 2, 7, 8, 100) eslesme zorunlulugu!
+  // Boylece MTV 80s ASLA MTV 90s ile, beIN Sports 1 ASLA beIN Sports 2 ile karismaz!
+  const numericRe = /^\d+(?:s|p)?$/;
+  const targetNums = targetTokens.filter((t) => numericRe.test(t));
+  const candNums = candTokens.filter((t) => numericRe.test(t));
+  if (targetNums.join('|') !== candNums.join('|')) {
+    return 0;
+  }
+
+  const coreTarget = stripOptionalTrailingTvToken(targetTokens);
+  const coreCand = stripOptionalTrailingTvToken(candTokens);
+  const coreTargetStr = coreTarget.join(' ');
+  const coreCandStr = coreCand.join(' ');
+
+  let score = 0;
+
+  if (targetQuery === candQuery || coreTargetStr === coreCandStr) {
+    score = 240;
+  } else if (
+    coreTarget.length >= 2 &&
+    coreTarget.every((tok) => coreCand.includes(tok)) &&
+    coreCand.length <= coreTarget.length + 1
+  ) {
+    score = 165;
+  } else if (
+    coreTarget.length === 1 &&
+    coreTarget[0].length >= 4 &&
+    coreCand.length === 1 &&
+    coreCand[0] === coreTarget[0]
+  ) {
+    score = 200;
+  } else {
+    return 0;
+  }
+
+  // Acik / kalici M3U kaynaklarina (iptv-org music.m3u vb.) yuksek dayaniklilik bonusu ver
+  if (isPermanentM3uServer) {
+    score += 55;
+  }
+  if (isTurkishPriorityItem(candidate)) {
+    score += 18;
+  }
+  if (/(\b4k\b|\buhd\b|\bfhd\b|\b1080p\b)/i.test(candidate.name)) {
+    score += 12;
+  } else if (/(\bhd\b|\b720p\b)/i.test(candidate.name)) {
+    score += 6;
+  }
+
+  return score;
+}
+
+export async function verifyFavoriteStreamReachableClient(
+  rawStreamUrl: string,
+  kind: 'live' | 'vod',
+  allServers: IptvServerEntry[] = [],
+): Promise<boolean> {
+  const trimmed = (rawStreamUrl || '').trim();
+  if (!trimmed) return false;
+
+  // STB Portal dinamik tunel linkiyse (/api/stream?mode=portal&p=...)
+  if (trimmed.includes('mode=portal')) {
+    try {
+      const full = trimmed.startsWith('/') ? `https://localhost${trimmed}` : trimmed;
+      const parsed = new URL(full);
+      const pB64 = parsed.searchParams.get('p') || '';
+      if (!pB64) return false;
+      const matchingPortal = allServers.find(
+        (s) =>
+          s.kind === 'portal' &&
+          s.portalUrl &&
+          toBase64UrlUtf8(s.portalUrl) === pB64 &&
+          s.health?.active !== false,
+      );
+      if (matchingPortal) return true;
+    } catch {
+      return false;
+    }
+  }
+
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+
+  try {
+    const qs = new URLSearchParams({
+      action: 'probe_stream',
+      url: trimmed,
+      kind,
+    });
+    const res = await fetch(`/api/iptv?${qs.toString()}`, { cache: 'no-store' });
+    const data = (await res.json()) as { ok?: boolean; playable?: boolean };
+    if (data?.playable) {
+      return true;
+    }
+  } catch {
+    // Fall through to Istanbul Worker check
+  }
+
+  // ABD Vercel veri merkezi TR IP engeline takildiysa Istanbul Cloudflare Worker uzerinden kontrol et
+  const istWorker = getIstanbulWorkerForUrl(trimmed);
+  if (istWorker) {
+    const okViaIst = await probeSingleStreamViaIstanbulWorker(
+      istWorker,
+      trimmed,
+      kind === 'live',
+      5800,
+    );
+    if (okViaIst) return true;
+  }
+
+  return false;
+}
+
+export async function harvestAndHealSingleFavorite(
+  rawFav: IptvFavoriteItem,
+  allServers: IptvServerEntry[],
+  options?: {
+    verifyPrimaryFirst?: boolean;
+    forceReplacePrimary?: boolean;
+    probeReplacementBytes?: boolean;
+  },
+): Promise<{
+  updated: IptvFavoriteItem;
+  changed: boolean;
+  healedPrimary: boolean;
+  primaryAlive: boolean;
+  backupCount: number;
+}> {
+  const fav = enrichIptvFavoriteItem(rawFav);
+  const searchQ = (fav.cleanQuery || fav.cleanDisplayTitle || fav.name).trim();
+  const verifyPrimary = options?.verifyPrimaryFirst ?? true;
+  const forceReplace = Boolean(options?.forceReplacePrimary);
+  const shouldProbeReplacement = options?.probeReplacementBytes ?? true;
+
+  let primaryAlive = !forceReplace;
+  if (verifyPrimary && !forceReplace) {
+    primaryAlive = await verifyFavoriteStreamReachableClient(fav.streamUrl, fav.kind, allServers);
+  }
+
+  if (!searchQ || allServers.length === 0) {
+    const nextStatus = primaryAlive ? fav.healStatus ?? 'healthy' : 'waiting_backup';
+    const updatedNoPool: IptvFavoriteItem = {
+      ...fav,
+      healStatus: nextStatus,
+    };
+    return {
+      updated: updatedNoPool,
+      changed: updatedNoPool.healStatus !== rawFav.healStatus,
+      healedPrimary: false,
+      primaryAlive,
+      backupCount: fav.backupStreams?.length ?? 0,
+    };
+  }
+
+  // 1. Katman: Acik / Kalici M3U Listeleri (iptv-org music.m3u, tur.m3u vb.) +
+  // 2. Katman: Aktif & Yayini Dogrulanmis Xtream / STB Portal Sunuculari
+  const permanentM3uServers = allServers.filter(
+    (s) =>
+      (s.kind === 'm3u' || s.kind === 'local-m3u') &&
+      s.health?.active !== false &&
+      !isServerConfirmedLocked(s.health),
+  );
+
+  const playableApiServers = sortIptvServersByQuality(
+    allServers.filter(
+      (s) =>
+        isApiCatalogIptvServer(s) &&
+        s.health?.active !== false &&
+        !isServerConfirmedLocked(s.health),
+    ),
+  ).slice(0, 16);
+
+  const candidateServers = [...permanentM3uServers.slice(0, 10), ...playableApiServers];
+  const rawMatches: Array<{
+    score: number;
+    item: IptvCatalogItem;
+    server: IptvServerEntry;
+    isPermanentM3u: boolean;
+  }> = [];
+
+  const CONCURRENCY = 4;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < candidateServers.length) {
+      const idx = cursor;
+      cursor += 1;
+      const srv = candidateServers[idx];
+      const isPerm = srv.kind === 'm3u' || srv.kind === 'local-m3u';
+      const searchRes = await searchSingleIptvServer(srv, searchQ, fav.kind);
+      if (!searchRes.ok || searchRes.items.length === 0) continue;
+
+      for (const cand of searchRes.items) {
+        const sc = scoreFavoriteReplacementMatch(fav, cand, isPerm);
+        if (sc > 0) {
+          rawMatches.push({
+            score: sc,
+            item: cand,
+            server: srv,
+            isPermanentM3u: isPerm,
+          });
+        }
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, candidateServers.length) }, () => worker()),
+  );
+
+  // Mevcut kayitli backupStreams icindeki hala farkli sunucuda duran yedekleri de aday havuzunun sonuna ekle
+  for (const oldB of fav.backupStreams ?? []) {
+    if (!oldB?.streamUrl) continue;
+    rawMatches.push({
+      score: oldB.isPermanentM3u ? 145 : 110,
+      item: {
+        id: `old-b-${oldB.streamUrl}`,
+        kind: fav.kind,
+        name: fav.cleanDisplayTitle || fav.name,
+        poster: fav.poster,
+        rating: '',
+        year: '',
+        ext: fav.ext,
+        streamUrl: oldB.streamUrl,
+        fallbackTsUrl: oldB.fallbackTsUrl,
+        serverName: oldB.serverName,
+      },
+      server: {
+        id: 'cached-backup',
+        kind: oldB.isPermanentM3u ? 'm3u' : 'xtream',
+        name: oldB.serverName,
+        addedAt: 0,
+      },
+      isPermanentM3u: Boolean(oldB.isPermanentM3u),
+    });
+  }
+
+  rawMatches.sort((a, b) => b.score - a.score);
+
+  // Her sunucu hostundan EN FAZLA 1 aday sec ki 6 yedek = 6 tamamen bagimsiz sunucu olsun!
+  const distinctHostCandidates: typeof rawMatches = [];
+  const seenHosts = new Set<string>();
+  const primaryHostKey = extractStreamHostKey(fav.streamUrl, fav.serverName);
+
+  if (primaryAlive) {
+    seenHosts.add(primaryHostKey);
+  }
+
+  for (const m of rawMatches) {
+    if (m.item.streamUrl === fav.streamUrl) continue;
+    const hKey = extractStreamHostKey(m.item.streamUrl, m.server.name);
+    if (seenHosts.has(hKey)) continue;
+    seenHosts.add(hKey);
+    distinctHostCandidates.push(m);
+    if (distinctHostCandidates.length >= 8) break;
+  }
+
+  // A) Ana link saglamsa: yeni toplanan farkli sunucu yedeklerini backupStreams icine yaz
+  if (primaryAlive) {
+    const nextBackups: IptvFavoriteBackupEntry[] = distinctHostCandidates.slice(0, 6).map((m) => ({
+      streamUrl: m.item.streamUrl,
+      ...(m.item.fallbackTsUrl ? { fallbackTsUrl: m.item.fallbackTsUrl } : {}),
+      serverName: formatCleanIptvServerDisplay(m.server).cleanTitle || m.server.name,
+      ...(m.isPermanentM3u ? { isPermanentM3u: true } : {}),
+    }));
+
+    const prevBackupSig = (fav.backupStreams ?? []).map((b) => b.streamUrl).join('|');
+    const nextBackupSig = nextBackups.map((b) => b.streamUrl).join('|');
+
+    const updatedHealthy: IptvFavoriteItem = {
+      ...fav,
+      poster: fav.poster || distinctHostCandidates[0]?.item.poster || '',
+      backupStreams: nextBackups,
+      healStatus: fav.healStatus === 'healed' ? 'healed' : 'healthy',
+    };
+
+    return {
+      updated: updatedHealthy,
+      changed: prevBackupSig !== nextBackupSig || updatedHealthy.cleanQuery !== rawFav.cleanQuery,
+      healedPrimary: false,
+      primaryAlive: true,
+      backupCount: nextBackups.length,
+    };
+  }
+
+  // B) Ana link UCMUS / CEVAP VERMIYOR -> Adaylar arasindan gercekten video verisi veren ilk sunucuyu yeni Ana Yayin yap!
+  let chosenReplacementIdx = -1;
+  if (!shouldProbeReplacement && distinctHostCandidates.length > 0) {
+    chosenReplacementIdx = 0;
+  } else {
+    for (let i = 0; i < Math.min(distinctHostCandidates.length, 5); i += 1) {
+      const cand = distinctHostCandidates[i];
+      const okPrimary = await verifyFavoriteStreamReachableClient(
+        cand.item.streamUrl,
+        fav.kind,
+        allServers,
+      );
+      if (okPrimary) {
+        chosenReplacementIdx = i;
+        break;
+      }
+      if (cand.item.fallbackTsUrl) {
+        const okFb = await verifyFavoriteStreamReachableClient(
+          cand.item.fallbackTsUrl,
+          fav.kind,
+          allServers,
+        );
+        if (okFb) {
+          chosenReplacementIdx = i;
+          break;
+        }
+      }
+    }
+  }
+
+  if (chosenReplacementIdx >= 0) {
+    const winner = distinctHostCandidates[chosenReplacementIdx];
+    const remainingForBackups = distinctHostCandidates.filter(
+      (_, idx) => idx !== chosenReplacementIdx,
+    );
+    const nextBackups: IptvFavoriteBackupEntry[] = remainingForBackups.slice(0, 6).map((m) => ({
+      streamUrl: m.item.streamUrl,
+      ...(m.item.fallbackTsUrl ? { fallbackTsUrl: m.item.fallbackTsUrl } : {}),
+      serverName: formatCleanIptvServerDisplay(m.server).cleanTitle || m.server.name,
+      ...(m.isPermanentM3u ? { isPermanentM3u: true } : {}),
+    }));
+
+    const winnerServerLabel =
+      formatCleanIptvServerDisplay(winner.server).cleanTitle || winner.server.name;
+
+    const healedFav: IptvFavoriteItem = {
+      ...fav,
+      poster: fav.poster || winner.item.poster || '',
+      ext: winner.item.ext || fav.ext,
+      streamUrl: winner.item.streamUrl,
+      fallbackTsUrl: winner.item.fallbackTsUrl,
+      serverName: winnerServerLabel,
+      backupStreams: nextBackups,
+      healStatus: 'healed',
+      lastHealedAt: Date.now(),
+    };
+
+    return {
+      updated: healedFav,
+      changed: true,
+      healedPrimary: true,
+      primaryAlive: true,
+      backupCount: nextBackups.length,
+    };
+  }
+
+  // C) Su an havuzda calisan kopya bulunamadi -> ASLA SILME, "waiting_backup" olarak sakla!
+  const waitingFav: IptvFavoriteItem = {
+    ...fav,
+    healStatus: 'waiting_backup',
+  };
+  return {
+    updated: waitingFav,
+    changed: waitingFav.healStatus !== rawFav.healStatus,
+    healedPrimary: false,
+    primaryAlive: false,
+    backupCount: fav.backupStreams?.length ?? 0,
   };
 }
 

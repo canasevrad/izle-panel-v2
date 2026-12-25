@@ -2796,6 +2796,50 @@ export default async function handler(req, res) {
     });
   }
 
+  // 2c. Tekil Favori Kanal / VOD Akis Canlilik Kontolu (?action=probe_stream&url=...&kind=live|vod)
+  if (action === 'probe_stream') {
+    const rawUrl = firstParam(req.query?.url);
+    const kindParam = firstParam(req.query?.kind).toLowerCase();
+    if (!/^https?:\/\//i.test(rawUrl)) {
+      return res.status(200).json({ ok: true, playable: false, error: 'Gecersiz protokol.' });
+    }
+    try {
+      const parsed = new URL(rawUrl);
+      if (isPrivateHostname(parsed.hostname)) {
+        return res.status(200).json({ ok: true, playable: false, error: 'Yerel ag engellendi.' });
+      }
+    } catch {
+      return res.status(200).json({ ok: true, playable: false, error: 'Gecersiz URL.' });
+    }
+
+    const cleanP = rawUrl.split('?')[0].toLowerCase();
+    const isVod =
+      kindParam === 'vod' ||
+      /\.(mp4|mkv|avi|mov|m4v|webm)$/.test(cleanP) ||
+      cleanP.includes('/movie/') ||
+      cleanP.includes('/series/');
+
+    let playable = false;
+    if (isVod) {
+      playable = await verifyVodCandidatePlayable({ name: 'FavVod', vodUrl: rawUrl }, 5600);
+    } else {
+      const isTs = cleanP.endsWith('.ts') || /[?&](output|type)=ts/i.test(rawUrl);
+      playable = await verifyLiveCandidatePlayable(
+        {
+          name: 'FavLive',
+          ...(isTs ? { tsUrl: rawUrl } : { m3u8Url: rawUrl }),
+        },
+        5600,
+      );
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      playable: Boolean(playable),
+    });
+  }
+
   // 3. Xtream Klasor / Kategori Listesi (VOD | Series | Live)
   if (action === 'xtream_categories') {
     const host = firstParam(req.query?.host);

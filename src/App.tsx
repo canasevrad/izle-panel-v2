@@ -140,6 +140,8 @@ export default function App() {
   const iptvSiblingQueueRef = useRef<IptvSiblingQueueEntry[]>([]);
   const iptvSiblingIdxRef = useRef<number>(-1);
   const prevIptvSiblingIdxRef = useRef<number>(-1);
+  const attemptedAutoHealVirtualIdsRef = useRef<Set<string>>(new Set());
+  const isAutoHealingFavRef = useRef<boolean>(false);
   const iptvZapOsdTimerRef = useRef<number | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
@@ -1190,10 +1192,13 @@ export default function App() {
 
       const cleanUrls = target.urls.map((u) => withFreshStreamAttemptParams(u));
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
-      const computedLabels = cleanUrls.map((u, idx) => {
-        if (target.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
-        return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
-      });
+      const computedLabels =
+        target.variantLabels && target.variantLabels.length === cleanUrls.length
+          ? target.variantLabels
+          : cleanUrls.map((u, idx) => {
+              if (target.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+              return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
+            });
 
       const virtualSource: StreamSource = {
         id: virtualId,
@@ -1211,6 +1216,8 @@ export default function App() {
       setLastIptvLaunch({
         title: target.title,
         urls: target.urls,
+        variantLabels: target.variantLabels,
+        favoriteKey: target.favoriteKey,
         isVod: target.isVod,
         poster: target.poster,
         siblingQueue: queue,
@@ -2190,6 +2197,98 @@ export default function App() {
       }
     }
 
+    // 1b. Eger acik olan yayin bir ★ IPTV Favorisi (orn. Muzik kanali) ise ve kayitli tum linkleri ucmussa,
+    //     oynaticidan cikmadan arka planda 1000 sunuculuk havuzu tarayip YENI calisan sunucuyu canli bagla!
+    if (
+      isIptvTheaterActive &&
+      lastIptvLaunch?.favoriteKey &&
+      !isAutoHealingFavRef.current &&
+      !attemptedAutoHealVirtualIdsRef.current.has(activeSource.id)
+    ) {
+      const targetFavKey = lastIptvLaunch.favoriteKey;
+      const savedFavs = loadIptvFavorites();
+      const matchedFav = savedFavs.find((f) => f.favKey === targetFavKey);
+      const savedPool = loadSavedIptvServers();
+
+      if (matchedFav && savedPool.length > 0) {
+        attemptedAutoHealVirtualIdsRef.current.add(activeSource.id);
+        isAutoHealingFavRef.current = true;
+        setPlayerState('loading');
+        setPlayerMessage(
+          `🩺 "${matchedFav.cleanDisplayTitle || matchedFav.name}" kayitli linki dusmus; aktif sunucu havuzundan taze kopya aranip onariliyor...`,
+        );
+
+        void (async () => {
+          try {
+            const healRes = await harvestAndHealSingleFavorite(matchedFav, savedPool, {
+              verifyPrimaryFirst: false,
+              forceReplacePrimary: true,
+              probeReplacementBytes: true,
+            });
+
+            const nextFavList = savedFavs.map((f) =>
+              f.favKey === targetFavKey ? healRes.updated : f,
+            );
+            saveIptvFavorites(nextFavList);
+
+            const nowTs = Date.now();
+            setLocalIptvVaultUpdatedAt(nowTs);
+            if (storageMode === 'cloud') {
+              const vaultJson = serializeIptvCloudVault({
+                servers: savedPool,
+                hunterSources: loadIptvHunterSources(),
+                favorites: nextFavList,
+                updatedAt: nowTs,
+              });
+              void handlePersistIptvCloudVault(vaultJson);
+            }
+
+            if (healRes.healedPrimary) {
+              const rebuilt = buildAllPlayableUrlsForFavorite(healRes.updated);
+              if (rebuilt.urls.length > 0) {
+                const updatedQueue = iptvSiblingQueueRef.current.map((qItem) =>
+                  qItem.favoriteKey === targetFavKey
+                    ? {
+                        ...qItem,
+                        urls: rebuilt.urls,
+                        variantLabels: rebuilt.variantLabels,
+                      }
+                    : qItem,
+                );
+                iptvSiblingQueueRef.current = updatedQueue;
+
+                showIptvZapBanner(
+                  `🩺 Onarildi: ${healRes.updated.serverName} (+${healRes.backupCount} yedek)`,
+                );
+                handleLaunchIptvPlayback({
+                  title: healRes.updated.cleanDisplayTitle || healRes.updated.name,
+                  urls: rebuilt.urls,
+                  variantLabels: rebuilt.variantLabels,
+                  favoriteKey: targetFavKey,
+                  isVod: healRes.updated.kind === 'vod',
+                  poster: healRes.updated.poster || undefined,
+                  siblingQueue: updatedQueue.length > 0 ? updatedQueue : undefined,
+                  siblingIndex:
+                    iptvSiblingIdxRef.current >= 0 ? iptvSiblingIdxRef.current : 0,
+                });
+                return;
+              }
+            }
+
+            setPlayerState('failed');
+            setPlayerMessage(
+              `🔍 "${
+                matchedFav.cleanDisplayTitle || matchedFav.name
+              }" icin su anki sunucularda aktif kopya bulunamadi (favoriniz silinmedi; Oto-Avci ile taze sunucu cektiginizde otomatik onarilir).`,
+            );
+          } finally {
+            isAutoHealingFavRef.current = false;
+          }
+        })();
+        return;
+      }
+    }
+
     // 2. Kanalin tum yedekleri denendiyse ve Oto Gecis aciksa (yalnizca Canli TV'de!) siradaki kanala gec:
     if (!autoSwitch || isDetachedTheaterActive) return;
 
@@ -2228,9 +2327,15 @@ export default function App() {
     activeVariantUrls.length,
     safeActiveVariantIndex,
     enabledVisibleSources,
+    handleLaunchIptvPlayback,
+    handlePersistIptvCloudVault,
     isDetachedTheaterActive,
+    isIptvTheaterActive,
     isMultiView,
+    lastIptvLaunch,
     selectSourceWithVariant,
+    showIptvZapBanner,
+    storageMode,
   ]);
 
   useEffect(() => {
@@ -2904,10 +3009,13 @@ export default function App() {
 
       setLastIptvLaunch(request);
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
-      const computedLabels = cleanUrls.map((u, idx) => {
-        if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
-        return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
-      });
+      const computedLabels =
+        request.variantLabels && request.variantLabels.length === cleanUrls.length
+          ? request.variantLabels
+          : cleanUrls.map((u, idx) => {
+              if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+              return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
+            });
 
       const virtualSource: StreamSource = {
         id: virtualId,
@@ -2978,6 +3086,112 @@ export default function App() {
       return true;
     },
     [isAdmin, storageMode, supportsCloudOrdering],
+  );
+
+  const handlePromoteIptvFavoriteToLiveTv = useCallback(
+    async (params: {
+      title: string;
+      urls: string[];
+      category: 'music' | 'tv';
+    }): Promise<{ ok: boolean; merged: boolean; totalUrls: number; errorMessage?: string }> => {
+      if (!requireAdmin()) {
+        return {
+          ok: false,
+          merged: false,
+          totalUrls: 0,
+          errorMessage: 'Yonetici yetkisi gerekli.',
+        };
+      }
+
+      const cleanTitle = params.title.trim();
+      const cleanUrls = parseSourceUrlList('', params.urls);
+      if (!cleanTitle || cleanUrls.length === 0) {
+        return {
+          ok: false,
+          merged: false,
+          totalUrls: 0,
+          errorMessage: 'Gecerli kanal adi veya yayin linki bulunamadi.',
+        };
+      }
+
+      const normalizedTitle = normalizeSearchText(cleanTitle);
+      const existingMatch = sourcesRef.current.find(
+        (s) =>
+          s.category !== 'cinema_vod' &&
+          s.category !== 'iptv_vault' &&
+          normalizeSearchText(s.name) === normalizedTitle,
+      );
+
+      if (existingMatch) {
+        const curUrls =
+          existingMatch.urls && existingMatch.urls.length > 0
+            ? existingMatch.urls
+            : [existingMatch.url];
+        const mergedUrls = parseSourceUrlList('', [...curUrls, ...cleanUrls]);
+
+        if (storageMode === 'cloud' && supabase) {
+          const upd = await updateCloudSource(existingMatch.id, {
+            name: existingMatch.name,
+            urls: mergedUrls,
+            category: existingMatch.category,
+            enabled: true,
+            cinemaMeta: existingMatch.cinemaMeta,
+          });
+          if (upd.errorMessage) {
+            return {
+              ok: false,
+              merged: false,
+              totalUrls: 0,
+              errorMessage: upd.errorMessage,
+            };
+          }
+        }
+
+        setSources((prev) =>
+          prev.map((item) =>
+            item.id === existingMatch.id
+              ? { ...item, enabled: true, url: mergedUrls[0], urls: mergedUrls }
+              : item,
+          ),
+        );
+        return { ok: true, merged: true, totalUrls: mergedUrls.length };
+      }
+
+      if (storageMode === 'cloud' && supabase) {
+        const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
+        const ins = await insertCloudSource(
+          {
+            name: cleanTitle,
+            urls: cleanUrls,
+            category: params.category,
+            enabled: true,
+          },
+          sortOrder,
+        );
+        if (ins.errorMessage || !ins.source) {
+          return {
+            ok: false,
+            merged: false,
+            totalUrls: 0,
+            errorMessage: ins.errorMessage || 'Buluta kaydedilemedi.',
+          };
+        }
+        setSources((prev) => [...prev, ins.source!]);
+        return { ok: true, merged: false, totalUrls: cleanUrls.length };
+      }
+
+      const localSource: StreamSource = {
+        id: crypto.randomUUID(),
+        name: cleanTitle,
+        url: cleanUrls[0],
+        urls: cleanUrls,
+        category: params.category,
+        enabled: true,
+      };
+      setSources((prev) => [...prev, localSource]);
+      return { ok: true, merged: false, totalUrls: cleanUrls.length };
+    },
+    [storageMode, supportsCloudOrdering],
   );
 
   // LG OLED55C34LA webOS Tarayici Gecmisi (popstate) Korumasi:
@@ -3316,6 +3530,7 @@ export default function App() {
           });
         }}
         onLaunchIptvPlayback={handleLaunchIptvPlayback}
+        onPromoteFavoriteToLiveTv={handlePromoteIptvFavoriteToLiveTv}
         onResumeActivePlayer={
           lastIptvLaunch ? () => handleLaunchIptvPlayback(lastIptvLaunch) : undefined
         }
