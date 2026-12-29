@@ -92,6 +92,7 @@ type PlayerSectionProps = {
   onReturnToCinemaCatalog?: () => void;
   onReturnToIptvCatalog?: () => void;
   initialResumePositionSec?: number;
+  isSearchingCrossBackups?: boolean;
   onCinemaProgressUpdate?: (report: {
     sourceId: string;
     variantIndex: number;
@@ -167,6 +168,7 @@ export function PlayerSection({
   onReturnToCinemaCatalog,
   onReturnToIptvCatalog,
   initialResumePositionSec = 0,
+  isSearchingCrossBackups = false,
   onCinemaProgressUpdate,
   activeSource,
   activeVariantIndex,
@@ -2497,7 +2499,16 @@ export function PlayerSection({
                 </button>
               )}
 
-            {!isMultiView && !isTvMode && canViewContent && activeSource && activeVariantCount > 1 && (
+            {!isMultiView && canViewContent && activeSource && isSearchingCrossBackups && (
+              <span
+                className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/45 bg-cyan-500/10 px-2 py-0.5 text-[10.5px] font-bold text-cyan-200"
+                title="Diger aktif IPTV sunucularinda bu yayinin yedek kopyalari araniyor..."
+              >
+                🔍 Yedek araniyor...
+              </span>
+            )}
+
+            {!isMultiView && canViewContent && activeSource && activeVariantCount > 1 && (
               <div
                 className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
                 title="Alternatif sunucular arasinda tek tikla gecis yap (Kisayol: Y)"

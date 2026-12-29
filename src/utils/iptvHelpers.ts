@@ -4263,6 +4263,35 @@ export function sortGlobalSearchResultsWithTrPriority(
   });
 }
 
+const clientWorkerXtreamRowsCache = new Map<
+  string,
+  { rows: Array<Record<string, unknown>>; expiresAt: number }
+>();
+
+function getCachedClientWorkerXtreamRows(
+  key: string,
+): Array<Record<string, unknown>> | null {
+  const hit = clientWorkerXtreamRowsCache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.rows;
+  if (hit) clientWorkerXtreamRowsCache.delete(key);
+  return null;
+}
+
+function setCachedClientWorkerXtreamRows(
+  key: string,
+  rows: Array<Record<string, unknown>>,
+): void {
+  if (rows.length > 85000) return;
+  if (clientWorkerXtreamRowsCache.size >= 14) {
+    const oldest = clientWorkerXtreamRowsCache.keys().next().value;
+    if (oldest) clientWorkerXtreamRowsCache.delete(oldest);
+  }
+  clientWorkerXtreamRowsCache.set(key, {
+    rows,
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  });
+}
+
 export async function searchSingleIptvServer(
   server: IptvServerEntry,
   rawQuery: string,
@@ -4330,7 +4359,7 @@ export async function searchSingleIptvServer(
     }
   }
 
-  // 1. Xtream Sunucusu -> /api/iptv?action=xtream_search
+  // 1. Xtream Sunucusu -> /api/iptv?action=xtream_search (504 Korumali + Istanbul Worker Bellek Onbellekli Kurtarma!)
   if (server.kind === 'xtream') {
     if (!server.host || !server.username || !server.password) {
       return { ok: false, items: [], totalMatched: 0, error: 'Eksik Xtream bilgisi.' };
@@ -4344,19 +4373,41 @@ export async function searchSingleIptvServer(
         q: rawQuery.trim(),
         scope,
       });
-      const res = await fetch(`/api/iptv?${qs.toString()}`, {
-        cache: 'no-store',
-        signal,
-      });
-      const data = (await res.json()) as {
+
+      let data: {
         ok?: boolean;
         totalMatched?: number;
         items?: IptvCatalogItem[];
         error?: string;
-      };
+      } | null = null;
+
+      // Sunucu basina 7.2 sn tavan koy; Vercel 504 HTML dondurse bile JSON parse patlayip catch'e dusmesin,
+      // asagidaki Istanbul Cloudflare Worker kurtarmasina kesintisiz gecsin!
+      const perSrvCtrl = new AbortController();
+      const onParentAbort = () => perSrvCtrl.abort();
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+      const srvTimer = setTimeout(() => perSrvCtrl.abort(), 7200);
+      try {
+        const res = await fetch(`/api/iptv?${qs.toString()}`, {
+          cache: 'no-store',
+          signal: perSrvCtrl.signal,
+        });
+        if (res.ok) {
+          data = (await res.json().catch(() => null)) as typeof data;
+        }
+      } catch {
+        if (signal?.aborted) {
+          return { ok: false, items: [], totalMatched: 0, error: 'Iptal edildi' };
+        }
+        data = null;
+      } finally {
+        clearTimeout(srvTimer);
+        signal?.removeEventListener('abort', onParentAbort);
+      }
+
       if (!data?.ok || !Array.isArray(data.items)) {
         const istWorker = getIstanbulWorkerForUrl(server.host);
-        if (istWorker && server.host && server.username && server.password) {
+        if (istWorker && server.host && server.username && server.password && !signal?.aborted) {
           const cleanHost = normalizeHostClient(server.host);
           const uEnc = encodeURIComponent(server.username);
           const pEnc = encodeURIComponent(server.password);
@@ -4371,6 +4422,11 @@ export async function searchSingleIptvServer(
 
           const fetchedParts = await Promise.all(
             scopesToFetch.map(async (sc) => {
+              const workerCacheKey = `${cleanHost}|${server.username}|${sc}`;
+              const cachedRows = getCachedClientWorkerXtreamRows(workerCacheKey);
+              if (cachedRows) {
+                return { sc, rows: cachedRows };
+              }
               const act =
                 sc === 'series'
                   ? 'get_series'
@@ -4385,7 +4441,13 @@ export async function searchSingleIptvServer(
                 `action=${act}`,
                 7500,
               );
-              return { sc, rows: Array.isArray(wr.data) ? (wr.data as Array<Record<string, unknown>>) : [] };
+              const rows = Array.isArray(wr.data)
+                ? (wr.data as Array<Record<string, unknown>>)
+                : [];
+              if (rows.length > 0) {
+                setCachedClientWorkerXtreamRows(workerCacheKey, rows);
+              }
+              return { sc, rows };
             }),
           );
 
@@ -5721,6 +5783,11 @@ export async function discoverCrossServerVodBackups(params: {
   primaryServerId?: string;
   allServers: IptvServerEntry[];
   signal?: AbortSignal;
+  onProgressBackups?: (partial: {
+    backupUrls: string[];
+    backupLabels: string[];
+    matchedServerCount: number;
+  }) => void;
 }): Promise<{
   backupUrls: string[];
   backupLabels: string[];
@@ -5735,7 +5802,6 @@ export async function discoverCrossServerVodBackups(params: {
   let targetYear = (params.year || initialParsed.extractedYear || '').slice(0, 4);
   const rawSearchQueries = new Set<string>();
 
-  // Sunuculara ham gurultulu baslik ("TR: Film (2023) 1080p") YERINE temizlenmis aramayi gonder!
   for (const bp of initialParsed.bilingualParts) {
     const cleanedBp = cleanVodTitleAndTokensForMatch(bp).cleanQuery;
     if (cleanedBp.length >= 2) {
@@ -5750,7 +5816,12 @@ export async function discoverCrossServerVodBackups(params: {
     if (cleanedKa.length >= 2) rawSearchQueries.add(cleanedKa);
   }
 
+  // TMDB cift dilli (TR <-> Orijinal) ad cozumlemesine en fazla 1.8 sn ver ki yedek taramasini HIC geciktirmesin!
   if (rawSearchQueries.size < 2) {
+    const aliasCtrl = new AbortController();
+    const aliasTimer = setTimeout(() => aliasCtrl.abort(), 1800);
+    const onParentAbort = () => aliasCtrl.abort();
+    params.signal?.addEventListener('abort', onParentAbort, { once: true });
     try {
       const qs = new URLSearchParams({
         action: 'vod_aliases',
@@ -5758,30 +5829,35 @@ export async function discoverCrossServerVodBackups(params: {
         ...(targetYear ? { year: targetYear } : {}),
       });
       const aliasRes = await fetch(`/api/cinema?${qs.toString()}`, {
-        signal: params.signal,
+        signal: aliasCtrl.signal,
       });
-      const aliasData = (await aliasRes.json()) as {
-        ok?: boolean;
-        titleTr?: string;
-        originalTitle?: string;
-        year?: string;
-        aliases?: string[];
-      };
-      if (aliasData?.ok) {
-        if (!targetYear && aliasData.year) targetYear = aliasData.year.slice(0, 4);
-        for (const candAlias of [
-          aliasData.titleTr || '',
-          aliasData.originalTitle || '',
-          ...(aliasData.aliases ?? []),
-        ]) {
-          const cleanedAlias = cleanVodTitleAndTokensForMatch(candAlias).cleanQuery;
-          if (cleanedAlias.length >= 2) {
-            rawSearchQueries.add(cleanedAlias);
+      if (aliasRes.ok) {
+        const aliasData = (await aliasRes.json().catch(() => null)) as {
+          ok?: boolean;
+          titleTr?: string;
+          originalTitle?: string;
+          year?: string;
+          aliases?: string[];
+        } | null;
+        if (aliasData?.ok) {
+          if (!targetYear && aliasData.year) targetYear = aliasData.year.slice(0, 4);
+          for (const candAlias of [
+            aliasData.titleTr || '',
+            aliasData.originalTitle || '',
+            ...(aliasData.aliases ?? []),
+          ]) {
+            const cleanedAlias = cleanVodTitleAndTokensForMatch(candAlias).cleanQuery;
+            if (cleanedAlias.length >= 2) {
+              rawSearchQueries.add(cleanedAlias);
+            }
           }
         }
       }
     } catch {
-      // Ignore alias timeout; proceed with cleaned raw title
+      // Proceed immediately with cleaned raw title
+    } finally {
+      clearTimeout(aliasTimer);
+      params.signal?.removeEventListener('abort', onParentAbort);
     }
   }
 
@@ -5802,12 +5878,17 @@ export async function discoverCrossServerVodBackups(params: {
     EVERGREEN_OPEN_MUSIC_M3U_URLS.map((e) => e.url.trim().toLowerCase()),
   );
 
-  // Sabitlenmis canli TV / muzik M3U listelerinin VOD sunucu kotasini harcamasini engelle;
-  // gercek VOD katalogu tasiyan Xtream ve STB Portal sunucularini en one al!
+  // KRITIK v48: vodWorks === false filtresi KALDIRILDI! (ABD Vercel hizli testinde vodWorks:false gorunen
+  // bircok TR Xtream sunucusu VOD katalogu ve yayini tasir!)
+  const primarySrvObj = params.primaryServerId
+    ? params.allServers.find((s) => s.id === params.primaryServerId)
+    : undefined;
+  const primarySrvAccountKey = primarySrvObj ? buildIptvServerKey(primarySrvObj) : '';
+
   const eligibleVodServers = params.allServers.filter((s) => {
     if (s.id === params.primaryServerId) return false;
+    if (primarySrvAccountKey && buildIptvServerKey(s) === primarySrvAccountKey) return false;
     if (s.health?.active === false || isServerConfirmedLocked(s.health)) return false;
-    if (s.health?.vodWorks === false) return false;
     if (s.kind === 'm3u' && s.m3uUrl && evergreenLiveM3uUrls.has(s.m3uUrl.trim().toLowerCase())) {
       return false;
     }
@@ -5819,12 +5900,9 @@ export async function discoverCrossServerVodBackups(params: {
       const aApi = isApiCatalogIptvServer(a) ? 1 : 0;
       const bApi = isApiCatalogIptvServer(b) ? 1 : 0;
       if (aApi !== bApi) return bApi - aApi;
-      const aVodOk = a.health?.vodWorks === true ? 1 : 0;
-      const bVodOk = b.health?.vodWorks === true ? 1 : 0;
-      if (aVodOk !== bVodOk) return bVodOk - aVodOk;
       return computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
     })
-    .slice(0, 24);
+    .slice(0, 28);
 
   if (candidateServers.length === 0) {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
@@ -5836,11 +5914,87 @@ export async function discoverCrossServerVodBackups(params: {
     server: IptvServerEntry;
   }> = [];
 
+  const computeCurrentBackupSnapshot = () => {
+    const sorted = [...scoredHits].sort((a, b) => b.score - a.score);
+    const existingUrlSet = new Set<string>(params.primaryStreamUrls.map((u) => u.trim()));
+    const seenServerAccounts = new Set<string>();
+    if (params.primaryServerId) seenServerAccounts.add(params.primaryServerId);
+    if (primarySrvAccountKey) seenServerAccounts.add(primarySrvAccountKey);
+
+    const backupUrls: string[] = [];
+    const backupLabels: string[] = [];
+    let distinctServersAdded = 0;
+
+    for (const hit of sorted) {
+      if (distinctServersAdded >= 8 || backupUrls.length >= 14) break;
+      const srvAccountKey = buildIptvServerKey(hit.server) || hit.server.id;
+      if (seenServerAccounts.has(srvAccountKey)) continue;
+
+      const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
+      const prepared = prepareIptvStreamUrlsForPlayer(hit.item.streamUrl, hit.item.fallbackTsUrl);
+      const freshPrepared = prepared.filter((u) => u && !existingUrlSet.has(u.trim()));
+      if (freshPrepared.length === 0) continue;
+
+      seenServerAccounts.add(srvAccountKey);
+      distinctServersAdded += 1;
+
+      const langTag = /\b(dublaj|dual|multi)\b/i.test(hit.item.name)
+        ? '🇹🇷 Dublaj • '
+        : /\b(altyazi|altyazili)\b/i.test(hit.item.name)
+        ? '🇹🇷 Altyazi • '
+        : '';
+      const qualM = hit.item.name.match(/\b(4K|UHD|1080p|FHD|720p)\b/i);
+      const qualSuffix = qualM ? ` (${qualM[1].toUpperCase()})` : '';
+      const baseLabel = `${langTag}Yedek ${distinctServersAdded} • ${srvClean.slice(0, 22)}${qualSuffix}`;
+
+      freshPrepared.forEach((u, idx) => {
+        existingUrlSet.add(u.trim());
+        backupUrls.push(u);
+        backupLabels.push(idx === 0 ? baseLabel : `${baseLabel} [ Tunel ]`);
+      });
+    }
+
+    return {
+      backupUrls,
+      backupLabels,
+      matchedServerCount: distinctServersAdded,
+    };
+  };
+
+  let lastEmittedServerCount = 0;
+  const maybeEmitProgress = () => {
+    if (!params.onProgressBackups || params.signal?.aborted) return;
+    const snap = computeCurrentBackupSnapshot();
+    if (snap.matchedServerCount > lastEmittedServerCount) {
+      lastEmittedServerCount = snap.matchedServerCount;
+      params.onProgressBackups(snap);
+    }
+  };
+
+  // ADIM 0 (0ms Aninda Bellek Taramasi): Daha once gezilmis diger sunucu klasorlerinde bu film zaten varsa aninda bagla!
+  const srvByKeyMap = new Map<string, IptvServerEntry>();
+  for (const s of candidateServers) {
+    srvByKeyMap.set(buildIptvServerKey(s), s);
+  }
+  for (const [cacheKey, cachedItems] of iptvRuntimeCache.itemsByContextFolder.entries()) {
+    const srvKeyPrefix = cacheKey.split('::')[0] || '';
+    const matchedSrv = srvByKeyMap.get(srvKeyPrefix);
+    if (!matchedSrv) continue;
+    for (const cand of cachedItems) {
+      const sc = scoreCrossServerVodCandidate(parsedTargets, targetYear, cand);
+      if (sc > 0) {
+        scoredHits.push({ score: sc, item: cand, server: matchedSrv });
+      }
+    }
+  }
+  maybeEmitProgress();
+
+  // ADIM 1 (Kademeli Akisli Sunucu Taramasi): 28 sunucunun bitmesini beklemeden bulunan HER yedegi aninda oynaticiya ekle!
   let cursor = 0;
-  const CONCURRENCY = 6;
+  const CONCURRENCY = 5;
 
   const worker = async () => {
-    while (!params.signal?.aborted && cursor < candidateServers.length) {
+    while (!params.signal?.aborted && cursor < candidateServers.length && lastEmittedServerCount < 8) {
       const idx = cursor;
       cursor += 1;
       const srv = candidateServers[idx];
@@ -5858,7 +6012,10 @@ export async function discoverCrossServerVodBackups(params: {
             foundOnThisSrv = true;
           }
         }
-        if (foundOnThisSrv) break;
+        if (foundOnThisSrv) {
+          maybeEmitProgress();
+          break;
+        }
       }
     }
   };
@@ -5871,52 +6028,161 @@ export async function discoverCrossServerVodBackups(params: {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
-  scoredHits.sort((a, b) => b.score - a.score);
+  return computeCurrentBackupSnapshot();
+}
 
-  const existingUrlSet = new Set<string>(params.primaryStreamUrls.map((u) => u.trim()));
-  const seenServerAccounts = new Set<string>();
-  if (params.primaryServerId) {
-    seenServerAccounts.add(params.primaryServerId);
+export async function discoverCrossServerLiveBackups(params: {
+  rawChannelName: string;
+  primaryStreamUrls: string[];
+  primaryServerId?: string;
+  allServers: IptvServerEntry[];
+  signal?: AbortSignal;
+  onProgressBackups?: (partial: {
+    backupUrls: string[];
+    backupLabels: string[];
+    matchedServerCount: number;
+  }) => void;
+}): Promise<{
+  backupUrls: string[];
+  backupLabels: string[];
+  matchedServerCount: number;
+}> {
+  const rawName = (params.rawChannelName || '').trim();
+  if (!rawName || isFakeSeparatorItemTitle(rawName) || params.allServers.length <= 1) {
+    return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
-  const backupUrls: string[] = [];
-  const backupLabels: string[] = [];
-  let distinctServersAdded = 0;
-
-  for (const hit of scoredHits) {
-    if (distinctServersAdded >= 8 || backupUrls.length >= 12) break;
-    const srvAccountKey = buildIptvServerKey(hit.server) || hit.server.id;
-    if (seenServerAccounts.has(srvAccountKey)) continue;
-
-    const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
-    const prepared = prepareIptvStreamUrlsForPlayer(hit.item.streamUrl, hit.item.fallbackTsUrl);
-    const freshPrepared = prepared.filter((u) => u && !existingUrlSet.has(u.trim()));
-    if (freshPrepared.length === 0) continue;
-
-    seenServerAccounts.add(srvAccountKey);
-    distinctServersAdded += 1;
-
-    const langTag = /\b(dublaj|dual|multi)\b/i.test(hit.item.name)
-      ? '🇹🇷 Dublaj • '
-      : /\b(altyazi|altyazili)\b/i.test(hit.item.name)
-      ? '🇹🇷 Altyazi • '
-      : '';
-    const qualM = hit.item.name.match(/\b(4K|UHD|1080p|FHD|720p)\b/i);
-    const qualSuffix = qualM ? ` (${qualM[1].toUpperCase()})` : '';
-    const baseLabel = `${langTag}Yedek ${distinctServersAdded} • ${srvClean.slice(0, 22)}${qualSuffix}`;
-
-    freshPrepared.forEach((u, idx) => {
-      existingUrlSet.add(u.trim());
-      backupUrls.push(u);
-      backupLabels.push(idx === 0 ? baseLabel : `${baseLabel} [ Tunel ]`);
-    });
+  const cleanIdent = extractCleanChannelIdentity(rawName);
+  const searchQ = (cleanIdent.cleanQuery || cleanIdent.cleanDisplayTitle || rawName).trim();
+  if (searchQ.length < 2) {
+    return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
-  return {
-    backupUrls,
-    backupLabels,
-    matchedServerCount: distinctServersAdded,
+  const virtualFavTarget: IptvFavoriteItem = enrichIptvFavoriteItem({
+    favKey: `virtual_live:${searchQ}`,
+    kind: 'live',
+    name: rawName,
+    poster: '',
+    ext: 'm3u8',
+    streamUrl: params.primaryStreamUrls[0] || '',
+    serverName: '',
+    addedAt: Date.now(),
+  });
+
+  const primarySrvObj = params.primaryServerId
+    ? params.allServers.find((s) => s.id === params.primaryServerId)
+    : undefined;
+  const primarySrvAccountKey = primarySrvObj ? buildIptvServerKey(primarySrvObj) : '';
+
+  const eligibleServers = params.allServers.filter((s) => {
+    if (s.id === params.primaryServerId) return false;
+    if (primarySrvAccountKey && buildIptvServerKey(s) === primarySrvAccountKey) return false;
+    if (s.health?.active === false || isServerConfirmedLocked(s.health)) return false;
+    return true;
+  });
+
+  const permanentM3us = eligibleServers.filter(
+    (s) => s.kind === 'm3u' || s.kind === 'local-m3u',
+  );
+  const apiServers = sortIptvServersByQuality(
+    eligibleServers.filter((s) => isApiCatalogIptvServer(s)),
+  );
+  const candidateServers = [...permanentM3us.slice(0, 8), ...apiServers.slice(0, 18)];
+
+  if (candidateServers.length === 0) {
+    return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
+  }
+
+  const scoredHits: Array<{
+    score: number;
+    item: IptvCatalogItem;
+    server: IptvServerEntry;
+  }> = [];
+
+  const computeLiveSnapshot = () => {
+    const sorted = [...scoredHits].sort((a, b) => b.score - a.score);
+    const existingUrlSet = new Set<string>(params.primaryStreamUrls.map((u) => u.trim()));
+    const seenAccounts = new Set<string>();
+    if (params.primaryServerId) seenAccounts.add(params.primaryServerId);
+    if (primarySrvAccountKey) seenAccounts.add(primarySrvAccountKey);
+
+    const backupUrls: string[] = [];
+    const backupLabels: string[] = [];
+    let distinctAdded = 0;
+
+    for (const hit of sorted) {
+      if (distinctAdded >= 7 || backupUrls.length >= 12) break;
+      const accKey = buildIptvServerKey(hit.server) || hit.server.id;
+      if (seenAccounts.has(accKey)) continue;
+
+      const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
+      const prepared = prepareIptvStreamUrlsForPlayer(hit.item.streamUrl, hit.item.fallbackTsUrl);
+      const fresh = prepared.filter((u) => u && !existingUrlSet.has(u.trim()));
+      if (fresh.length === 0) continue;
+
+      seenAccounts.add(accKey);
+      distinctAdded += 1;
+      const baseLabel = `Yedek ${distinctAdded} • ${srvClean.slice(0, 22)}`;
+
+      fresh.forEach((u, idx) => {
+        existingUrlSet.add(u.trim());
+        backupUrls.push(u);
+        backupLabels.push(idx === 0 ? baseLabel : `${baseLabel} (TS)`);
+      });
+    }
+
+    return {
+      backupUrls,
+      backupLabels,
+      matchedServerCount: distinctAdded,
+    };
   };
+
+  let lastEmittedCount = 0;
+  const maybeEmitLiveProgress = () => {
+    if (!params.onProgressBackups || params.signal?.aborted) return;
+    const snap = computeLiveSnapshot();
+    if (snap.matchedServerCount > lastEmittedCount) {
+      lastEmittedCount = snap.matchedServerCount;
+      params.onProgressBackups(snap);
+    }
+  };
+
+  let cursor = 0;
+  const CONCURRENCY = 5;
+
+  const worker = async () => {
+    while (!params.signal?.aborted && cursor < candidateServers.length && lastEmittedCount < 7) {
+      const idx = cursor;
+      cursor += 1;
+      const srv = candidateServers[idx];
+      const isPerm = srv.kind === 'm3u' || srv.kind === 'local-m3u';
+      const res = await searchSingleIptvServer(srv, searchQ, 'live', params.signal);
+      if (!res.ok || res.items.length === 0) continue;
+
+      let foundHere = false;
+      for (const cand of res.items) {
+        const sc = scoreFavoriteReplacementMatch(virtualFavTarget, cand, isPerm);
+        if (sc > 0) {
+          scoredHits.push({ score: sc, item: cand, server: srv });
+          foundHere = true;
+        }
+      }
+      if (foundHere) {
+        maybeEmitLiveProgress();
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, candidateServers.length) }, () => worker()),
+  );
+
+  if (params.signal?.aborted || scoredHits.length === 0) {
+    return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
+  }
+
+  return computeLiveSnapshot();
 }
 
 // -------------------------------------------------------------------------

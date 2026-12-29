@@ -95,6 +95,7 @@ import {
 } from './utils/instantLinkHelpers';
 import {
   buildIptvVodProgressKey,
+  discoverCrossServerLiveBackups,
   discoverCrossServerVodBackups,
   iptvRuntimeCache,
   IPTV_VIRTUAL_SOURCE_PREFIX,
@@ -299,6 +300,7 @@ function AppWorkspace() {
   const previousWatchedSourceIdRef = useRef('');
   const crossVodHarvestAbortRef = useRef<AbortController | null>(null);
   const isHarvestingCrossVodRef = useRef<boolean>(false);
+  const [isSearchingCrossBackups, setIsSearchingCrossBackups] = useState<boolean>(false);
 
   sourcesRef.current = sources;
   hasSourceAccessRef.current = hasSourceAccess;
@@ -1260,9 +1262,12 @@ function AppWorkspace() {
 
   // Favoriye eklemeye gerek kalmadan tiklanan HER VOD film icin arka planda diger aktif sunuculari
   // (hem Turkce hem TMDB Orijinal ismiyle) tarayip oynaticidaki Alternatif/Yedek listesine canli ekler!
+  // Favoriye eklemeye gerek kalmadan tiklanan HER VOD film ve Canli TV kanali icin arka planda
+  // diger aktif sunuculari kademeli (streaming) tarayip bulunan her yedegi ANINDA oynaticiya baglar!
   const startCrossServerVodHarvest = useCallback(
     (
       virtualId: string,
+      isVodStream: boolean,
       baseRawUrls: string[],
       baseCleanUrls: string[],
       baseLabels: string[],
@@ -1274,81 +1279,116 @@ function AppWorkspace() {
       isHarvestingCrossVodRef.current = false;
 
       const savedPool = loadSavedIptvServers();
-      if (savedPool.length <= 1) return;
+      if (savedPool.length <= 1) {
+        setIsSearchingCrossBackups(false);
+        return;
+      }
 
       const effectiveHint: IptvVodCrossServerSearchHint = hint ?? {
         rawTitle: fallbackTitle || '',
       };
-      if (!effectiveHint.rawTitle.trim()) return;
+      if (!effectiveHint.rawTitle.trim()) {
+        setIsSearchingCrossBackups(false);
+        return;
+      }
 
       const abortCtrl = new AbortController();
       crossVodHarvestAbortRef.current = abortCtrl;
       isHarvestingCrossVodRef.current = true;
+      setIsSearchingCrossBackups(true);
+
+      let appliedBackupUrlCount = 0;
+      let autoJumpedOnFailure = false;
+
+      const applyDiscoveredBackupsToPlayer = (
+        snap: {
+          backupUrls: string[];
+          backupLabels: string[];
+          matchedServerCount: number;
+        },
+        isFinalPass: boolean,
+      ) => {
+        if (abortCtrl.signal.aborted || activeSourceIdRef.current !== virtualId) return;
+        if (snap.backupUrls.length === 0) return;
+        if (snap.backupUrls.length === appliedBackupUrlCount && !isFinalPass) return;
+
+        appliedBackupUrlCount = snap.backupUrls.length;
+        const freshBackupUrls = snap.backupUrls.map((u) => withFreshStreamAttemptParams(u));
+        const firstNewIdx = baseCleanUrls.length;
+        const combinedCleanUrls = [...baseCleanUrls, ...freshBackupUrls];
+        const combinedLabels = [...baseLabels, ...snap.backupLabels];
+
+        setIptvVirtualSource((prev) => {
+          if (!prev || prev.id !== virtualId) return prev;
+          return {
+            ...prev,
+            urls: combinedCleanUrls,
+            cinemaMeta: {
+              ...prev.cinemaMeta,
+              variantLabels: combinedLabels,
+            },
+          };
+        });
+
+        setLastIptvLaunch((prev) =>
+          prev
+            ? {
+                ...prev,
+                urls: [...baseRawUrls, ...snap.backupUrls],
+                variantLabels: combinedLabels,
+              }
+            : prev,
+        );
+
+        if (!autoJumpedOnFailure && playerStateRef.current === 'failed') {
+          autoJumpedOnFailure = true;
+          triedVariantsInSourceRef.current.add(firstNewIdx);
+          setActiveVariantIndex(firstNewIdx);
+          showIptvZapBanner(
+            `🩺 Diger sunucudan yedek aciliyor (+${snap.matchedServerCount} sunucu bulundu)`,
+          );
+        } else if (isFinalPass || snap.matchedServerCount === 1) {
+          showIptvZapBanner(
+            `📡 +${snap.matchedServerCount} farkli sunucudan yedek baglandi (Ust menuden / Y ile gecis)`,
+          );
+        }
+      };
 
       void (async () => {
         try {
-          const res = await discoverCrossServerVodBackups({
-            rawTitle: effectiveHint.rawTitle,
-            year: effectiveHint.year,
-            tmdbId: effectiveHint.tmdbId,
-            knownAliases: effectiveHint.knownAliases,
-            primaryStreamUrls: baseRawUrls,
-            primaryServerId: effectiveHint.primaryServerId,
-            allServers: savedPool,
-            signal: abortCtrl.signal,
-          });
+          const res = isVodStream
+            ? await discoverCrossServerVodBackups({
+                rawTitle: effectiveHint.rawTitle,
+                year: effectiveHint.year,
+                tmdbId: effectiveHint.tmdbId,
+                knownAliases: effectiveHint.knownAliases,
+                primaryStreamUrls: baseRawUrls,
+                primaryServerId: effectiveHint.primaryServerId,
+                allServers: savedPool,
+                signal: abortCtrl.signal,
+                onProgressBackups: (partial) => applyDiscoveredBackupsToPlayer(partial, false),
+              })
+            : await discoverCrossServerLiveBackups({
+                rawChannelName: effectiveHint.rawTitle,
+                primaryStreamUrls: baseRawUrls,
+                primaryServerId: effectiveHint.primaryServerId,
+                allServers: savedPool,
+                signal: abortCtrl.signal,
+                onProgressBackups: (partial) => applyDiscoveredBackupsToPlayer(partial, false),
+              });
 
           if (abortCtrl.signal.aborted || activeSourceIdRef.current !== virtualId) {
             return;
           }
 
           isHarvestingCrossVodRef.current = false;
-
-          if (res.backupUrls.length === 0) {
-            return;
-          }
-
-          const freshBackupUrls = res.backupUrls.map((u) => withFreshStreamAttemptParams(u));
-          const firstNewIdx = baseCleanUrls.length;
-          const combinedCleanUrls = [...baseCleanUrls, ...freshBackupUrls];
-          const combinedLabels = [...baseLabels, ...res.backupLabels];
-
-          setIptvVirtualSource((prev) => {
-            if (!prev || prev.id !== virtualId) return prev;
-            return {
-              ...prev,
-              urls: combinedCleanUrls,
-              cinemaMeta: {
-                ...prev.cinemaMeta,
-                variantLabels: combinedLabels,
-              },
-            };
-          });
-
-          setLastIptvLaunch((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  urls: [...baseRawUrls, ...res.backupUrls],
-                  variantLabels: combinedLabels,
-                }
-              : prev,
-          );
-
-          // Eger ilk sunucu bu sirada zaten hata verdiyse bekletmeden bulunan ilk saglam sunucuya sicra!
-          if (playerStateRef.current === 'failed') {
-            triedVariantsInSourceRef.current.add(firstNewIdx);
-            setActiveVariantIndex(firstNewIdx);
-            showIptvZapBanner(
-              `🩺 Diger sunucudan yedek aciliyor (${res.matchedServerCount} sunucu eslesti)`,
-            );
-          } else {
-            showIptvZapBanner(
-              `📡 +${res.matchedServerCount} farkli sunucudan VOD yedegi baglandi (Y ile gecis)`,
-            );
-          }
+          setIsSearchingCrossBackups(false);
+          applyDiscoveredBackupsToPlayer(res, true);
         } catch {
-          isHarvestingCrossVodRef.current = false;
+          if (!abortCtrl.signal.aborted) {
+            isHarvestingCrossVodRef.current = false;
+            setIsSearchingCrossBackups(false);
+          }
         }
       })();
     },
@@ -1439,20 +1479,15 @@ function AppWorkspace() {
       setReloadNonce((prev) => prev + 1);
       showIptvZapBanner(`📡 ${targetIdx + 1}/${queue.length} • ${target.title}`);
 
-      if (target.isVod) {
-        startCrossServerVodHarvest(
-          virtualId,
-          target.urls,
-          cleanUrls,
-          computedLabels,
-          target.vodCrossServerSearch,
-          target.title,
-        );
-      } else {
-        crossVodHarvestAbortRef.current?.abort();
-        crossVodHarvestAbortRef.current = null;
-        isHarvestingCrossVodRef.current = false;
-      }
+      startCrossServerVodHarvest(
+        virtualId,
+        target.isVod,
+        target.urls,
+        cleanUrls,
+        computedLabels,
+        target.vodCrossServerSearch,
+        target.title,
+      );
       return true;
     },
     [showIptvZapBanner, startCrossServerVodHarvest],
@@ -2403,6 +2438,7 @@ function AppWorkspace() {
     crossVodHarvestAbortRef.current?.abort();
     crossVodHarvestAbortRef.current = null;
     isHarvestingCrossVodRef.current = false;
+    setIsSearchingCrossBackups(false);
     setIsOledStageMode(false);
     setIsCinemaPlaying(false);
     setIsIptvPlaying(false);
@@ -2505,20 +2541,15 @@ function AppWorkspace() {
       setWorkspaceMode('iptv');
       setIsIptvPlaying(true);
 
-      if (request.isVod) {
-        startCrossServerVodHarvest(
-          virtualId,
-          parsedUrls,
-          cleanUrls,
-          computedLabels,
-          request.vodCrossServerSearch,
-          request.title,
-        );
-      } else {
-        crossVodHarvestAbortRef.current?.abort();
-        crossVodHarvestAbortRef.current = null;
-        isHarvestingCrossVodRef.current = false;
-      }
+      startCrossServerVodHarvest(
+        virtualId,
+        request.isVod,
+        parsedUrls,
+        cleanUrls,
+        computedLabels,
+        request.vodCrossServerSearch,
+        request.title,
+      );
     },
     [isMultiView, startCrossServerVodHarvest],
   );
@@ -4214,6 +4245,7 @@ function AppWorkspace() {
           initialResumePositionSec={
             isCinemaTheaterActive ? cinemaResumeSec : isIptvTheaterActive ? iptvVodResumeSec : 0
           }
+          isSearchingCrossBackups={isIptvTheaterActive && isSearchingCrossBackups}
           onCinemaProgressUpdate={handleCinemaProgressUpdate}
           activeSource={activeSource}
           activeVariantIndex={safeActiveVariantIndex}

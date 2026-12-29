@@ -17,7 +17,7 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v5';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v6';
 const SECRET_NIGHT_PROGRESS_KEY = 'stream-hub-night-filter-prog-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
@@ -445,6 +445,105 @@ function foldVodTitleAscii(raw: string): string {
     .replace(/[\u0300-\u036f]/g, '');
 }
 
+// Ortak dil/kalite/kategori kelimelerinin ASLA tek basina film takma adi (alias) olup
+// farkli filmlerin gece etiketini ezmesini onleyen kati koruma listesi:
+const FORBIDDEN_GENERIC_VOD_ALIAS_NORMS = new Set([
+  'tr',
+  'en',
+  'de',
+  'fr',
+  'it',
+  'es',
+  'kr',
+  'jp',
+  'ph',
+  'tl',
+  'turkce',
+  'turkcedublaj',
+  'turkcealtyazi',
+  'turkcealtyazili',
+  'trdublaj',
+  'traltyazi',
+  'traltyazili',
+  'dublaj',
+  'altyazi',
+  'altyazili',
+  'dual',
+  'multi',
+  'orijinal',
+  'orjinal',
+  'original',
+  'yabanci',
+  'yabancifilm',
+  'yabancidizi',
+  'yerli',
+  'yerlifilm',
+  'yerlidizi',
+  'film',
+  'filmi',
+  'filmler',
+  'sinema',
+  'movie',
+  'movies',
+  'vod',
+  'dizi',
+  'series',
+  'uncut',
+  'unrated',
+  'sansursuz',
+  'extended',
+  'directorscut',
+  'remastered',
+  'finalcut',
+  'specialedition',
+  'part1',
+  'part2',
+  'part3',
+  'part4',
+  'partone',
+  'parttwo',
+  'partthree',
+  'vol1',
+  'vol2',
+  'volume1',
+  'volume2',
+  'chapter1',
+  'chapter2',
+  'bolum1',
+  'bolum2',
+  'sezon1',
+  'sezon2',
+  '4k',
+  'uhd',
+  'fhd',
+  'hd',
+  'sd',
+  '1080p',
+  '720p',
+  '2160p',
+  'hevc',
+  'x264',
+  'x265',
+  'bluray',
+  'webdl',
+  'webrip',
+  'netflix',
+  'disney',
+  'amazon',
+  'prime',
+  'mubi',
+  'exxen',
+  'blutv',
+  'gain',
+  'tod',
+  'tabii',
+  'vivamax',
+  'vmx',
+  'adult',
+  'erotik',
+  'erotic',
+]);
+
 export function extractVodTitleAliasesAndYear(rawName: string, explicitYear?: string): {
   cleanTitle: string;
   year: string;
@@ -454,48 +553,74 @@ export function extractVodTitleAliasesAndYear(rawName: string, explicitYear?: st
   let s = String(rawName || '').trim();
   if (!s) return { cleanTitle: '', year: explicitYear || '', normAliases: [], rawAliases: [] };
 
+  if (!s.includes(' ') && (s.match(/\./g) || []).length >= 2) {
+    s = s.replace(/\./g, ' ');
+  }
+
   const yrMatch = s.match(/(?:\(|\[|\b)(19\d{2}|20\d{2})(?:\)|\]|\b)/);
   const year = (explicitYear || (yrMatch ? yrMatch[1] : '') || '').slice(0, 4);
 
   s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(/^\d{1,4}\s*[.\-:|]\s+(?=[A-Za-zÇĞİÖŞÜçğıöşü])/, '');
   s = s.replace(
-    /^(?:(?:TR|EN|DE|FR|US|UK|VIP|VOD|FILM|DIZI|NETFLIX|DISNEY|EXXEN|BLUTV|GAIN|MUBI|AMAZON|APPLE|HBO|TOD|TABII)\s*[:|\-•┃\]>]+\s*)+/i,
+    /^(?:(?:TR|EN|DE|FR|IT|ES|KR|JP|PH|TL|US|UK|VIP|VOD|FILM|FİLM|SINEMA|SİNEMA|DIZI|DİZİ|YERLI|YERLİ|YABANCI|YABANCİ|YERLI\s*FILM|YERLİ\s*FİLM|YABANCI\s*FILM|YABANCI\s*FİLM|NETFLIX|DISNEY\+?|EXXEN|BLUTV|GAIN|MUBI|AMAZON|PRIME|APPLE|HBO|MAX|TOD|TABII|VIVAMAX|VMX)\s*[:|\-–•┃\]>]+\s*)+/i,
     '',
   );
   s = s.replace(
-    /\[(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^\]]*\]/gi,
+    /\[[^\]]*(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|TURKCE|TÜRKÇE|DUAL|MULTI|ALTYAZ|DUBLAJ|ORIJINAL|ORİJİNAL|UNCUT|UNRATED|SANSURSUZ|SANSÜRSÜZ|EXTENDED|18\+|\+18|XXX|VIP)[^\]]*\]/gi,
     ' ',
   );
   s = s.replace(
-    /\((?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^)]*\)/gi,
+    /\([^)]*(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|TURKCE|TÜRKÇE|DUAL|MULTI|ALTYAZ|DUBLAJ|ORIJINAL|ORİJİNAL|UNCUT|UNRATED|SANSURSUZ|SANSÜRSÜZ|EXTENDED|18\+|\+18|XXX|VIP)[^)]*\)/gi,
     ' ',
   );
   if (year) {
     s = s.replace(new RegExp(`[\\[(]?\\b${year}\\b[\\])]?`, 'g'), ' ');
   }
   s = s.replace(
-    /\b(?:4K|UHD|2160p|1080p|FHD|720p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI)\b/gi,
+    /\b(?:4K|UHD|2160p|1080p|FHD|720p|480p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|HDRip|DVDRip|DUAL|MULTI|TURKCE\s*ALTYAZILI|TÜRKÇE\s*ALTYAZILI|TURKCE\s*ALTYAZI|TÜRKÇE\s*ALTYAZI|TR\s*ALTYAZILI|TR\s*ALTYAZI|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*DUBLAJ|ALTYAZILI|DUBLAJ|ALTYAZI|SANSURSUZ|SANSÜRSÜZ|UNCUT|UNRATED|EXTENDED\s*CUT|DIRECTOR'?S\s*CUT)\b/gi,
     ' ',
   );
-  s = s.replace(/[\s|•]+$/g, '').replace(/\s+/g, ' ').trim();
+  // Sondaki yetim "- Turkce", "- Orijinal", "- Yabanci Film" kuyruklarini tire bolunmesinden ONCE temizle!
+  s = s.replace(
+    /\s*[-–/|:]\s*(?:TURKCE|TÜRKÇE|TR|ORIJINAL|ORİJİNAL|ORIGINAL|YABANCI\s*FILM|YABANCI\s*FİLM|YERLI\s*FILM|YERLİ\s*FİLM|SINEMA|SİNEMA)\s*$/gi,
+    '',
+  );
+  s = s.replace(/^[\s|•\-–:]+|[\s|•\-–:]+$/g, '').replace(/\s+/g, ' ').trim();
 
   const cleanTitle = s || String(rawName || '').trim();
   const rawAliases: string[] = [cleanTitle];
 
-  if (/\s+[-–/]\s+/.test(cleanTitle)) {
+  // Sadece gercek cift dilli ayraclar (" / ", " | ") veya yan parca genel/part kelimesi degilse (" - ") bol:
+  if (/\s+[/|┃]\s+/.test(cleanTitle) || /\s+[-–]\s+/.test(cleanTitle)) {
     const parts = cleanTitle
-      .split(/\s+[-–/]\s+/)
+      .split(/\s+[-–/|┃]\s+/)
       .map((p) => p.trim())
-      .filter((p) => p.length >= 2);
+      .filter((p) => p.length >= 3);
     if (parts.length === 2) {
-      rawAliases.push(parts[0], parts[1]);
+      for (const p of parts) {
+        const pNorm = foldVodTitleAscii(p).replace(/[^a-z0-9]+/g, '');
+        if (
+          pNorm.length >= 3 &&
+          !FORBIDDEN_GENERIC_VOD_ALIAS_NORMS.has(pNorm) &&
+          !/^(?:part|vol|volume|chapter|bolum|sezon|episode|ep)(?:\d+|one|two|three|four|i|ii|iii|iv)$/i.test(
+            pNorm,
+          )
+        ) {
+          rawAliases.push(p);
+        }
+      }
     }
   }
 
+  const fullNorm = foldVodTitleAscii(cleanTitle).replace(/[^a-z0-9]+/g, '');
   const normSet = new Set<string>();
-  for (const cand of rawAliases) {
+  if (fullNorm.length >= 2) {
+    normSet.add(fullNorm);
+  }
+  for (const cand of rawAliases.slice(1)) {
     const folded = foldVodTitleAscii(cand).replace(/[^a-z0-9]+/g, '');
-    if (folded.length >= 2) {
+    if (folded.length >= 3 && !FORBIDDEN_GENERIC_VOD_ALIAS_NORMS.has(folded)) {
       normSet.add(folded);
     }
   }
@@ -533,11 +658,38 @@ const nightMemoryRecordsById = new Map<string, StoredVodNightMemoryRecord>();
 const nightMemoryIndexByToken = new Map<string, StoredVodNightMemoryRecord>();
 
 function indexSingleNightRecordInRam(rec: StoredVodNightMemoryRecord): void {
-  nightMemoryRecordsById.set(rec.id, rec);
   const k = rec.kind;
+  const isPositive = rec.tier !== 'clean';
+
+  // KATI MONOTONIK KILIT: Daha once pozitif (🔥/💋/🔞) etiket almis HICBIR kayit 'clean' ile EZILEMEZ / SOKULEMEZ!
+  const prevById = nightMemoryRecordsById.get(rec.id);
+  if (prevById && prevById.tier !== 'clean' && !isPositive) {
+    return;
+  }
+  nightMemoryRecordsById.set(rec.id, rec);
 
   if (rec.tmdbId && /^\d+$/.test(rec.tmdbId) && rec.tmdbId !== '0') {
-    nightMemoryIndexByToken.set(`${k}:tmdb:${rec.tmdbId}`, rec);
+    const tmdbKey = `${k}:tmdb:${rec.tmdbId}`;
+    const prevTmdb = nightMemoryIndexByToken.get(tmdbKey);
+    if (!prevTmdb || isPositive || prevTmdb.tier === 'clean') {
+      nightMemoryIndexByToken.set(tmdbKey, rec);
+    }
+  }
+
+  // 'clean' kayitlari YALNIZCA kendi tam ana baslik+yil anahtarina yaz (parcali alt basliklara veya yilsiz bare anahtara dagitma ki baska filmi veya homonimi ASLA silmesin!)
+  if (!isPositive) {
+    const primaryExt = extractVodTitleAliasesAndYear(rec.title, rec.year);
+    const primaryNorm = primaryExt.normAliases[0] || (rec.aliasNorms && rec.aliasNorms[0]) || '';
+    if (primaryNorm && primaryNorm.length >= 2 && !FORBIDDEN_GENERIC_VOD_ALIAS_NORMS.has(primaryNorm)) {
+      if (rec.year) {
+        const nyKey = `${k}:ny:${primaryNorm}:${rec.year}`;
+        const prevNy = nightMemoryIndexByToken.get(nyKey);
+        if (!prevNy || prevNy.tier === 'clean') {
+          nightMemoryIndexByToken.set(nyKey, rec);
+        }
+      }
+    }
+    return;
   }
 
   const allTitleVariants = [rec.title, rec.originalTitle || ''].filter(Boolean);
@@ -548,15 +700,11 @@ function indexSingleNightRecordInRam(rec: StoredVodNightMemoryRecord): void {
   }
 
   for (const n of norms) {
-    if (n.length < 2) continue;
+    if (n.length < 2 || FORBIDDEN_GENERIC_VOD_ALIAS_NORMS.has(n)) continue;
     if (rec.year) {
       nightMemoryIndexByToken.set(`${k}:ny:${n}:${rec.year}`, rec);
     }
-    const bareKey = `${k}:n:${n}`;
-    const existingBare = nightMemoryIndexByToken.get(bareKey);
-    if (!existingBare || rec.tier !== 'clean' || existingBare.tier === 'clean') {
-      nightMemoryIndexByToken.set(bareKey, rec);
-    }
+    nightMemoryIndexByToken.set(`${k}:n:${n}`, rec);
   }
 }
 
@@ -837,8 +985,13 @@ export async function fetchVodNightBadgesBatchClient(
       const rawVal = rawMap[c.lookupKey] ?? null;
 
       if (!rawVal) {
-        secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
-        out[c.lookupKey] = null;
+        const existingPos = secretVodRuntimeCache.nightBadgesByKey.get(c.lookupKey);
+        if (!existingPos) {
+          secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
+          out[c.lookupKey] = null;
+        } else {
+          out[c.lookupKey] = existingPos;
+        }
         continue;
       }
 
@@ -877,8 +1030,21 @@ export async function fetchVodNightBadgesBatchClient(
       learnedAny = true;
 
       if (rawVal.tier === 'clean') {
-        secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
-        out[c.lookupKey] = null;
+        const existingPos =
+          secretVodRuntimeCache.nightBadgesByKey.get(c.lookupKey) ??
+          lookupVodNightMemoryStatus({
+            kind: c.kind,
+            name: c.title,
+            year: c.year,
+            tmdbId: c.tmdbId,
+          });
+        if (!existingPos) {
+          secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
+          out[c.lookupKey] = null;
+        } else {
+          secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, existingPos);
+          out[c.lookupKey] = existingPos;
+        }
       } else {
         learnedPositiveCount += 1;
         const info: VodNightBadgeInfo = {

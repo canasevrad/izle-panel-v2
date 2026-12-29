@@ -3531,20 +3531,20 @@ export function IptvHubSection({
                 : {}),
               isVod: cand.kind === 'vod',
               poster: cand.poster || undefined,
-              ...(cand.kind === 'vod'
-                ? {
-                    vodCrossServerSearch: {
-                      rawTitle: cand.name,
+              vodCrossServerSearch: {
+                rawTitle: cand.name,
+                ...(cand.kind === 'vod'
+                  ? {
                       year: cand.year || candAliases?.year,
                       tmdbId: cand.tmdbId || candAliases?.tmdbId,
                       knownAliases: [
                         candAliases?.titleTr || '',
                         candAliases?.originalTitle || '',
                       ].filter(Boolean),
-                      primaryServerId: cand.serverId || owningServer?.id,
-                    },
-                  }
-                : {}),
+                    }
+                  : {}),
+                primaryServerId: cand.serverId || owningServer?.id,
+              },
             };
           })
           .filter((entry) => entry.urls.length > 0);
@@ -3581,20 +3581,20 @@ export function IptvHubSection({
           : {}),
         isVod: item.kind === 'vod',
         poster: item.poster || undefined,
-        ...(item.kind === 'vod'
-          ? {
-              vodCrossServerSearch: {
-                rawTitle: item.name,
+        vodCrossServerSearch: {
+          rawTitle: item.name,
+          ...(item.kind === 'vod'
+            ? {
                 year: item.year || itemKnownAliases?.year,
                 tmdbId: item.tmdbId || itemKnownAliases?.tmdbId,
                 knownAliases: [
                   itemKnownAliases?.titleTr || '',
                   itemKnownAliases?.originalTitle || '',
                 ].filter(Boolean),
-                primaryServerId: item.serverId || owningServer?.id,
-              },
-            }
-          : {}),
+              }
+            : {}),
+          primaryServerId: item.serverId || owningServer?.id,
+        },
         siblingQueue,
         siblingIndex,
       });

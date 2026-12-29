@@ -1903,8 +1903,8 @@ async function getOrFetchXtreamKindBundle(cleanHost, username, password, kind) {
       : 'get_vod_streams';
 
   const [catsRes, streamsRes] = await Promise.all([
-    fetchXtreamJson(cleanHost, username, password, `action=${catAction}`, 5500),
-    fetchXtreamJson(cleanHost, username, password, `action=${streamAction}`, 8200),
+    fetchXtreamJson(cleanHost, username, password, `action=${catAction}`, 3200),
+    fetchXtreamJson(cleanHost, username, password, `action=${streamAction}`, 6200),
   ]);
 
   const catMap = new Map();
