@@ -16,8 +16,12 @@ import {
 // Yerel anahtar isimleri tamamen masum ve gizlidir ("night-filter"); hicbir yerde acik metin birakmaz!
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
+const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
+const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
+const DEFAULT_FALLBACK_TMDB_API_KEY = '1686a512f225cfc665c2ffbb6009dec8';
 
+export type SecretVaultTab = 'pool_scanner' | 'tmdb_night' | 'saved';
 export type SecretDiscoverFlavor = 'all' | 'erotic_cinema' | 'thriller_affair' | 'explicit_adult';
 
 export type SecretVodContentMeta = {
@@ -159,11 +163,31 @@ export async function verifySecretNightPin(candidatePin: string): Promise<boolea
 }
 
 export function getSavedCustomTmdbApiKey(): string {
-  if (typeof window === 'undefined') return '';
+  if (typeof window === 'undefined') return DEFAULT_FALLBACK_TMDB_API_KEY;
   try {
-    return (localStorage.getItem(SECRET_TMDB_CUSTOM_KEY) || '').trim();
+    const custom = (localStorage.getItem(SECRET_TMDB_CUSTOM_KEY) || '').trim();
+    return custom || DEFAULT_FALLBACK_TMDB_API_KEY;
   } catch {
-    return '';
+    return DEFAULT_FALLBACK_TMDB_API_KEY;
+  }
+}
+
+export function getSecretAutoLockOnTabBlur(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    // Varsayilan KAPALI: Sekme degistirildiginde (orn. mesaj yazarken) Gizli Mod kendiliginden KAPANMAZ!
+    return localStorage.getItem(SECRET_NIGHT_AUTOLOCK_BLUR_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function setSecretAutoLockOnTabBlur(enabled: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(SECRET_NIGHT_AUTOLOCK_BLUR_KEY, enabled ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
   }
 }
 
@@ -229,6 +253,122 @@ export function toggleSecretSavedVod(
     : [{ ...entry, addedAt: Date.now() }, ...current].slice(0, 250);
   saveSecretSavedVods(next);
   return next;
+}
+
+// Sunucu +18 VOD Tarama Onbellegi (Base64 ile sifrelenmis olarak saklanir; her acilista sifirdan sunucu taramayi onler!)
+export type CachedSecretVodPoolSnapshot = {
+  items: SecretServerVodCandidate[];
+  matchedServerCount: number;
+  scannedAt: number;
+};
+
+export function loadCachedSecretVodPool(): CachedSecretVodPoolSnapshot | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const encoded = localStorage.getItem(SECRET_NIGHT_SCAN_CACHE_KEY);
+    if (!encoded) return null;
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const jsonText = new TextDecoder().decode(bytes);
+    const parsed = JSON.parse(jsonText) as Partial<CachedSecretVodPoolSnapshot>;
+    if (!parsed || !Array.isArray(parsed.items) || parsed.items.length === 0) {
+      return null;
+    }
+    return {
+      items: parsed.items,
+      matchedServerCount:
+        typeof parsed.matchedServerCount === 'number' ? parsed.matchedServerCount : 1,
+      scannedAt: typeof parsed.scannedAt === 'number' ? parsed.scannedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedSecretVodPool(
+  items: SecretServerVodCandidate[],
+  matchedServerCount: number,
+): void {
+  if (typeof window === 'undefined' || items.length === 0) return;
+  try {
+    const payload: CachedSecretVodPoolSnapshot = {
+      items: items.slice(0, 1200),
+      matchedServerCount,
+      scannedAt: Date.now(),
+    };
+    const jsonText = JSON.stringify(payload);
+    const bytes = new TextEncoder().encode(jsonText);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    localStorage.setItem(SECRET_NIGHT_SCAN_CACHE_KEY, btoa(binary));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+// Oturum Ici Bellek Onbellegi:
+// Sayfa ilk acildiginda (veya F5 yapildiginda) varsayilan KAPALI (isUnlocked: false, isModalOpen: false) baslar.
+// Ancak PIN ile bir kez acildiginda, film oynatip geri donerken veya baska sekmeye gecerken KAPANMAZ;
+// kaldiginiz filmi, filtreyi ve listeyi aynen korur!
+export const secretVodRuntimeCache: {
+  isUnlocked: boolean;
+  isModalOpen: boolean;
+  activeTab: SecretVaultTab;
+  poolCandidates: SecretServerVodCandidate[];
+  matchedServerCount: number;
+  scanProgressText: string;
+  selectedServerFilter: string;
+  poolSearchQuery: string;
+  gridRenderLimit: number;
+  spotlightCandidate: SecretServerVodCandidate | null;
+  spotlightMeta: SecretVodContentMeta | null;
+  spotlightHistory: SecretServerVodCandidate[];
+  seenRandomUids: Set<string>;
+  discoverFlavor: SecretDiscoverFlavor;
+  discoverMinRating: number;
+  discoverPage: number;
+  discoverItems: SecretDiscoverMovieItem[];
+  discoverVia: string;
+  selectedDiscoverMovie: SecretDiscoverMovieItem | null;
+  matchedDiscoverStreams: SecretServerVodCandidate[];
+} = {
+  isUnlocked: false,
+  isModalOpen: false,
+  activeTab: 'pool_scanner',
+  poolCandidates: [],
+  matchedServerCount: 0,
+  scanProgressText: '',
+  selectedServerFilter: 'all',
+  poolSearchQuery: '',
+  gridRenderLimit: 36,
+  spotlightCandidate: null,
+  spotlightMeta: null,
+  spotlightHistory: [],
+  seenRandomUids: new Set<string>(),
+  discoverFlavor: 'all',
+  discoverMinRating: 0,
+  discoverPage: 1,
+  discoverItems: [],
+  discoverVia: '',
+  selectedDiscoverMovie: null,
+  matchedDiscoverStreams: [],
+};
+
+export function lockSecretVodRuntimeSession(): void {
+  secretVodRuntimeCache.isUnlocked = false;
+  secretVodRuntimeCache.isModalOpen = false;
+  secretVodRuntimeCache.spotlightCandidate = null;
+  secretVodRuntimeCache.spotlightMeta = null;
+  secretVodRuntimeCache.spotlightHistory = [];
+  secretVodRuntimeCache.discoverItems = [];
+  secretVodRuntimeCache.selectedDiscoverMovie = null;
+  secretVodRuntimeCache.matchedDiscoverStreams = [];
+  secretVodRuntimeCache.seenRandomUids.clear();
 }
 
 // 1. Sunucu Havuzundaki Tum Aktif Xtream / STB Portal / M3U Sunucularindan Gizli (+18 / Adult) VOD Filmleri Tarar:

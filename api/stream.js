@@ -51,7 +51,7 @@ const PROBE_CACHE_TTL_MS = 45 * 1000;
 const PROBE_MAX_TS_BYTES = 420 * 1024;
 const PROBE_TARGET_PTS_SAMPLES = 20;
 const INITIAL_VOD_PROBE_CHUNK_BYTES = 1024 * 1024;
-const STREAM_VOD_RANGE_CHUNK_BYTES = 6 * 1024 * 1024;
+const STREAM_VOD_RANGE_CHUNK_BYTES = 4 * 1024 * 1024;
 const LIVE_TS_GRACEFUL_SLICE_MS = 47 * 1000;
 
 function sleep(ms) {
@@ -2139,12 +2139,20 @@ ${pinnedChildUrl}
           ...(rangeToSend ? { Range: rangeToSend } : {}),
         };
 
-        const r = await fetch(curUrl, {
-          method: fetchMethod,
-          redirect: 'manual',
-          headers: hdrs,
-          signal: controller.signal,
-        });
+        let r;
+        try {
+          r = await fetch(curUrl, {
+            method: fetchMethod,
+            redirect: 'manual',
+            headers: hdrs,
+            signal: controller.signal,
+          });
+        } catch (fetchErr) {
+          if (aborted || controller.signal.aborted) {
+            throw fetchErr;
+          }
+          return { res: null, finalUrl: curUrl, cookie: curCookie };
+        }
 
         curCookie = mergeSetCookiesOnNode(r.headers, curCookie);
 
@@ -2219,22 +2227,23 @@ ${pinnedChildUrl}
       // 1/1 IPTV sunucusu onceki soketi dusurmekte 0.8-1.5 sn gecikirse veya rclone diski uyaniyorsa (403/429/458/502/503/504),
       // <video>'ya hata dondurup yayini bozmak yerine sunucu icinde 2 kez bekleyerek seffaf tekrar dene!
       if (isVodTarget && !aborted) {
-        const retryableStatuses = new Set([403, 404, 429, 458, 500, 502, 503, 504]);
-        for (let vodRetry = 0; vodRetry < 2 && !aborted; vodRetry += 1) {
+        const retryableStatuses = new Set([401, 403, 404, 429, 458, 500, 502, 503, 504]);
+        const retryDelaysMs = [550, 1150, 1950];
+        for (let vodRetry = 0; vodRetry < retryDelaysMs.length && !aborted; vodRetry += 1) {
           const curSt = hopOut.res ? hopOut.res.status : 502;
-          if (!retryableStatuses.has(curSt)) break;
+          if (hopOut.res && !retryableStatuses.has(curSt)) break;
           try {
             await hopOut.res?.body?.cancel();
           } catch {
             // Ignore
           }
-          await sleep(vodRetry === 0 ? 900 : 1750);
+          await sleep(retryDelaysMs[vodRetry]);
           if (aborted) break;
           hopOut = await fetchSegHopByHop(
             targetUrl,
-            vodRetry === 1 ? VLC_USER_AGENT : initialUa,
+            vodRetry >= 1 ? VLC_USER_AGENT : initialUa,
             effectiveRange,
-            refHeaders.cookie || '',
+            hopOut.cookie || refHeaders.cookie || '',
           );
         }
       }

@@ -1305,7 +1305,10 @@ export default async function handler(req, res) {
   const userTmdbKey = String(
     (Array.isArray(req.query?.tmdbKey) ? req.query.tmdbKey[0] : req.query?.tmdbKey) || '',
   ).trim();
-  const effectiveTmdbKey = userTmdbKey || String(process.env.TMDB_API_KEY || '').trim();
+  const effectiveTmdbKey =
+    userTmdbKey ||
+    String(process.env.TMDB_API_KEY || '').trim() ||
+    '1686a512f225cfc665c2ffbb6009dec8';
 
   if (action === 'secret_discover') {
     const flavor = String(

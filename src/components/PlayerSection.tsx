@@ -60,9 +60,13 @@ import {
   getResolutionTierLabel,
   getSourceVariantLabel,
   getStreamInfoOsdMode,
+  getVodSeekStepSeconds,
   readDecodedFrameCount,
+  sanitizeVodSeekStepSeconds,
   setPlayerModeOverride,
   setStreamInfoOsdMode,
+  setVodSeekStepSeconds,
+  VOD_SEEK_PRESET_SECONDS,
   type PlayerModeOverride,
   type StreamInfoOsdMode,
 } from '../utils/streamHelpers';
@@ -290,6 +294,19 @@ export function PlayerSection({
   const onSelectVariantLiveRef = useRef(onSelectVariant);
   onSelectVariantLiveRef.current = onSelectVariant;
 
+  const [vodSeekStepSec, setVodSeekStepSecState] = useState<number>(() =>
+    getVodSeekStepSeconds(),
+  );
+  const [customSeekDraft, setCustomSeekDraft] = useState<string>(() =>
+    String(getVodSeekStepSeconds()),
+  );
+  const [isSeekMenuOpen, setIsSeekMenuOpen] = useState<boolean>(false);
+  const [isFiniteSeekableVod, setIsFiniteSeekableVod] = useState<boolean>(false);
+  const seekMenuRef = useRef<HTMLDivElement | null>(null);
+  const coalescedSeekTimerRef = useRef<number | null>(null);
+  const coalescedSeekTargetRef = useRef<number | null>(null);
+  const coalescedSeekDeltaRef = useRef<number>(0);
+
   const [isSubtitleMenuOpen, setIsSubtitleMenuOpen] = useState(false);
   const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off');
   const [activeSubtitleLabel, setActiveSubtitleLabel] = useState<string>('Turkce');
@@ -382,6 +399,40 @@ export function PlayerSection({
       window.removeEventListener('keydown', handleExtEsc);
     };
   }, [isExternalMenuOpen]);
+
+  useEffect(() => {
+    if (!isSeekMenuOpen) return;
+
+    function handleSeekOutside(event: MouseEvent) {
+      const target = event.target as Node | null;
+      if (seekMenuRef.current && target && !seekMenuRef.current.contains(target)) {
+        setIsSeekMenuOpen(false);
+      }
+    }
+
+    function handleSeekEsc(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setIsSeekMenuOpen(false);
+      }
+    }
+
+    document.addEventListener('mousedown', handleSeekOutside);
+    window.addEventListener('keydown', handleSeekEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleSeekOutside);
+      window.removeEventListener('keydown', handleSeekEsc);
+    };
+  }, [isSeekMenuOpen]);
+
+  useEffect(() => {
+    if (coalescedSeekTimerRef.current !== null) {
+      window.clearTimeout(coalescedSeekTimerRef.current);
+      coalescedSeekTimerRef.current = null;
+    }
+    coalescedSeekTargetRef.current = null;
+    coalescedSeekDeltaRef.current = 0;
+    setIsFiniteSeekableVod(false);
+  }, [activeSource?.id, activeSource?.url, reloadNonce]);
 
   useEffect(() => {
     triedBlackVideoVariantsRef.current = new Set([activeVariantIndexLiveRef.current]);
@@ -1392,6 +1443,224 @@ export function PlayerSection({
     },
     [qualityState.levels, showActionNotice],
   );
+
+  useEffect(() => {
+    if (
+      isMultiView ||
+      !activeSource?.enabled ||
+      effectivePlaybackMode !== 'video' ||
+      !canViewContent
+    ) {
+      setIsFiniteSeekableVod(false);
+      return;
+    }
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncDurationState = () => {
+      const dur = video.duration;
+      const finite = Number.isFinite(dur) && dur > 15 && dur < 86400 * 3 && !liveEdgeState.isLive;
+      setIsFiniteSeekableVod(finite);
+    };
+
+    syncDurationState();
+    video.addEventListener('loadedmetadata', syncDurationState);
+    video.addEventListener('durationchange', syncDurationState);
+    video.addEventListener('canplay', syncDurationState);
+    return () => {
+      video.removeEventListener('loadedmetadata', syncDurationState);
+      video.removeEventListener('durationchange', syncDurationState);
+      video.removeEventListener('canplay', syncDurationState);
+    };
+  }, [
+    activeSource?.enabled,
+    activeSource?.id,
+    activeSource?.url,
+    canViewContent,
+    effectivePlaybackMode,
+    isMultiView,
+    liveEdgeState.isLive,
+    reloadNonce,
+    videoRef,
+  ]);
+
+  const showVodSeekControls =
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    effectivePlaybackMode === 'video' &&
+    !liveEdgeState.isLive &&
+    (isFiniteSeekableVod ||
+      isCinemaWorkspace ||
+      activeSource?.category === 'cinema_vod' ||
+      activeSource?.category === 'film');
+
+  const handleChangeVodSeekStep = useCallback(
+    (nextRaw: number | string) => {
+      const saved = setVodSeekStepSeconds(sanitizeVodSeekStepSeconds(nextRaw));
+      setVodSeekStepSecState(saved);
+      setCustomSeekDraft(String(saved));
+      showActionNotice(`⏱ Atlama suresi ${saved} saniye olarak ayarlandi.`);
+    },
+    [showActionNotice],
+  );
+
+  const performCoalescedVodSeek = useCallback(
+    (deltaSeconds: number): boolean => {
+      const video = videoRef.current;
+      if (!video || effectivePlaybackMode !== 'video' || isExternalHandoffActive) {
+        return false;
+      }
+
+      const dur = video.duration;
+      const hasFiniteDur = Number.isFinite(dur) && dur > 15 && dur < 86400 * 3;
+      if (!hasFiniteDur && liveEdgeState.isLive) {
+        return false;
+      }
+
+      const basePos =
+        coalescedSeekTargetRef.current !== null
+          ? coalescedSeekTargetRef.current
+          : Number.isFinite(video.currentTime)
+          ? video.currentTime
+          : 0;
+
+      const maxPos = hasFiniteDur ? Math.max(0, dur - 1) : basePos + Math.max(0, deltaSeconds);
+      const nextTarget = Math.min(maxPos, Math.max(0, basePos + deltaSeconds));
+      const nextAccumDelta = coalescedSeekDeltaRef.current + deltaSeconds;
+
+      coalescedSeekTargetRef.current = nextTarget;
+      coalescedSeekDeltaRef.current = nextAccumDelta;
+
+      const signPrefix = nextAccumDelta >= 0 ? `+${nextAccumDelta}` : `${nextAccumDelta}`;
+      const iconPrefix = nextAccumDelta >= 0 ? '⏩' : '⏪';
+      showActionNotice(
+        `${iconPrefix} ${signPrefix} sn → ${formatDurationClock(nextTarget)}${
+          hasFiniteDur ? ` / ${formatDurationClock(dur)}` : ''
+        }`,
+      );
+
+      // Eger hedef saniye halihazirda tarayici belleginde (buffered) varsa hic beklemeden 0ms'de sicra!
+      let isTargetAlreadyBuffered = false;
+      try {
+        for (let i = 0; i < video.buffered.length; i += 1) {
+          if (
+            nextTarget >= video.buffered.start(i) &&
+            nextTarget <= video.buffered.end(i) - 0.5
+          ) {
+            isTargetAlreadyBuffered = true;
+            break;
+          }
+        }
+      } catch {
+        isTargetAlreadyBuffered = false;
+      }
+
+      if (coalescedSeekTimerRef.current !== null) {
+        window.clearTimeout(coalescedSeekTimerRef.current);
+        coalescedSeekTimerRef.current = null;
+      }
+
+      const commitTargetNow = () => {
+        coalescedSeekTimerRef.current = null;
+        const finalTarget = coalescedSeekTargetRef.current;
+        coalescedSeekTargetRef.current = null;
+        coalescedSeekDeltaRef.current = 0;
+        if (finalTarget === null || !videoRef.current) return;
+        try {
+          videoRef.current.currentTime = finalTarget;
+        } catch {
+          // Ignore transient seek state error
+        }
+      };
+
+      if (isTargetAlreadyBuffered) {
+        commitTargetNow();
+      } else {
+        // Ard arda 3-4 kez basildiginda 1/1 IPTV sunucusunu 4 ayri Range istegiyle kilitlememek icin
+        // son basistan 260ms sonra TEK BIR temiz HTTP Range istegi gonder!
+        coalescedSeekTimerRef.current = window.setTimeout(commitTargetNow, 260);
+      }
+
+      return true;
+    },
+    [
+      effectivePlaybackMode,
+      isExternalHandoffActive,
+      liveEdgeState.isLive,
+      showActionNotice,
+      videoRef,
+    ],
+  );
+
+  // Capture-Phase Sol/Sag Ok Yakalayici:
+  // Chrome'un yerlesik <video controls> cubugunun 1 dakikalik (%5) otomatik atlamasini engeller,
+  // kullanicinin sectigi saniye (varsayilan 10 sn) kadar tek ve donmayan bir sicrama yapar!
+  useEffect(() => {
+    if (!canViewContent || isMultiView || effectivePlaybackMode !== 'video') return;
+
+    const handleVodArrowCapture = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') return;
+
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
+
+      if (isSettingsOpen || isSubtitleMenuOpen || isExternalMenuOpen || isSeekMenuOpen) {
+        return;
+      }
+
+      if (
+        isTvMode &&
+        !isCinemaWorkspace &&
+        !isIptvWorkspace &&
+        !isOledStageMode &&
+        !isFullscreen &&
+        tvFocusArea !== 'playerControls'
+      ) {
+        return;
+      }
+
+      if (!showVodSeekControls) return;
+
+      const step = event.shiftKey ? vodSeekStepSec * 3 : vodSeekStepSec;
+      const delta = event.key === 'ArrowRight' ? step : -step;
+      if (performCoalescedVodSeek(delta)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    window.addEventListener('keydown', handleVodArrowCapture, true);
+    return () => {
+      window.removeEventListener('keydown', handleVodArrowCapture, true);
+    };
+  }, [
+    canViewContent,
+    effectivePlaybackMode,
+    isCinemaWorkspace,
+    isExternalMenuOpen,
+    isFullscreen,
+    isIptvWorkspace,
+    isMultiView,
+    isOledStageMode,
+    isSeekMenuOpen,
+    isSettingsOpen,
+    isSubtitleMenuOpen,
+    isTvMode,
+    performCoalescedVodSeek,
+    showVodSeekControls,
+    tvFocusArea,
+    vodSeekStepSec,
+  ]);
 
   useEffect(() => {
     if (!canViewContent) return;
@@ -2513,6 +2782,100 @@ export function PlayerSection({
               );
             })}
 
+            {showVodSeekControls && (
+              <div ref={seekMenuRef} className="relative inline-flex items-center">
+                <button
+                  type="button"
+                  onClick={() => performCoalescedVodSeek(-vodSeekStepSec)}
+                  className="rounded-l-lg border border-zinc-700/90 bg-zinc-900/80 px-2 py-1.5 text-xs font-bold text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/15"
+                  title={`${vodSeekStepSec} saniye geri sar (Kisayol: Sol Ok)`}
+                >
+                  ⏪ -{vodSeekStepSec}s
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsSeekMenuOpen((prev) => !prev)}
+                  className="border-y border-r border-zinc-700/90 bg-black/80 px-2 py-1.5 text-[11px] font-semibold text-zinc-200 transition hover:border-cyan-400 hover:text-white"
+                  title="Ileri / geri atlama suresini degistir (Varsayilan: 10 sn)"
+                >
+                  ⏱ {vodSeekStepSec} sn ▾
+                </button>
+                <button
+                  type="button"
+                  onClick={() => performCoalescedVodSeek(vodSeekStepSec)}
+                  className="rounded-r-lg border border-l-0 border-zinc-700/90 bg-zinc-900/80 px-2 py-1.5 text-xs font-bold text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/15"
+                  title={`${vodSeekStepSec} saniye ileri sar (Kisayol: Sag Ok • Shift+Ok: 3x)`}
+                >
+                  +{vodSeekStepSec}s ⏩
+                </button>
+
+                {isSeekMenuOpen && (
+                  <div className="absolute right-0 top-full z-50 mt-2 w-64 space-y-2.5 rounded-xl border border-zinc-700/95 bg-zinc-950/95 p-3 text-xs text-zinc-200 shadow-2xl">
+                    <div className="flex items-center justify-between border-b border-zinc-800 pb-1.5">
+                      <span className="font-bold text-cyan-200">⏱ Atlama Suresi (Sol/Sag Ok)</span>
+                      <button
+                        type="button"
+                        onClick={() => setIsSeekMenuOpen(false)}
+                        className="rounded px-1.5 py-0.5 text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                      >
+                        ✕
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-5 gap-1">
+                      {VOD_SEEK_PRESET_SECONDS.map((preset) => (
+                        <button
+                          key={`seek-p-${preset}`}
+                          type="button"
+                          onClick={() => {
+                            handleChangeVodSeekStep(preset);
+                            setIsSeekMenuOpen(false);
+                          }}
+                          className={`rounded-lg border py-1.5 text-[11px] font-bold transition ${
+                            vodSeekStepSec === preset
+                              ? 'border-cyan-400 bg-cyan-500/25 text-cyan-100'
+                              : 'border-zinc-800 bg-black text-zinc-400 hover:border-zinc-600 hover:text-white'
+                          }`}
+                        >
+                          {preset}s
+                        </button>
+                      ))}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        handleChangeVodSeekStep(customSeekDraft);
+                        setIsSeekMenuOpen(false);
+                      }}
+                      className="flex items-center gap-1.5 pt-0.5"
+                    >
+                      <input
+                        type="number"
+                        min={3}
+                        max={300}
+                        value={customSeekDraft}
+                        onChange={(e) => setCustomSeekDraft(e.target.value)}
+                        placeholder="Ozel sn (3-300)"
+                        className="w-full rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        type="submit"
+                        className="shrink-0 rounded-lg bg-cyan-400 px-2.5 py-1.5 font-extrabold text-zinc-950 hover:bg-cyan-300"
+                      >
+                        Uygula
+                      </button>
+                    </form>
+
+                    <p className="text-[10.5px] leading-snug text-zinc-400">
+                      Hizli ust uste basislar tek istekte birlestirilir; 1/1 sunucularda donma
+                      yapmaz.
+                    </p>
+                  </div>
+                )}
+              </div>
+            )}
+
             {canCastToTv && !isMultiView && !isTvMode && activeSource?.enabled && (
               <button
                 type="button"
@@ -3220,6 +3583,27 @@ export function PlayerSection({
                 isOledStageMode && !isFullscreen && !shouldHideStageChrome ? 'top-14' : 'top-3.5'
               }`}
             >
+              {showVodSeekControls && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => performCoalescedVodSeek(-vodSeekStepSec)}
+                    className="rounded px-2 py-1 text-[11px] font-bold text-cyan-200 transition hover:bg-white/10"
+                    title={`${vodSeekStepSec} sn geri (Sol Ok)`}
+                  >
+                    ⏪ -{vodSeekStepSec}s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => performCoalescedVodSeek(vodSeekStepSec)}
+                    className="rounded px-2 py-1 text-[11px] font-bold text-cyan-200 transition hover:bg-white/10"
+                    title={`${vodSeekStepSec} sn ileri (Sag Ok)`}
+                  >
+                    +{vodSeekStepSec}s ⏩
+                  </button>
+                </>
+              )}
+
               <button
                 type="button"
                 onClick={handleToggleSatelliteInfoBanner}

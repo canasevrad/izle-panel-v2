@@ -1,3 +1,4 @@
+import { getVodSeekStepSeconds } from '../utils/streamHelpers';
 import { Dispatch, RefObject, SetStateAction, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   CategoryFilter,
@@ -584,7 +585,7 @@ export function useTvNavigation({
           Number.isFinite(video.duration) &&
           video.duration > 0 &&
           video.duration < 86400 * 3;
-        const stepSec = isVod ? 15 : 5;
+        const stepSec = isVod ? getVodSeekStepSeconds() : 5;
         if ((tvFocusArea === 'playerControls' || isDetachedTheaterActive) && seekVideoBySeconds(stepSec)) {
           showTemporaryOsd(`⏩ +${stepSec} sn`, 1100);
           return;
@@ -600,7 +601,7 @@ export function useTvNavigation({
           Number.isFinite(video.duration) &&
           video.duration > 0 &&
           video.duration < 86400 * 3;
-        const stepSec = isVod ? 15 : 5;
+        const stepSec = isVod ? getVodSeekStepSeconds() : 5;
         if ((tvFocusArea === 'playerControls' || isDetachedTheaterActive) && seekVideoBySeconds(-stepSec)) {
           showTemporaryOsd(`⏪ -${stepSec} sn`, 1100);
           return;

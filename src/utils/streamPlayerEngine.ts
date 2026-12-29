@@ -355,6 +355,9 @@ export function attachStreamToVideo(
   let zeroVideoPlayingAccumMs = 0;
   let triedHlsAvcLevelFallback = false;
   let notifiedBlackVideoOnce = false;
+  let savedVodResumeTimeSec = 0;
+  let pendingNativeSeekRestoreSec: number | null = null;
+  let midVodRecoveryCount = 0;
 
   const emitLiveStateIfChanged = (next: LiveEdgeStateSnapshot, force = false) => {
     if (disposed) return;
@@ -636,15 +639,36 @@ export function attachStreamToVideo(
     };
   };
 
+  const tryRestorePendingVodPosition = () => {
+    if (pendingNativeSeekRestoreSec === null || pendingNativeSeekRestoreSec <= 1) {
+      return;
+    }
+    const dur = video.duration;
+    if (!Number.isFinite(dur) || dur <= 5 || dur >= 86400 * 3) {
+      return;
+    }
+    const safeTarget = Math.min(pendingNativeSeekRestoreSec, Math.max(0, dur - 2));
+    pendingNativeSeekRestoreSec = null;
+    programmaticSeekUntilMs = Date.now() + 1800;
+    try {
+      video.currentTime = safeTarget;
+      savedVodResumeTimeSec = safeTarget;
+    } catch {
+      // Ignore temporary seek range error
+    }
+  };
+
   const markMediaLoaded = () => {
     hasMediaLoaded = true;
     fallbackPending = false;
     clearFallbackTimer();
+    tryRestorePendingVodPosition();
   };
 
   const handleCanPlayDuringRecovery = () => {
     hasPlayableData = true;
     markMediaLoaded();
+    tryRestorePendingVodPosition();
     if (!recovering || disposed) return;
 
     video.volume = desiredVolume;
@@ -691,6 +715,15 @@ export function attachStreamToVideo(
 
   const handleSeeking = () => {
     if (disposed || recovering || !hasMediaLoaded) return;
+    if (
+      Number.isFinite(video.duration) &&
+      video.duration > 10 &&
+      video.duration < 86400 * 3 &&
+      Number.isFinite(video.currentTime) &&
+      video.currentTime >= 0
+    ) {
+      savedVodResumeTimeSec = video.currentTime;
+    }
     if (Date.now() <= programmaticSeekUntilMs) return;
 
     // Kullanici bilerek geri sardiysa (orn: gol tekrarini izlemek icin), otomatik hizlandirmayi
@@ -713,18 +746,93 @@ export function attachStreamToVideo(
   let isGracefulTsSliceReconnect = false;
   let frozenHlsPlaylistDetected = false;
 
+  const isFiniteNativeVodActive = (): boolean => {
+    const activeKind = engineOrder[currentStepIndex];
+    if (activeKind !== 'native') return false;
+    if (Number.isFinite(video.duration) && video.duration > 10 && video.duration < 86400 * 3) {
+      return true;
+    }
+    return isStaticDirectMediaUrl(activeStreamUrl);
+  };
+
   const canNativeVodRetryOrFailover = (): boolean => {
     const activeKind = engineOrder[currentStepIndex];
-    // MKV basligi (ilk 64 KB) okundugunda loadedmetadata erken tetiklenebilir ama asil canplay gelmeden
-    // ikinci Range istegi duserse otomatik olarak 3 kez (Yayin Yenile'ye basmaya gerek kalmadan) tekrar dene!
-    if (activeKind !== 'native' || hasPlayableData) return false;
-    return reconnectAttempt < 3;
+    if (activeKind !== 'native') return false;
+    if (!hasPlayableData) return reconnectAttempt < 3;
+    return isFiniteNativeVodActive() && midVodRecoveryCount < 4;
+  };
+
+  const recoverMidVodAtPosition = (reason: string) => {
+    if (disposed || recovering || reconnectDelayTimerId !== null) return;
+    if (midVodRecoveryCount >= 4) return;
+
+    const currentPos =
+      Number.isFinite(video.currentTime) && video.currentTime > 0 ? video.currentTime : 0;
+    const resumeTarget = Math.max(savedVodResumeTimeSec, currentPos);
+
+    midVodRecoveryCount += 1;
+    recovering = true;
+    stalledMs = 0;
+    healthyPlayMs = 0;
+
+    desiredMuted = video.muted;
+    if (Number.isFinite(video.volume)) {
+      desiredVolume = video.volume;
+    }
+
+    clearReconnectTimers();
+    cleanupEngines();
+    // 1/1 Xtream sunucu koltugunu milisaniyesinde bosaltmak icin asili kalan soketi hemen dusur:
+    resetVideoElement(video);
+
+    callbacks.onReconnecting?.(midVodRecoveryCount, 4, reason);
+
+    reconnectDelayTimerId = window.setTimeout(() => {
+      reconnectDelayTimerId = null;
+      if (disposed) return;
+
+      // Eger Worker /direct.mp4 uzerinde atlama (Range) takildiysa 4MB pencereli /api/stream?mode=seg tuneline gec!
+      if (!triedVercelTunnelFailover && !activeStreamUrl.includes('/api/stream?')) {
+        triedVercelTunnelFailover = true;
+        triedWorkerProxyFailover = true;
+        const tunneledVod = preparePlayableStreamUrl(activeStreamUrl, 'force-vercel');
+        activeStreamUrl = withFreshStreamAttemptParams(tunneledVod.finalUrl);
+        huhuResolvedVia = tunneledVod.via;
+      } else {
+        activeStreamUrl = withFreshStreamAttemptParams(activeStreamUrl);
+      }
+
+      pendingNativeSeekRestoreSec = resumeTarget > 1 ? resumeTarget : null;
+
+      reconnectAttemptTimerId = window.setTimeout(() => {
+        reconnectAttemptTimerId = null;
+        if (disposed || !recovering) return;
+        recovering = false;
+        if (midVodRecoveryCount < 4) {
+          recoverMidVodAtPosition('VOD oturumu yeniden baslatiliyor');
+        } else {
+          callbacks.onFatalError(
+            'VOD ileri/geri sarma sirasinda sunucu yaniti kesildi. Yayini Yenile (R) veya VLC ile deneyin.',
+          );
+        }
+      }, RECONNECT_ATTEMPT_TIMEOUT_MS);
+
+      startEngine('native', {
+        isReconnect: true,
+        savedMuted: desiredMuted,
+        savedVolume: desiredVolume,
+      });
+    }, 1050);
   };
 
   const handleNativeVideoError = () => {
     if (disposed) return;
     const activeKind = engineOrder[currentStepIndex];
     if (activeKind !== 'native') return;
+    if (hasPlayableData && isFiniteNativeVodActive()) {
+      recoverMidVodAtPosition('VOD atlama baglantisi tazeleniyor');
+      return;
+    }
     if (canNativeVodRetryOrFailover()) {
       const msg = !activeStreamUrl.includes('/api/stream?')
         ? 'VOD HTTPS tuneline baglaniyor'
@@ -1307,10 +1415,26 @@ export function attachStreamToVideo(
       return;
     }
 
-    if (video.paused || video.ended || video.seeking) {
+    if (video.paused || video.ended) {
       stalledMs = 0;
       lastObservedTime = video.currentTime;
       lastZeroVideoSampleTime = video.currentTime;
+      return;
+    }
+
+    // Native VOD atlama (seeking) sirasinda 1/1 sunucu soketi asili kalirsa 7.5 sn sonra otomatik kurtar!
+    if (video.seeking) {
+      lastZeroVideoSampleTime = video.currentTime;
+      if (activeKind === 'native' && hasPlayableData && isFiniteNativeVodActive()) {
+        stalledMs += WATCHDOG_INTERVAL_MS;
+        if (stalledMs >= 7500) {
+          stalledMs = 0;
+          recoverMidVodAtPosition('VOD atlama soketi takildi, kaldigi saniyeden surduruluyor');
+        }
+      } else {
+        stalledMs = 0;
+        lastObservedTime = video.currentTime;
+      }
       return;
     }
 
@@ -1380,7 +1504,35 @@ export function attachStreamToVideo(
     }
     lastZeroVideoSampleTime = currentTime;
 
-    if (activeKind === 'native') return;
+    if (activeKind === 'native') {
+      if (isFiniteNativeVodActive() && currentTime > 1) {
+        savedVodResumeTimeSec = currentTime;
+      }
+      if (
+        hasPlayableData &&
+        isFiniteNativeVodActive() &&
+        lastObservedTime >= 0 &&
+        Math.abs(currentTime - lastObservedTime) < 0.04
+      ) {
+        stalledMs += WATCHDOG_INTERVAL_MS;
+        healthyPlayMs = 0;
+        if (stalledMs >= STALL_THRESHOLD_MS) {
+          stalledMs = 0;
+          recoverMidVodAtPosition('VOD akisi takildi, kaldigi saniyeden devam ettiriliyor');
+        }
+        return;
+      }
+      lastObservedTime = currentTime;
+      stalledMs = 0;
+      if (midVodRecoveryCount > 0) {
+        healthyPlayMs += WATCHDOG_INTERVAL_MS;
+        if (healthyPlayMs >= HEALTHY_RESET_MS) {
+          midVodRecoveryCount = 0;
+          healthyPlayMs = 0;
+        }
+      }
+      return;
+    }
     if (lastObservedTime >= 0 && Math.abs(currentTime - lastObservedTime) < 0.04) {
       stalledMs += WATCHDOG_INTERVAL_MS;
       healthyPlayMs = 0;
@@ -1398,11 +1550,12 @@ export function attachStreamToVideo(
     lastObservedTime = currentTime;
     stalledMs = 0;
 
-    if (reconnectAttempt > 0 || mediaErrorRecoveryCount > 0) {
+    if (reconnectAttempt > 0 || mediaErrorRecoveryCount > 0 || midVodRecoveryCount > 0) {
       healthyPlayMs += WATCHDOG_INTERVAL_MS;
       if (healthyPlayMs >= HEALTHY_RESET_MS) {
         reconnectAttempt = 0;
         mediaErrorRecoveryCount = 0;
+        midVodRecoveryCount = 0;
         healthyPlayMs = 0;
       }
     }

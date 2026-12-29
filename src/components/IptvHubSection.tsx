@@ -94,6 +94,8 @@ import {
 import {
   isExplicitAdultCatalogItem,
   isExplicitAdultFolderName,
+  lockSecretVodRuntimeSession,
+  secretVodRuntimeCache,
 } from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
 import { SecretVodVaultModal } from './SecretVodVaultModal';
@@ -354,9 +356,33 @@ export function IptvHubSection({
     Boolean(snap.session.prioritizeFavItems),
   );
   const [onlyShowFavItems, setOnlyShowFavItems] = useState<boolean>(false);
-  // Gizli Gece Modu: Her zaman KAPALI ve KILITLI baslar; kilit durumu localStorage'a yazilmaz!
-  const [isSecretModalOpen, setIsSecretModalOpen] = useState<boolean>(false);
-  const [isSecretSessionUnlocked, setIsSecretSessionUnlocked] = useState<boolean>(false);
+  // Gizli Gece Modu: Sayfa ilk acildiginda (F5) KAPALI baslar; PIN ile acildiktan sonra
+  // film izleyip geri donuldugunde veya sekme degistirildiginde KAPANMAZ!
+  const [isSecretModalOpen, setIsSecretModalOpenState] = useState<boolean>(
+    () => secretVodRuntimeCache.isModalOpen,
+  );
+  const [isSecretSessionUnlocked, setIsSecretSessionUnlockedState] = useState<boolean>(
+    () => secretVodRuntimeCache.isUnlocked,
+  );
+
+  const setIsSecretModalOpen = useCallback((updater: boolean | ((prev: boolean) => boolean)) => {
+    setIsSecretModalOpenState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      secretVodRuntimeCache.isModalOpen = next;
+      return next;
+    });
+  }, []);
+
+  const setIsSecretSessionUnlocked = useCallback((next: boolean) => {
+    secretVodRuntimeCache.isUnlocked = next;
+    setIsSecretSessionUnlockedState(next);
+  }, []);
+
+  const handleLockSecretSessionCompletely = useCallback(() => {
+    lockSecretVodRuntimeSession();
+    setIsSecretSessionUnlockedState(false);
+    setIsSecretModalOpenState(false);
+  }, []);
   const isBackgroundRebindingFavsRef = useRef<boolean>(false);
   const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
   const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
@@ -550,18 +576,12 @@ export function IptvHubSection({
     const handleSecretShortcut = (event: KeyboardEvent) => {
       if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'l') {
         event.preventDefault();
-        setIsSecretModalOpen((prev) => {
-          if (prev) {
-            setIsSecretSessionUnlocked(false);
-            return false;
-          }
-          return true;
-        });
+        setIsSecretModalOpen((prev) => !prev);
       }
     };
     window.addEventListener('keydown', handleSecretShortcut);
     return () => window.removeEventListener('keydown', handleSecretShortcut);
-  }, []);
+  }, [setIsSecretModalOpen]);
 
   useEffect(() => {
     return () => {
@@ -3304,19 +3324,35 @@ export function IptvHubSection({
               📺 TV Modu: {isTvMode ? 'Acik' : 'Kapali'}
             </button>
 
-            <button
-              type="button"
-              onClick={() => setIsSecretModalOpen(true)}
-              className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
-                isSecretSessionUnlocked
-                  ? 'border-rose-400/75 bg-rose-500/20 text-rose-100'
-                  : 'border-zinc-800/80 bg-black text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
-              }`}
-              title="Gece Filtresi (Kisayol: Ctrl+Shift+L)"
-              aria-label="Gece Filtresi"
-            >
-              {isSecretSessionUnlocked ? '🌙 Gizli Acik' : '🌙'}
-            </button>
+            <div className="inline-flex items-center">
+              <button
+                type="button"
+                onClick={() => setIsSecretModalOpen(true)}
+                className={`border px-2.5 py-1.5 text-xs font-semibold transition ${
+                  isSecretSessionUnlocked
+                    ? 'rounded-l-xl border-rose-400/75 bg-rose-500/20 text-rose-100 hover:bg-rose-500/30'
+                    : 'rounded-xl border-zinc-800/80 bg-black text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
+                }`}
+                title={
+                  isSecretSessionUnlocked
+                    ? 'Gizli Gece Vitrini Acik (Tiklayinca PIN sormadan kaldiginiz yerden acar)'
+                    : 'Gece Filtresi (Kisayol: Ctrl+Shift+L)'
+                }
+                aria-label="Gece Filtresi"
+              >
+                {isSecretSessionUnlocked ? '🌙 Gizli Acik' : '🌙'}
+              </button>
+              {isSecretSessionUnlocked && (
+                <button
+                  type="button"
+                  onClick={handleLockSecretSessionCompletely}
+                  className="rounded-r-xl border border-l-0 border-rose-400/75 bg-rose-950/60 px-2 py-1.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500 hover:text-white"
+                  title="Gizli Modu Hemen Kilitle & +18 Klasorleri Gizle"
+                >
+                  🔒
+                </button>
+              )}
+            </div>
 
             {storageMode === 'cloud' && (
               <span
@@ -5418,10 +5454,8 @@ export function IptvHubSection({
         servers={servers}
         canCastToTv={canCastToTv}
         onUnlockSuccess={() => setIsSecretSessionUnlocked(true)}
-        onLockAndClose={() => {
-          setIsSecretSessionUnlocked(false);
-          setIsSecretModalOpen(false);
-        }}
+        onCloseKeepUnlocked={() => setIsSecretModalOpen(false)}
+        onLockAndClose={handleLockSecretSessionCompletely}
         onPlaySecretStream={({ title, urls, poster }) => {
           onLaunchIptvPlayback({
             title,

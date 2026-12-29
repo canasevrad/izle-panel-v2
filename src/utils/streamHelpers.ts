@@ -741,3 +741,35 @@ export function buildReorderedList<T extends { id: string }>(
   next.splice(toIndex, 0, moved);
   return next;
 }
+
+const VOD_SEEK_STEP_STORAGE_KEY = 'stream-hub-vod-seek-step-sec-v1';
+export const VOD_SEEK_PRESET_SECONDS = [5, 10, 15, 30, 60] as const;
+
+export function sanitizeVodSeekStepSeconds(raw: unknown): number {
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  if (!Number.isFinite(num)) return 10;
+  return Math.min(300, Math.max(3, Math.round(num)));
+}
+
+export function getVodSeekStepSeconds(): number {
+  if (typeof window === 'undefined') return 10;
+  try {
+    const saved = localStorage.getItem(VOD_SEEK_STEP_STORAGE_KEY);
+    if (!saved) return 10;
+    return sanitizeVodSeekStepSeconds(saved);
+  } catch {
+    return 10;
+  }
+}
+
+export function setVodSeekStepSeconds(seconds: number): number {
+  const clean = sanitizeVodSeekStepSeconds(seconds);
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(VOD_SEEK_STEP_STORAGE_KEY, String(clean));
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return clean;
+}

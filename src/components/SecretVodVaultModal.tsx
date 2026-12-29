@@ -1,4 +1,12 @@
-import { type CSSProperties, FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type CSSProperties,
+  FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import {
   detectClientOsPlatform,
@@ -14,10 +22,15 @@ import {
   fetchSecretVodFullDescription,
   findPlayableIptvStreamsForSecretMovie,
   getSavedCustomTmdbApiKey,
+  getSecretAutoLockOnTabBlur,
   hasSecretNightPinConfigured,
+  loadCachedSecretVodPool,
   loadSecretSavedVods,
+  saveCachedSecretVodPool,
   scanIptvPoolForSecretAdultVods,
+  secretVodRuntimeCache,
   setSavedCustomTmdbApiKey,
+  setSecretAutoLockOnTabBlur,
   setupSecretNightPin,
   toggleSecretSavedVod,
   verifySecretNightPin,
@@ -25,11 +38,10 @@ import {
   type SecretDiscoverMovieItem,
   type SecretSavedVodEntry,
   type SecretServerVodCandidate,
+  type SecretVaultTab,
   type SecretVodContentMeta,
 } from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
-
-type SecretVaultTab = 'pool_scanner' | 'tmdb_night' | 'saved';
 
 type SecretVodVaultModalProps = {
   isOpen: boolean;
@@ -37,6 +49,7 @@ type SecretVodVaultModalProps = {
   servers: IptvServerEntry[];
   canCastToTv: boolean;
   onUnlockSuccess: () => void;
+  onCloseKeepUnlocked: () => void;
   onLockAndClose: () => void;
   onPlaySecretStream: (params: {
     title: string;
@@ -55,6 +68,7 @@ export function SecretVodVaultModal({
   servers,
   canCastToTv,
   onUnlockSuccess,
+  onCloseKeepUnlocked,
   onLockAndClose,
   onPlaySecretStream,
   onCastSecretStreamToTv,
@@ -66,49 +80,116 @@ export function SecretVodVaultModal({
   const [pinInput, setPinInput] = useState('');
   const [pinConfirmInput, setPinConfirmInput] = useState('');
   const [pinError, setPinError] = useState('');
-  const [autoLockOnBlur, setAutoLockOnBlur] = useState(true);
+  const [autoLockOnBlur, setAutoLockOnBlurState] = useState<boolean>(() =>
+    getSecretAutoLockOnTabBlur(),
+  );
   const [isPinSettingsOpen, setIsPinSettingsOpen] = useState(false);
   const [tmdbKeyDraft, setTmdbKeyDraft] = useState<string>(() => getSavedCustomTmdbApiKey());
   const [settingsNotice, setSettingsNotice] = useState('');
 
-  // Sekme & Sunucu Gizli VOD Tarama Durumlari (Yalnizca RAM'de tutulur, kapaninca sifirlanir!)
-  const [activeTab, setActiveTab] = useState<SecretVaultTab>('pool_scanner');
+  // Sekme & Sunucu Gizli VOD Tarama Durumlari (Oturum Bellek Onbellegi + Sifreli Yerel Onbellek Destekli!)
+  const [activeTab, setActiveTabState] = useState<SecretVaultTab>(
+    () => secretVodRuntimeCache.activeTab,
+  );
   const [isScanningPool, setIsScanningPool] = useState(false);
-  const [scanProgressText, setScanProgressText] = useState('');
-  const [poolCandidates, setPoolCandidates] = useState<SecretServerVodCandidate[]>([]);
-  const [matchedServerCount, setMatchedServerCount] = useState(0);
-  const [selectedServerFilter, setSelectedServerFilter] = useState('all');
-  const [poolSearchQuery, setPoolSearchQuery] = useState('');
-  const [gridRenderLimit, setGridRenderLimit] = useState(36);
+  const [scanProgressText, setScanProgressTextState] = useState<string>(
+    () => secretVodRuntimeCache.scanProgressText,
+  );
+  const [poolCandidates, setPoolCandidatesState] = useState<SecretServerVodCandidate[]>(
+    () => secretVodRuntimeCache.poolCandidates,
+  );
+  const [matchedServerCount, setMatchedServerCountState] = useState<number>(
+    () => secretVodRuntimeCache.matchedServerCount,
+  );
+  const [selectedServerFilter, setSelectedServerFilterState] = useState<string>(
+    () => secretVodRuntimeCache.selectedServerFilter,
+  );
+  const [poolSearchQuery, setPoolSearchQueryState] = useState<string>(
+    () => secretVodRuntimeCache.poolSearchQuery,
+  );
+  const [gridRenderLimit, setGridRenderLimitState] = useState<number>(
+    () => secretVodRuntimeCache.gridRenderLimit,
+  );
 
   // Ne Izlesem Tarzi Rastgele Vitrin (Spotlight) & Icerik Anlatici Durumlari
-  const [spotlightCandidate, setSpotlightCandidate] = useState<SecretServerVodCandidate | null>(
-    null,
+  const [spotlightCandidate, setSpotlightCandidateState] =
+    useState<SecretServerVodCandidate | null>(() => secretVodRuntimeCache.spotlightCandidate);
+  const [spotlightMeta, setSpotlightMetaState] = useState<SecretVodContentMeta | null>(
+    () => secretVodRuntimeCache.spotlightMeta,
   );
-  const [spotlightMeta, setSpotlightMeta] = useState<SecretVodContentMeta | null>(null);
   const [isDescribingSpotlight, setIsDescribingSpotlight] = useState(false);
-  const [spotlightHistory, setSpotlightHistory] = useState<SecretServerVodCandidate[]>([]);
-  const seenRandomUidsRef = useRef<Set<string>>(new Set());
+  const [spotlightHistory, setSpotlightHistoryState] = useState<SecretServerVodCandidate[]>(
+    () => secretVodRuntimeCache.spotlightHistory,
+  );
   const describeReqSeqRef = useRef<number>(0);
 
   // TMDB Gizli Gece Kesfi Durumlari
-  const [discoverFlavor, setDiscoverFlavor] = useState<SecretDiscoverFlavor>('all');
-  const [discoverMinRating, setDiscoverMinRating] = useState<number>(0);
-  const [discoverPage, setDiscoverPage] = useState<number>(1);
-  const [discoverItems, setDiscoverItems] = useState<SecretDiscoverMovieItem[]>([]);
-  const [discoverVia, setDiscoverVia] = useState<string>('');
+  const [discoverFlavor, setDiscoverFlavorState] = useState<SecretDiscoverFlavor>(
+    () => secretVodRuntimeCache.discoverFlavor,
+  );
+  const [discoverMinRating, setDiscoverMinRatingState] = useState<number>(
+    () => secretVodRuntimeCache.discoverMinRating,
+  );
+  const [discoverPage, setDiscoverPageState] = useState<number>(
+    () => secretVodRuntimeCache.discoverPage,
+  );
+  const [discoverItems, setDiscoverItemsState] = useState<SecretDiscoverMovieItem[]>(
+    () => secretVodRuntimeCache.discoverItems,
+  );
+  const [discoverVia, setDiscoverViaState] = useState<string>(
+    () => secretVodRuntimeCache.discoverVia,
+  );
   const [isLoadingDiscover, setIsLoadingDiscover] = useState(false);
-  const [selectedDiscoverMovie, setSelectedDiscoverMovie] =
-    useState<SecretDiscoverMovieItem | null>(null);
+  const [selectedDiscoverMovie, setSelectedDiscoverMovieState] =
+    useState<SecretDiscoverMovieItem | null>(() => secretVodRuntimeCache.selectedDiscoverMovie);
   const [isMatchingDiscoverIptv, setIsMatchingDiscoverIptv] = useState(false);
-  const [matchedDiscoverStreams, setMatchedDiscoverStreams] = useState<
+  const [matchedDiscoverStreams, setMatchedDiscoverStreamsState] = useState<
     SecretServerVodCandidate[]
-  >([]);
+  >(() => secretVodRuntimeCache.matchedDiscoverStreams);
 
   // Izole Gizli Kaydedilenler
   const [savedEntries, setSavedEntries] = useState<SecretSavedVodEntry[]>(() =>
     loadSecretSavedVods(),
   );
+
+  // Runtime cache senkron yardimcilari (oynaticiya gidip donuldugunde hicbir sey sifirlanmasin!)
+  const setActiveTab = useCallback((next: SecretVaultTab) => {
+    secretVodRuntimeCache.activeTab = next;
+    setActiveTabState(next);
+  }, []);
+
+  const setScanProgressText = useCallback((txt: string) => {
+    secretVodRuntimeCache.scanProgressText = txt;
+    setScanProgressTextState(txt);
+  }, []);
+
+  const setPoolCandidates = useCallback((list: SecretServerVodCandidate[]) => {
+    secretVodRuntimeCache.poolCandidates = list;
+    setPoolCandidatesState(list);
+  }, []);
+
+  const setMatchedServerCount = useCallback((num: number) => {
+    secretVodRuntimeCache.matchedServerCount = num;
+    setMatchedServerCountState(num);
+  }, []);
+
+  const setSelectedServerFilter = useCallback((val: string) => {
+    secretVodRuntimeCache.selectedServerFilter = val;
+    setSelectedServerFilterState(val);
+  }, []);
+
+  const setPoolSearchQuery = useCallback((val: string) => {
+    secretVodRuntimeCache.poolSearchQuery = val;
+    setPoolSearchQueryState(val);
+  }, []);
+
+  const setGridRenderLimit = useCallback((updater: number | ((prev: number) => number)) => {
+    setGridRenderLimitState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      secretVodRuntimeCache.gridRenderLimit = next;
+      return next;
+    });
+  }, []);
 
   const serversByIdMap = useMemo(() => new Map(servers.map((s) => [s.id, s])), [servers]);
   const savedUrlSet = useMemo(
@@ -116,9 +197,6 @@ export function SecretVodVaultModal({
     [savedEntries],
   );
 
-  const hasAutoScannedOnceRef = useRef(false);
-
-  // Modal kapandiginda veya kilitlendiginde gecici PIN alanlarini ve RAM vitrinini temizle
   useEffect(() => {
     if (!isOpen) {
       setPinInput('');
@@ -131,21 +209,20 @@ export function SecretVodVaultModal({
     }
   }, [isOpen]);
 
+  // YALNIZCA kullanici "🔒 Kilitle & Cik" dediginde (isUnlocked === false) ekran durumunu sifirla
   useEffect(() => {
     if (!isUnlocked) {
-      setPoolCandidates([]);
-      setSpotlightCandidate(null);
-      setSpotlightMeta(null);
-      setSpotlightHistory([]);
-      setDiscoverItems([]);
-      setSelectedDiscoverMovie(null);
-      setMatchedDiscoverStreams([]);
-      seenRandomUidsRef.current.clear();
-      hasAutoScannedOnceRef.current = false;
+      setSpotlightCandidateState(null);
+      setSpotlightMetaState(null);
+      setSpotlightHistoryState([]);
+      setDiscoverItemsState([]);
+      setSelectedDiscoverMovieState(null);
+      setMatchedDiscoverStreamsState([]);
     }
   }, [isUnlocked]);
 
-  // Esc / TV Geri tusu ile aninda kilitle ve kapat + Sekme gizlenirse otomatik kilitle
+  // Esc tusu: Kilit aciksa sadece pencereyi kapatir (oturumu ve filmi kaybetmez!), kilitliyse kapatir.
+  // Sekme degistirildiginde ise varsayilan olarak KAPANMAZ (kullanici ozellikle acarsa kilitler).
   useEffect(() => {
     if (!isOpen) return;
 
@@ -158,7 +235,11 @@ export function SecretVodVaultModal({
         }
         event.preventDefault();
         event.stopPropagation();
-        onLockAndClose();
+        if (isUnlocked) {
+          onCloseKeepUnlocked();
+        } else {
+          onLockAndClose();
+        }
       }
     };
 
@@ -174,26 +255,33 @@ export function SecretVodVaultModal({
       window.removeEventListener('keydown', onKeyDown, true);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [autoLockOnBlur, isOpen, isUnlocked, onLockAndClose]);
+  }, [autoLockOnBlur, isOpen, isUnlocked, onCloseKeepUnlocked, onLockAndClose]);
 
   const inspectCandidateContent = useCallback(
     async (candidate: SecretServerVodCandidate, pushHistory = true) => {
       const reqSeq = describeReqSeqRef.current + 1;
       describeReqSeqRef.current = reqSeq;
 
-      setSpotlightCandidate((prev) => {
+      setSpotlightCandidateState((prev) => {
         if (pushHistory && prev && prev.uid !== candidate.uid) {
-          setSpotlightHistory((hist) => [prev, ...hist].slice(0, 25));
+          setSpotlightHistoryState((hist) => {
+            const nextHist = [prev, ...hist].slice(0, 25);
+            secretVodRuntimeCache.spotlightHistory = nextHist;
+            return nextHist;
+          });
         }
+        secretVodRuntimeCache.spotlightCandidate = candidate;
         return candidate;
       });
-      setSpotlightMeta(null);
+      secretVodRuntimeCache.spotlightMeta = null;
+      setSpotlightMetaState(null);
       setIsDescribingSpotlight(true);
 
       const owningSrv = serversByIdMap.get(candidate.serverId) ?? null;
       const meta = await fetchSecretVodFullDescription(candidate, owningSrv);
       if (describeReqSeqRef.current !== reqSeq) return;
-      setSpotlightMeta(meta);
+      secretVodRuntimeCache.spotlightMeta = meta;
+      setSpotlightMetaState(meta);
       setIsDescribingSpotlight(false);
     },
     [serversByIdMap],
@@ -231,14 +319,14 @@ export function SecretVodVaultModal({
       const list = sourceList ?? filteredPoolCandidates;
       if (list.length === 0) return;
 
-      let unseen = list.filter((item) => !seenRandomUidsRef.current.has(item.uid));
+      let unseen = list.filter((item) => !secretVodRuntimeCache.seenRandomUids.has(item.uid));
       if (unseen.length === 0) {
-        seenRandomUidsRef.current.clear();
+        secretVodRuntimeCache.seenRandomUids.clear();
         unseen = list;
       }
       const picked = unseen[Math.floor(Math.random() * unseen.length)];
       if (!picked) return;
-      seenRandomUidsRef.current.add(picked.uid);
+      secretVodRuntimeCache.seenRandomUids.add(picked.uid);
       void inspectCandidateContent(picked, true);
     },
     [filteredPoolCandidates, inspectCandidateContent],
@@ -247,7 +335,8 @@ export function SecretVodVaultModal({
   const handleStepBackSpotlight = useCallback(() => {
     if (spotlightHistory.length === 0) return;
     const [prevItem, ...rest] = spotlightHistory;
-    setSpotlightHistory(rest);
+    secretVodRuntimeCache.spotlightHistory = rest;
+    setSpotlightHistoryState(rest);
     if (prevItem) {
       void inspectCandidateContent(prevItem, false);
     }
@@ -273,27 +362,92 @@ export function SecretVodVaultModal({
     setGridRenderLimit(36);
 
     if (res.items.length > 0) {
+      saveCachedSecretVodPool(res.items, res.matchedServerCount);
       setScanProgressText(
-        `✓ ${res.matchedServerCount} sunucuda toplam ${res.items.length} gizli VOD bulundu.`,
+        `✓ ${res.matchedServerCount} sunucuda toplam ${res.items.length} gizli VOD bulundu ve hizli acilis onbellegine kaydedildi.`,
       );
       const randomFirst = res.items[Math.floor(Math.random() * res.items.length)];
       if (randomFirst) {
-        seenRandomUidsRef.current.add(randomFirst.uid);
+        secretVodRuntimeCache.seenRandomUids.add(randomFirst.uid);
         void inspectCandidateContent(randomFirst, false);
       }
     } else {
       setScanProgressText(
-        `Taranan ${res.scannedServerCount} sunucuda ayri bir +18 VOD klasoru gorunmedi. "🌙 TMDB Gizli Gece Kesfi" sekmesinden film kesfedip sunucularda baslikla aratabilirsiniz.`,
+        `Taranan ${res.scannedServerCount} sunucuda ayri bir +18 VOD klasoru gorunmedi. "🌙 Ne Izlesem TMDB Gizli Kesif" sekmesinden film kesfedip sunucularda baslikla aratabilirsiniz.`,
       );
     }
-  }, [inspectCandidateContent, isScanningPool, servers]);
+  }, [
+    inspectCandidateContent,
+    isScanningPool,
+    servers,
+    setGridRenderLimit,
+    setMatchedServerCount,
+    setPoolCandidates,
+    setScanProgressText,
+  ]);
 
-  // Kilit acildigi an otomatik ilk taramayi baslat
+  // Kilit acildiginda:
+  // 1) Oturum belleginde (filmden geri donuste) liste zaten varsa 0ms'de dokunmadan koru!
+  // 2) Sifreli yerel onbellekte daha once taranmis liste varsa sunuculari bastan taramadan 0ms'de yukle!
+  // 3) Sadece hic onbellek yoksa (ilk kurulumda) sunuculari otomatik tara!
   useEffect(() => {
-    if (!isOpen || !isUnlocked || hasAutoScannedOnceRef.current) return;
-    hasAutoScannedOnceRef.current = true;
-    void runSecretPoolScan();
-  }, [isOpen, isUnlocked, runSecretPoolScan]);
+    if (!isOpen || !isUnlocked || isScanningPool) return;
+
+    if (secretVodRuntimeCache.poolCandidates.length > 0) {
+      if (poolCandidates.length === 0) {
+        setPoolCandidatesState(secretVodRuntimeCache.poolCandidates);
+        setMatchedServerCountState(secretVodRuntimeCache.matchedServerCount);
+      }
+      if (!secretVodRuntimeCache.spotlightCandidate) {
+        const firstPick =
+          secretVodRuntimeCache.poolCandidates[
+            Math.floor(Math.random() * secretVodRuntimeCache.poolCandidates.length)
+          ];
+        if (firstPick) {
+          void inspectCandidateContent(firstPick, false);
+        }
+      } else if (!secretVodRuntimeCache.spotlightMeta && !isDescribingSpotlight) {
+        void inspectCandidateContent(secretVodRuntimeCache.spotlightCandidate, false);
+      }
+      return;
+    }
+
+    const cachedSnap = loadCachedSecretVodPool();
+    if (cachedSnap && cachedSnap.items.length > 0) {
+      setPoolCandidates(cachedSnap.items);
+      setMatchedServerCount(cachedSnap.matchedServerCount);
+      const timeLabel = new Date(cachedSnap.scannedAt).toLocaleTimeString('tr-TR', {
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+      setScanProgressText(
+        `⚡ Hazir onbellekten ${cachedSnap.matchedServerCount} sunucudaki ${cachedSnap.items.length} gizli VOD aninda yuklendi (Son tarama: ${timeLabel} • Guncellemek isterseniz "↻ Sunuculari Yeniden Tara"ya basin).`,
+      );
+      const randomPick =
+        cachedSnap.items[Math.floor(Math.random() * cachedSnap.items.length)];
+      if (randomPick) {
+        secretVodRuntimeCache.seenRandomUids.add(randomPick.uid);
+        void inspectCandidateContent(randomPick, false);
+      }
+      return;
+    }
+
+    if (servers.length > 0) {
+      void runSecretPoolScan();
+    }
+  }, [
+    inspectCandidateContent,
+    isDescribingSpotlight,
+    isOpen,
+    isScanningPool,
+    isUnlocked,
+    poolCandidates.length,
+    runSecretPoolScan,
+    servers.length,
+    setMatchedServerCount,
+    setPoolCandidates,
+    setScanProgressText,
+  ]);
 
   const loadDiscoverFeed = useCallback(
     async (pageToLoad: number, flavorToUse: SecretDiscoverFlavor, minRat: number) => {
@@ -304,12 +458,17 @@ export function SecretVodVaultModal({
         minRating: minRat,
       });
       setIsLoadingDiscover(false);
-      setDiscoverItems(feed.items);
-      setDiscoverVia(feed.via);
-      setDiscoverPage(pageToLoad);
+      secretVodRuntimeCache.discoverItems = feed.items;
+      secretVodRuntimeCache.discoverVia = feed.via;
+      secretVodRuntimeCache.discoverPage = pageToLoad;
+      setDiscoverItemsState(feed.items);
+      setDiscoverViaState(feed.via);
+      setDiscoverPageState(pageToLoad);
       if (feed.items[0]) {
-        setSelectedDiscoverMovie(feed.items[0]);
-        setMatchedDiscoverStreams([]);
+        secretVodRuntimeCache.selectedDiscoverMovie = feed.items[0];
+        secretVodRuntimeCache.matchedDiscoverStreams = [];
+        setSelectedDiscoverMovieState(feed.items[0]);
+        setMatchedDiscoverStreamsState([]);
       }
     },
     [],
@@ -333,12 +492,15 @@ export function SecretVodVaultModal({
 
   const handleFindDiscoverMovieInIptv = useCallback(
     async (movie: SecretDiscoverMovieItem) => {
-      setSelectedDiscoverMovie(movie);
+      secretVodRuntimeCache.selectedDiscoverMovie = movie;
+      secretVodRuntimeCache.matchedDiscoverStreams = [];
+      setSelectedDiscoverMovieState(movie);
       setIsMatchingDiscoverIptv(true);
-      setMatchedDiscoverStreams([]);
+      setMatchedDiscoverStreamsState([]);
       const matches = await findPlayableIptvStreamsForSecretMovie(movie, servers);
       setIsMatchingDiscoverIptv(false);
-      setMatchedDiscoverStreams(matches);
+      secretVodRuntimeCache.matchedDiscoverStreams = matches;
+      setMatchedDiscoverStreamsState(matches);
     },
     [servers],
   );
@@ -386,8 +548,10 @@ export function SecretVodVaultModal({
   }) => {
     const urls = prepareIptvStreamUrlsForPlayer(params.streamUrl, params.fallbackTsUrl);
     if (urls.length === 0) return;
-    // Oynaticiya gecerken gizli kasayi otomatik kilitleyip kapat ki geri donuldugunde acik kalmasin!
-    onLockAndClose();
+    // KRITIK v41: Film acildiginda Gizli Moddan CIKMA!
+    // Oynaticidan "← IPTV Kataloguna Don" dendiginde dogrudan bu pencere ve bu film acik kalir!
+    secretVodRuntimeCache.isUnlocked = true;
+    secretVodRuntimeCache.isModalOpen = true;
     onPlaySecretStream({
       title: params.title,
       urls,
@@ -404,9 +568,17 @@ export function SecretVodVaultModal({
     });
   };
 
+  const handleToggleBlurAutoLock = () => {
+    setAutoLockOnBlurState((prev) => {
+      const next = !prev;
+      setSecretAutoLockOnTabBlur(next);
+      return next;
+    });
+  };
+
   const handleSaveSettings = () => {
     setSavedCustomTmdbApiKey(tmdbKeyDraft);
-    setSettingsNotice('✓ Ayarlar kaydedildi. Kesif listesi yenileniyor...');
+    setSettingsNotice('✓ TMDB API anahtari kaydedildi. Kesif listesi yenileniyor...');
     if (activeTab === 'tmdb_night') {
       void loadDiscoverFeed(1, discoverFlavor, discoverMinRating);
     }
@@ -417,7 +589,13 @@ export function SecretVodVaultModal({
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/95 p-2 sm:p-5"
-      onClick={onLockAndClose}
+      onClick={() => {
+        if (isUnlocked) {
+          onCloseKeepUnlocked();
+        } else {
+          onLockAndClose();
+        }
+      }}
     >
       <div
         onClick={(e) => e.stopPropagation()}
@@ -434,25 +612,26 @@ export function SecretVodVaultModal({
                 Gizli Gece Modu &amp; +18 VOD Icerik Tarayici
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Varsayilan kapali • Normal katalogda ve gecmiste iz birakmaz
+                Film acip dondugunuzde veya sekme degistirdiginizde kapanmaz • Yalnizca siz
+                kilitleyince kapanir
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             {isUnlocked && (
               <>
                 <button
                   type="button"
-                  onClick={() => setAutoLockOnBlur((v) => !v)}
+                  onClick={handleToggleBlurAutoLock}
                   className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-semibold transition ${
                     autoLockOnBlur
-                      ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-200'
-                      : 'border-zinc-800 bg-zinc-900 text-zinc-400'
+                      ? 'border-amber-400/60 bg-amber-500/15 text-amber-200'
+                      : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
                   }`}
-                  title="Baska sekmeye gecildiginde veya pencere simge durumuna kucultuldugunde otomatik kilitler"
+                  title="Kapaliyken baska sekmeye gecseniz bile Gizli Mod acik kalir"
                 >
-                  🛡️ Sekme Gizlenince Kilitle: {autoLockOnBlur ? 'Acik' : 'Kapali'}
+                  🛡️ Sekme Degisince Kilitle: {autoLockOnBlur ? 'Acik' : 'Kapali'}
                 </button>
 
                 <button
@@ -462,6 +641,15 @@ export function SecretVodVaultModal({
                 >
                   ⚙️ Ayarlar
                 </button>
+
+                <button
+                  type="button"
+                  onClick={onCloseKeepUnlocked}
+                  className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-bold text-zinc-200 transition hover:border-zinc-500 hover:text-white"
+                  title="Pencereyi kapatir ama Gizli Mod oturumunu acik tutar (PIN sormadan tek tikla geri acabilirsiniz)"
+                >
+                  ✕ Pencereyi Kapat
+                </button>
               </>
             )}
 
@@ -469,9 +657,9 @@ export function SecretVodVaultModal({
               type="button"
               onClick={onLockAndClose}
               className="rounded-xl bg-rose-500 px-3.5 py-1.5 text-xs font-extrabold text-white transition hover:bg-rose-400"
-              title="Aninda kilitle ve ekrani kapat (Kisayol: Esc)"
+              title="Gizli Modu tamamen kilitler ve +18 klasorleri tekrar gizler"
             >
-              🔒 Hemen Gizle &amp; Kilitle (Esc)
+              🔒 Kilitle &amp; Gizle
             </button>
           </div>
         </div>
@@ -491,7 +679,7 @@ export function SecretVodVaultModal({
                 </h3>
                 <p className="text-[11.5px] leading-relaxed text-zinc-400">
                   {hasPinSetup
-                    ? 'Yalnizca sizin erisebileceginiz +18 VOD tarayiciyi acmak icin PIN kodunuzu girin.'
+                    ? 'Kilidi bir kez actiginizda siz "Kilitle & Gizle" diyene veya sayfayi yenileyene kadar acik kalir.'
                     : 'Ilk kullanim icin en az 4 haneli bir PIN belirleyin. Panel her yenilendiginde otomatik kilitli baslar.'}
                 </p>
               </div>
@@ -559,7 +747,7 @@ export function SecretVodVaultModal({
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                   <div className="space-y-1.5">
                     <label className="block text-[11px] font-semibold text-zinc-300">
-                      Opsiyonel TMDB API Anahtari (Ne Izlesem&apos;deki TMDB v3 Key):
+                      TMDB v3 API Anahtari (Otomatik Tanimli):
                     </label>
                     <div className="flex gap-1.5">
                       <input
@@ -567,7 +755,7 @@ export function SecretVodVaultModal({
                         autoComplete="off"
                         value={tmdbKeyDraft}
                         onChange={(e) => setTmdbKeyDraft(e.target.value)}
-                        placeholder="Vercel TMDB_API_KEY yoksa buraya yapistirabilirsiniz..."
+                        placeholder="TMDB v3 API Key..."
                         className="flex-1 rounded-lg border border-zinc-700 bg-black px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-rose-400"
                       />
                       <button
@@ -578,9 +766,9 @@ export function SecretVodVaultModal({
                         Kaydet
                       </button>
                     </div>
-                    <p className="text-[10.5px] text-zinc-400">
-                      TMDB anahtari eklendiginde <code>include_adult=true</code> ile binlerce +18
-                      filmin tam Turkce ozeti ve afisi dogrudan cekilir.
+                    <p className="text-[10.5px] text-emerald-300/90">
+                      ✓ TMDB anahtariniz hazir bagli (<code>include_adult=true</code> + Turkce konu
+                      cevirisi aktif).
                     </p>
                   </div>
 
@@ -668,6 +856,7 @@ export function SecretVodVaultModal({
                   disabled={isScanningPool || servers.length === 0}
                   onClick={() => void runSecretPoolScan()}
                   className="rounded-xl border border-rose-400/60 bg-rose-500/15 px-3 py-1.5 text-xs font-bold text-rose-100 transition hover:border-rose-300 hover:bg-rose-500/25 disabled:opacity-50"
+                  title="Onbellekteki hazir listeyi tazelemek istediginizde sunuculari yeniden tarar"
                 >
                   {isScanningPool ? '⏳ Sunucular Taraniyor...' : '↻ Sunuculari Yeniden Tara'}
                 </button>
@@ -1039,7 +1228,8 @@ export function SecretVodVaultModal({
                         key={fl.key}
                         type="button"
                         onClick={() => {
-                          setDiscoverFlavor(fl.key);
+                          secretVodRuntimeCache.discoverFlavor = fl.key;
+                          setDiscoverFlavorState(fl.key);
                           void loadDiscoverFeed(1, fl.key, discoverMinRating);
                         }}
                         className={`rounded-lg border px-2.5 py-1.5 font-bold transition ${
@@ -1058,7 +1248,8 @@ export function SecretVodVaultModal({
                       value={String(discoverMinRating)}
                       onChange={(e) => {
                         const val = Number(e.target.value) || 0;
-                        setDiscoverMinRating(val);
+                        secretVodRuntimeCache.discoverMinRating = val;
+                        setDiscoverMinRatingState(val);
                         void loadDiscoverFeed(1, discoverFlavor, val);
                       }}
                       className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200"
@@ -1083,10 +1274,7 @@ export function SecretVodVaultModal({
 
                 {discoverVia === 'cinemeta-fallback' && (
                   <p className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                    Not: Su an genel Gece Sinemasi katalogu gosteriliyor. Tam TMDB{' '}
-                    <code>include_adult=true</code> arsivi icin ustteki{' '}
-                    <strong>⚙️ Ayarlar</strong> dugmesinden Ne Izlesem TMDB API anahtarinizi
-                    yapistirabilirsiniz.
+                    Not: Yedek Gece Sinemasi katalogu gosteriliyor.
                   </p>
                 )}
 
@@ -1219,8 +1407,10 @@ export function SecretVodVaultModal({
                     <div
                       key={movie.id}
                       onClick={() => {
-                        setSelectedDiscoverMovie(movie);
-                        setMatchedDiscoverStreams([]);
+                        secretVodRuntimeCache.selectedDiscoverMovie = movie;
+                        secretVodRuntimeCache.matchedDiscoverStreams = [];
+                        setSelectedDiscoverMovieState(movie);
+                        setMatchedDiscoverStreamsState([]);
                       }}
                       className={`cursor-pointer overflow-hidden rounded-xl border transition ${
                         selectedDiscoverMovie?.id === movie.id
