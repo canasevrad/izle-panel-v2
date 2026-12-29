@@ -37,9 +37,10 @@ import {
   getPreferredExternalPlayer,
   isWindowsVlcBridgeMarkedInstalled,
   launchStreamInExternalPlayer,
+  probeLocalWindowsVlcDaemon,
   setAutoExternalLaunchEnabled,
   setPreferredExternalPlayer,
-  setWindowsVlcBridgeMarkedInstalled,
+  triggerEmergencyM3uDownload,
   type ExternalPlayerKind,
 } from '../utils/externalPlayerLauncher';
 import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
@@ -263,11 +264,14 @@ export function PlayerSection({
   const [winVlcBridgeReady, setWinVlcBridgeReadyState] = useState<boolean>(() =>
     isWindowsVlcBridgeMarkedInstalled(),
   );
+  const [isLocalVlcDaemonOnline, setIsLocalVlcDaemonOnline] = useState<boolean>(false);
   const [externalHandoff, setExternalHandoff] = useState<{
     playerLabel: string;
     reason: 'manual' | 'failed' | 'black_video';
+    confirmedLaunched: boolean;
     needsMobileTapConfirm: boolean;
     showWindowsSetupHint: boolean;
+    errorMessage?: string;
   } | null>(null);
   const isExternalHandoffActive = Boolean(externalHandoff);
   const autoLaunchedAttemptKeyRef = useRef<string>('');
@@ -388,6 +392,30 @@ export function PlayerSection({
     setIsBlackVideoWarningDismissed(false);
     setExternalHandoff(null);
   }, [activeSource?.id, activeSource?.url, reloadNonce]);
+
+  useEffect(() => {
+    if (clientOsPlatform !== 'windows') return;
+    let cancelled = false;
+
+    const checkDaemon = async () => {
+      const alive = await probeLocalWindowsVlcDaemon(550);
+      if (cancelled) return;
+      setIsLocalVlcDaemonOnline(alive);
+      if (alive) {
+        setWinVlcBridgeReadyState(true);
+      }
+    };
+
+    void checkDaemon();
+    const onFocus = () => {
+      void checkDaemon();
+    };
+    window.addEventListener('focus', onFocus);
+    return () => {
+      cancelled = true;
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [clientOsPlatform]);
 
   const replaceSubtitleBlob = useCallback((nextBlobUrl: string) => {
     if (subtitleBlobUrlRef.current) {
@@ -1142,11 +1170,9 @@ export function PlayerSection({
       if (!activeSource || !rawExternalStreamUrl) return;
       const targetPlayer = overridePlayer ?? preferredExtPlayer;
 
-      // 1/1 IPTV sunucu koltugunu VLC icin aninda bosalt ve cift ses yanki olusmasini engelle!
-      detachBrowserVideoForExternalPlayer();
-      setIsExternalMenuOpen(false);
-
-      const res = await launchStreamInExternalPlayer({
+      // KRITIK: launchStreamInExternalPlayer icinde senkron <a href="izlevlc://..."> tiklamasi
+      // kullanici jestini kaybetmesin diye ONCE harici oynaticiyi tetikle, hemen pesinden video soketini bosalt!
+      const launchPromise = launchStreamInExternalPlayer({
         rawStreamUrl: rawExternalStreamUrl,
         title: activeSource.name || 'Canli Yayin',
         referer: rawExternalReferer,
@@ -1154,25 +1180,37 @@ export function PlayerSection({
         isAutoTriggered: reason !== 'manual',
       });
 
+      detachBrowserVideoForExternalPlayer();
+      setIsExternalMenuOpen(false);
+
+      const res = await launchPromise;
       if (!res.ok) return;
+
+      if (res.confirmedLaunched && clientOsPlatform === 'windows') {
+        setIsLocalVlcDaemonOnline(true);
+        setWinVlcBridgeReadyState(true);
+      }
 
       setExternalHandoff({
         playerLabel: res.playerLabel,
         reason,
+        confirmedLaunched: res.confirmedLaunched,
         needsMobileTapConfirm: res.needsMobileTapConfirm,
         showWindowsSetupHint: res.showWindowsSetupHint,
+        errorMessage: res.errorMessage,
       });
 
-      if (!res.needsMobileTapConfirm) {
+      if (res.confirmedLaunched && !res.needsMobileTapConfirm) {
         showActionNotice(
           reason === 'manual'
-            ? `🟠 ${res.playerLabel} baslatiliyor...`
-            : `⚡ Tarayicida acilamayan yayin otomatik olarak ${res.playerLabel} uygulamasina aktarildi.`,
+            ? `🟠 ${res.playerLabel} penceresi acildi.`
+            : `⚡ Yayin otomatik olarak ${res.playerLabel} uygulamasinda baslatildi.`,
         );
       }
     },
     [
       activeSource,
+      clientOsPlatform,
       detachBrowserVideoForExternalPlayer,
       preferredExtPlayer,
       rawExternalReferer,
@@ -1199,18 +1237,18 @@ export function PlayerSection({
 
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
-    setWinVlcBridgeReadyState(true);
-    setExternalHandoff((prev) => (prev ? { ...prev, showWindowsSetupHint: false } : null));
     showActionNotice(
-      '⚙️ izle-vlc-otomatik-baslatici-kur.bat indirildi; bir kez calistirdiginizda VLC hep otomatik acilir!',
+      '⚙️ izle-vlc-otomatik-baslatici-kur.bat (v2) indirildi; calistirdiginiz anda yerel VLC servisi aktif olur!',
     );
   }, [showActionNotice]);
 
-  const handleMarkWinVlcBridgeReady = useCallback(() => {
-    setWindowsVlcBridgeMarkedInstalled(true);
-    setWinVlcBridgeReadyState(true);
-    setExternalHandoff((prev) => (prev ? { ...prev, showWindowsSetupHint: false } : null));
-  }, []);
+  const handleEmergencyM3uOpen = useCallback(() => {
+    if (!activeSource || !rawExternalStreamUrl) return;
+    detachBrowserVideoForExternalPlayer();
+    setIsExternalMenuOpen(false);
+    triggerEmergencyM3uDownload(rawExternalStreamUrl, activeSource.name || 'Canli Yayin');
+    showActionNotice('📄 .m3u dosyasi indirildi; tiklayip VLC ile acabilirsiniz.');
+  }, [activeSource, detachBrowserVideoForExternalPlayer, rawExternalStreamUrl, showActionNotice]);
 
   const handleResumeInBrowserPlayer = useCallback(() => {
     setExternalHandoff(null);
@@ -2530,7 +2568,7 @@ export function PlayerSection({
                     }`}
                     title="Dosya indirmeden dogrudan VLC / secili harici oynaticida ac (1/1 sunucu koltugunu otomatik devreder)"
                   >
-                    {getExternalPlayerShortActionLabel(preferredExtPlayer, clientOsPlatform)}
+                    {getExternalPlayerShortActionLabel(preferredExtPlayer, clientOsPlatform, isLocalVlcDaemonOnline)}
                   </button>
                   <button
                     type="button"
@@ -2667,17 +2705,46 @@ export function PlayerSection({
                         </button>
 
                         {clientOsPlatform === 'windows' && (
-                          <button
-                            type="button"
-                            onClick={handleDownloadWinVlcBridge}
-                            className="flex w-full items-center justify-between rounded-lg border border-emerald-500/45 bg-emerald-500/10 px-3 py-1.5 font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/20"
-                            title="Windows PC'de izlevlc:// protokolunu tek seferde kaydeder; yonetici izni gerektirmez"
-                          >
-                            <span>
-                              ⚙️ {winVlcBridgeReady ? 'PC VLC Koprusunu Yeniden Indir' : 'Tek-Seferlik PC VLC Koprusu Kur'}
-                            </span>
-                            <span className="text-[10px] font-bold text-emerald-300">.BAT</span>
-                          </button>
+                          <>
+                            <div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-[11px]">
+                              <span className="text-zinc-400">PC VLC Servisi:</span>
+                              <span
+                                className={
+                                  isLocalVlcDaemonOnline
+                                    ? 'font-bold text-emerald-300'
+                                    : 'font-semibold text-amber-300'
+                                }
+                              >
+                                {isLocalVlcDaemonOnline
+                                  ? '🟢 Aktif (127.0.0.1:47831)'
+                                  : '⚪ Kurulu Degil / Kapali'}
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={handleDownloadWinVlcBridge}
+                              className="flex w-full items-center justify-between rounded-lg border border-emerald-500/45 bg-emerald-500/10 px-3 py-1.5 font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/20"
+                              title="Windows 11'de 127.0.0.1:47831 yerel VLC servisini ve izlevlc:// protokolunu tek tikla kurar"
+                            >
+                              <span>
+                                ⚙️{' '}
+                                {isLocalVlcDaemonOnline || winVlcBridgeReady
+                                  ? 'PC VLC Servisini Yeniden Indir (v2)'
+                                  : 'PC Otomatik VLC Servisini Kur (v2)'}
+                              </span>
+                              <span className="text-[10px] font-bold text-emerald-300">.BAT</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              onClick={handleEmergencyM3uOpen}
+                              className="flex w-full items-center justify-between rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300 transition hover:border-amber-400 hover:text-amber-200"
+                            >
+                              <span>📄 Yedek: .M3U Dosyasi Indirerek Ac</span>
+                              <span className="text-[10px] text-zinc-400">.M3U</span>
+                            </button>
+                          </>
                         )}
                       </div>
                     </div>
@@ -3245,22 +3312,38 @@ export function PlayerSection({
                   <p className="text-sm font-extrabold text-amber-200">
                     {externalHandoff.needsMobileTapConfirm
                       ? `📱 Yayin ${externalHandoff.playerLabel} Icin Hazir`
+                      : !externalHandoff.confirmedLaunched && clientOsPlatform === 'windows'
+                      ? '⚠️ PC Otomatik VLC Servisi (v2) Bekleniyor'
                       : externalHandoff.reason === 'manual'
-                      ? `🟠 Yayin ${externalHandoff.playerLabel} Uygulamasina Aktarildi`
+                      ? `🟢 Yayin ${externalHandoff.playerLabel} Penceresinde Acildi`
                       : `⚡ Yayin Otomatik Olarak ${externalHandoff.playerLabel} Uygulamasinda Baslatildi`}
                   </p>
                   <p className="text-[11.5px] leading-relaxed text-zinc-300">
-                    {externalHandoff.needsMobileTapConfirm
+                    {externalHandoff.errorMessage
+                      ? externalHandoff.errorMessage
+                      : externalHandoff.needsMobileTapConfirm
                       ? 'Mobil tarayici guvenlik kurali geregi uygulamaya gecmek icin asagidaki dugmeye bir kez dokunun (dosya indirilmez, dogrudan acilir):'
+                      : !externalHandoff.confirmedLaunched && clientOsPlatform === 'windows'
+                      ? 'VLC penceresi acilmadiysa asagidaki "⚙️ PC VLC Servisini Indir (.bat v2)" dosyasini bir kez calistirin; yerel 127.0.0.1:47831 servisi kurulduktan sonra Chrome onay sormadan VLC aninda acilir.'
                       : '1/1 sunucu koltugu cakismamasi ve cift ses olusmamasi icin tarayici akisi duraklatildi.'}
                   </p>
                 </div>
 
                 <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                  {clientOsPlatform === 'windows' && !externalHandoff.confirmedLaunched && (
+                    <button
+                      type="button"
+                      onClick={handleDownloadWinVlcBridge}
+                      className="rounded-xl bg-emerald-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-emerald-300"
+                    >
+                      ⚙️ PC VLC Servisini Indir (.bat v2)
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void executeExternalPlayerLaunch('vlc', 'manual')}
-                    className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
+                    className="rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
                   >
                     {externalHandoff.needsMobileTapConfirm
                       ? '🟠 VLC Uygulamasinda Hemen Ac'
@@ -3270,10 +3353,10 @@ export function PlayerSection({
                   {clientOsPlatform === 'windows' && (
                     <button
                       type="button"
-                      onClick={() => void executeExternalPlayerLaunch('potplayer', 'manual')}
+                      onClick={handleEmergencyM3uOpen}
                       className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/25"
                     >
-                      🟡 PotPlayer&apos;da Ac
+                      📄 Gecici .M3U ile Ac
                     </button>
                   )}
 
@@ -3292,7 +3375,7 @@ export function PlayerSection({
                     onClick={handleResumeInBrowserPlayer}
                     className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-emerald-400 hover:text-emerald-200"
                   >
-                    ▶ Tarayicida Dene
+                    ▶ Tarayicida Oynat
                   </button>
 
                   <button
@@ -3303,30 +3386,6 @@ export function PlayerSection({
                     📋 Linki Kopyala
                   </button>
                 </div>
-
-                {clientOsPlatform === 'windows' && externalHandoff.showWindowsSetupHint && (
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-100">
-                    <span>
-                      VLC penceresi acilmadiysa tek seferlik (1 sn) PC baslaticisini kurun:
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={handleDownloadWinVlcBridge}
-                        className="rounded-lg bg-emerald-400 px-2.5 py-1 font-extrabold text-zinc-950 hover:bg-emerald-300"
-                      >
-                        ⚙️ PC VLC Koprusu Indir (.bat)
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleMarkWinVlcBridgeReady}
-                        className="rounded-lg border border-zinc-700 bg-black px-2 py-1 text-zinc-300 hover:text-white"
-                      >
-                        ✓ Kurdum
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 

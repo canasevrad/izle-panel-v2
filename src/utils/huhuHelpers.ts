@@ -290,11 +290,35 @@ export function unwrapExternalStreamWithMeta(rawUrl: string): {
     };
   }
 
+  // Eger kaynak sabit bir Huhu/Kool/Vavoo/Oha adresi ise (https://huhu.to/live/play/3295699287),
+  // VLC ham /live/play/ sayfasini dogrudan acamayacagi icin gercek .m3u8 akis koprusune cevir:
+  const directHuhu = parseHuhuPlayTarget(fullUrl);
+  if (directHuhu) {
+    const workerBase = getHuhuWorkerBaseUrl();
+    if (workerBase) {
+      return {
+        streamUrl: buildWorkerPlayUrl(workerBase, directHuhu),
+        referer: '',
+      };
+    }
+    return {
+      streamUrl: `${baseOrigin}/api/stream?mode=play&domain=${encodeURIComponent(
+        directHuhu.baseDomain,
+      )}&id=${encodeURIComponent(directHuhu.channelId)}&type=m3u8`,
+      referer: '',
+    };
+  }
+
   try {
     const parsed = new URL(fullUrl);
     if (parsed.pathname === '/api/stream') {
       const mode = (parsed.searchParams.get('mode') || '').toLowerCase();
-      if (mode === 'portal' || mode === 'play') {
+      if (mode === 'portal') {
+        // VLC tek URL actigi icin fmt=ts (415 HLS reddi) kisitini kaldir; api/stream.js HLS veya TS'i otomatik dondursun
+        parsed.searchParams.delete('fmt');
+        return { streamUrl: parsed.href, referer: '' };
+      }
+      if (mode === 'play') {
         return { streamUrl: parsed.href, referer: '' };
       }
 
