@@ -3183,6 +3183,13 @@ export default async function handler(req, res) {
                 password,
               )}/${streamId}.${ext}`,
               group: catName,
+              ...(raw?.plot || raw?.description
+                ? { plot: String(raw.plot || raw.description).trim() }
+                : {}),
+              ...(/^\d+$/.test(String(raw?.tmdb || raw?.tmdb_id || '').trim()) &&
+              String(raw?.tmdb || raw?.tmdb_id || '').trim() !== '0'
+                ? { tmdbId: String(raw?.tmdb || raw?.tmdb_id).trim() }
+                : {}),
             },
           });
         }

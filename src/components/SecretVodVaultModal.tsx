@@ -34,7 +34,6 @@ import {
   setupSecretNightPin,
   toggleSecretSavedVod,
   verifySecretNightPin,
-  type SecretDiscoverFlavor,
   type SecretDiscoverMovieItem,
   type SecretSavedVodEntry,
   type SecretServerVodCandidate,
@@ -123,13 +122,7 @@ export function SecretVodVaultModal({
   );
   const describeReqSeqRef = useRef<number>(0);
 
-  // TMDB Gizli Gece Kesfi Durumlari
-  const [discoverFlavor, setDiscoverFlavorState] = useState<SecretDiscoverFlavor>(
-    () => secretVodRuntimeCache.discoverFlavor,
-  );
-  const [discoverMinRating, setDiscoverMinRatingState] = useState<number>(
-    () => secretVodRuntimeCache.discoverMinRating,
-  );
+  // TMDB Gizli Gece Kesfi (🔥 Gece Seckisi) Durumlari
   const [discoverPage, setDiscoverPageState] = useState<number>(
     () => secretVodRuntimeCache.discoverPage,
   );
@@ -449,46 +442,32 @@ export function SecretVodVaultModal({
     setScanProgressText,
   ]);
 
-  const loadDiscoverFeed = useCallback(
-    async (pageToLoad: number, flavorToUse: SecretDiscoverFlavor, minRat: number) => {
-      setIsLoadingDiscover(true);
-      const feed = await fetchSecretNightDiscoverFeed({
-        flavor: flavorToUse,
-        page: pageToLoad,
-        minRating: minRat,
-      });
-      setIsLoadingDiscover(false);
-      secretVodRuntimeCache.discoverItems = feed.items;
-      secretVodRuntimeCache.discoverVia = feed.via;
-      secretVodRuntimeCache.discoverPage = pageToLoad;
-      setDiscoverItemsState(feed.items);
-      setDiscoverViaState(feed.via);
-      setDiscoverPageState(pageToLoad);
-      if (feed.items[0]) {
-        secretVodRuntimeCache.selectedDiscoverMovie = feed.items[0];
-        secretVodRuntimeCache.matchedDiscoverStreams = [];
-        setSelectedDiscoverMovieState(feed.items[0]);
-        setMatchedDiscoverStreamsState([]);
-      }
-    },
-    [],
-  );
+  const loadDiscoverFeed = useCallback(async (pageToLoad: number) => {
+    setIsLoadingDiscover(true);
+    const feed = await fetchSecretNightDiscoverFeed({
+      page: pageToLoad,
+    });
+    setIsLoadingDiscover(false);
+    secretVodRuntimeCache.discoverItems = feed.items;
+    secretVodRuntimeCache.discoverVia = feed.via;
+    secretVodRuntimeCache.discoverPage = pageToLoad;
+    setDiscoverItemsState(feed.items);
+    setDiscoverViaState(feed.via);
+    setDiscoverPageState(pageToLoad);
+    if (feed.items[0]) {
+      secretVodRuntimeCache.selectedDiscoverMovie = feed.items[0];
+      secretVodRuntimeCache.matchedDiscoverStreams = [];
+      setSelectedDiscoverMovieState(feed.items[0]);
+      setMatchedDiscoverStreamsState([]);
+    }
+  }, []);
 
   useEffect(() => {
     if (!isOpen || !isUnlocked || activeTab !== 'tmdb_night') return;
     if (discoverItems.length === 0 && !isLoadingDiscover) {
-      void loadDiscoverFeed(1, discoverFlavor, discoverMinRating);
+      void loadDiscoverFeed(1);
     }
-  }, [
-    activeTab,
-    discoverFlavor,
-    discoverItems.length,
-    discoverMinRating,
-    isLoadingDiscover,
-    isOpen,
-    isUnlocked,
-    loadDiscoverFeed,
-  ]);
+  }, [activeTab, discoverItems.length, isLoadingDiscover, isOpen, isUnlocked, loadDiscoverFeed]);
 
   const handleFindDiscoverMovieInIptv = useCallback(
     async (movie: SecretDiscoverMovieItem) => {
@@ -580,7 +559,7 @@ export function SecretVodVaultModal({
     setSavedCustomTmdbApiKey(tmdbKeyDraft);
     setSettingsNotice('✓ TMDB API anahtari kaydedildi. Kesif listesi yenileniyor...');
     if (activeTab === 'tmdb_night') {
-      void loadDiscoverFeed(1, discoverFlavor, discoverMinRating);
+      void loadDiscoverFeed(1);
     }
   };
 
@@ -835,7 +814,7 @@ export function SecretVodVaultModal({
                       : 'text-zinc-300 hover:bg-zinc-900'
                   }`}
                 >
-                  🌙 Ne Izlesem TMDB Gizli Kesif
+                  🔥 Gece Seckisi
                 </button>
                 <button
                   type="button"
@@ -1211,65 +1190,27 @@ export function SecretVodVaultModal({
               </div>
             )}
 
-            {/* SEKME 2: NE IZLESEM TARZI TMDB GIZLI GECE KESFI + IPTV ESLESTIRME */}
+            {/* SEKME 2: NE IZLESEM GECE SECKISI + IPTV ESLESTIRME (Sade & Filtresiz) */}
             {activeTab === 'tmdb_night' && (
               <div className="space-y-4 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-800 bg-black/75 p-3">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {(
-                      [
-                        { key: 'all', label: '🔥 Gece Seckisi' },
-                        { key: 'erotic_cinema', label: '🍷 Erotik Sinema & Kult' },
-                        { key: 'thriller_affair', label: '🕵️ Tutku & Gerilim' },
-                        { key: 'explicit_adult', label: '🔞 +18 Explicit' },
-                      ] as const
-                    ).map((fl) => (
-                      <button
-                        key={fl.key}
-                        type="button"
-                        onClick={() => {
-                          secretVodRuntimeCache.discoverFlavor = fl.key;
-                          setDiscoverFlavorState(fl.key);
-                          void loadDiscoverFeed(1, fl.key, discoverMinRating);
-                        }}
-                        className={`rounded-lg border px-2.5 py-1.5 font-bold transition ${
-                          discoverFlavor === fl.key
-                            ? 'border-rose-400 bg-rose-500/25 text-rose-100'
-                            : 'border-zinc-800 bg-zinc-900 text-zinc-400 hover:text-white'
-                        }`}
-                      >
-                        {fl.label}
-                      </button>
-                    ))}
+                  <div className="flex items-center gap-2">
+                    <span className="rounded-lg border border-rose-400 bg-rose-500/25 px-3 py-1.5 font-extrabold text-rose-100">
+                      🔥 Gece Seckisi
+                    </span>
+                    <span className="hidden text-[11px] text-zinc-400 sm:inline">
+                      Ne Izlesem Gizli Mod • Kademeli +18 &amp; Erotik Secki
+                    </span>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <select
-                      value={String(discoverMinRating)}
-                      onChange={(e) => {
-                        const val = Number(e.target.value) || 0;
-                        secretVodRuntimeCache.discoverMinRating = val;
-                        setDiscoverMinRatingState(val);
-                        void loadDiscoverFeed(1, discoverFlavor, val);
-                      }}
-                      className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-200"
-                    >
-                      <option value="0">Tum Puanlar</option>
-                      <option value="5">★ 5.0+ Puan</option>
-                      <option value="6">★ 6.0+ Puan</option>
-                    </select>
-
-                    <button
-                      type="button"
-                      disabled={isLoadingDiscover}
-                      onClick={() =>
-                        void loadDiscoverFeed(discoverPage + 1, discoverFlavor, discoverMinRating)
-                      }
-                      className="rounded-lg bg-rose-500 px-3 py-1.5 font-extrabold text-white hover:bg-rose-400 disabled:opacity-50"
-                    >
-                      {isLoadingDiscover ? '⏳ Cekiliyor...' : '🎲 Yeni Gece Seckisi Cek'}
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={isLoadingDiscover}
+                    onClick={() => void loadDiscoverFeed(discoverPage + 1)}
+                    className="rounded-lg bg-rose-500 px-3.5 py-1.5 font-extrabold text-white transition hover:bg-rose-400 disabled:opacity-50"
+                  >
+                    {isLoadingDiscover ? '⏳ Cekiliyor...' : '🎲 Yeni Gece Seckisi Cek'}
+                  </button>
                 </div>
 
                 {discoverVia === 'cinemeta-fallback' && (
@@ -1430,6 +1371,11 @@ export function SecretVodVaultModal({
                             loading="lazy"
                             className="h-full w-full object-cover"
                           />
+                        )}
+                        {movie.contentTags[0] && (
+                          <span className="absolute left-1.5 top-1.5 rounded border border-rose-400/70 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-rose-100">
+                            {movie.contentTags[0]}
+                          </span>
                         )}
                         {movie.rating && (
                           <span className="absolute bottom-1.5 left-1.5 rounded bg-black/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">

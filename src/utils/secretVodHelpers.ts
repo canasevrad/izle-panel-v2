@@ -22,7 +22,29 @@ const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
 const DEFAULT_FALLBACK_TMDB_API_KEY = '1686a512f225cfc665c2ffbb6009dec8';
 
 export type SecretVaultTab = 'pool_scanner' | 'tmdb_night' | 'saved';
-export type SecretDiscoverFlavor = 'all' | 'erotic_cinema' | 'thriller_affair' | 'explicit_adult';
+
+export type NeIzlesemNightTier = 'intense' | 'explicit_scene' | 'seductive';
+
+export type VodNightBadgeInfo = {
+  tier: NeIzlesemNightTier;
+  badge: string;
+  ageRating: string;
+  shieldTags: string[];
+  overviewTr: string;
+  title: string;
+  year: string;
+  rating: string;
+};
+
+export type VodNightBatchCandidate = {
+  lookupKey: string;
+  title: string;
+  year?: string;
+  kind: 'vod' | 'series';
+  tmdbId?: string;
+  group?: string;
+  plot?: string;
+};
 
 export type SecretVodContentMeta = {
   title: string;
@@ -329,13 +351,12 @@ export const secretVodRuntimeCache: {
   spotlightMeta: SecretVodContentMeta | null;
   spotlightHistory: SecretServerVodCandidate[];
   seenRandomUids: Set<string>;
-  discoverFlavor: SecretDiscoverFlavor;
-  discoverMinRating: number;
   discoverPage: number;
   discoverItems: SecretDiscoverMovieItem[];
   discoverVia: string;
   selectedDiscoverMovie: SecretDiscoverMovieItem | null;
   matchedDiscoverStreams: SecretServerVodCandidate[];
+  nightBadgesByKey: Map<string, VodNightBadgeInfo | null>;
 } = {
   isUnlocked: false,
   isModalOpen: false,
@@ -350,13 +371,12 @@ export const secretVodRuntimeCache: {
   spotlightMeta: null,
   spotlightHistory: [],
   seenRandomUids: new Set<string>(),
-  discoverFlavor: 'all',
-  discoverMinRating: 0,
   discoverPage: 1,
   discoverItems: [],
   discoverVia: '',
   selectedDiscoverMovie: null,
   matchedDiscoverStreams: [],
+  nightBadgesByKey: new Map<string, VodNightBadgeInfo | null>(),
 };
 
 export function lockSecretVodRuntimeSession(): void {
@@ -369,6 +389,68 @@ export function lockSecretVodRuntimeSession(): void {
   secretVodRuntimeCache.selectedDiscoverMovie = null;
   secretVodRuntimeCache.matchedDiscoverStreams = [];
   secretVodRuntimeCache.seenRandomUids.clear();
+  secretVodRuntimeCache.nightBadgesByKey.clear();
+}
+
+export function buildVodNightLookupKey(params: {
+  kind: 'vod' | 'series';
+  name: string;
+  year?: string;
+  tmdbId?: string;
+}): string {
+  const tmdb = (params.tmdbId || '').trim();
+  if (/^\d+$/.test(tmdb) && tmdb !== '0') {
+    return `${params.kind}:tmdb:${tmdb}`;
+  }
+  const cleanName = String(params.name || '')
+    .toLowerCase()
+    .replace(/\b(?:4k|uhd|fhd|hd|1080p|720p|hevc|dual|multi|dublaj|altyazili|altyazi|tr)\b/gi, '')
+    .replace(/[^a-z0-9ğüşıöç]/gi, '')
+    .slice(0, 48);
+  const yr = String(params.year || '').slice(0, 4);
+  return `${params.kind}:t:${cleanName}:${yr}`;
+}
+
+export function getNightBadgeVisualClasses(tier: NeIzlesemNightTier): string {
+  if (tier === 'intense') {
+    return 'border-rose-400/85 bg-rose-950/95 text-rose-100 hover:border-rose-300 hover:bg-rose-900/95';
+  }
+  if (tier === 'explicit_scene') {
+    return 'border-fuchsia-400/80 bg-fuchsia-950/95 text-fuchsia-100 hover:border-fuchsia-300 hover:bg-fuchsia-900/95';
+  }
+  return 'border-amber-400/80 bg-amber-950/95 text-amber-100 hover:border-amber-300 hover:bg-amber-900/95';
+}
+
+export async function fetchVodNightBadgesBatchClient(
+  candidates: VodNightBatchCandidate[],
+): Promise<Record<string, VodNightBadgeInfo | null>> {
+  if (candidates.length === 0) return {};
+  const customTmdb = getSavedCustomTmdbApiKey();
+
+  try {
+    const res = await fetch('/api/cinema?action=night_badges_batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        tmdbKey: customTmdb,
+        items: candidates.slice(0, 16),
+      }),
+    });
+    const data = (await res.json()) as {
+      ok?: boolean;
+      badges?: Record<string, VodNightBadgeInfo | null>;
+    };
+    const out = data?.ok && data.badges && typeof data.badges === 'object' ? data.badges : {};
+    for (const c of candidates) {
+      const val = Object.prototype.hasOwnProperty.call(out, c.lookupKey)
+        ? out[c.lookupKey] ?? null
+        : null;
+      secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, val);
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 // 1. Sunucu Havuzundaki Tum Aktif Xtream / STB Portal / M3U Sunucularindan Gizli (+18 / Adult) VOD Filmleri Tarar:
@@ -628,12 +710,9 @@ export async function fetchSecretVodFullDescription(
   return fallbackMeta;
 }
 
-// 3. Ne Izlesem Tarzi TMDB Gizli Gece Modu Kesif Akisi:
+// 3. Ne Izlesem Tarzi TMDB Gizli Gece Modu "🔥 Gece Seckisi" Kesif Akisi:
 export async function fetchSecretNightDiscoverFeed(params: {
-  flavor: SecretDiscoverFlavor;
   page: number;
-  minRating?: number;
-  yearFrom?: string;
 }): Promise<{
   items: SecretDiscoverMovieItem[];
   totalPages: number;
@@ -642,10 +721,8 @@ export async function fetchSecretNightDiscoverFeed(params: {
   const customTmdb = getSavedCustomTmdbApiKey();
   const qs = new URLSearchParams({
     action: 'secret_discover',
-    flavor: params.flavor,
+    flavor: 'all',
     page: String(params.page),
-    ...(params.minRating && params.minRating > 0 ? { minRating: String(params.minRating) } : {}),
-    ...(params.yearFrom ? { yearFrom: params.yearFrom } : {}),
     ...(customTmdb ? { tmdbKey: customTmdb } : {}),
   });
 

@@ -13,6 +13,13 @@ import {
 } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import { getSourceVariantLabel, isDirectMediaUrl } from '../utils/streamHelpers';
+import {
+  buildVodNightLookupKey,
+  fetchVodNightBadgesBatchClient,
+  getNightBadgeVisualClasses,
+  secretVodRuntimeCache,
+  type VodNightBatchCandidate,
+} from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
 import {
   CinemaEditorModal,
@@ -112,6 +119,7 @@ export function CinemaHubSection({
   const [isClearingArchive, setIsClearingArchive] = useState(false);
   const [archiveNotice, setArchiveNotice] = useState('');
   const [focusedCardIndex, setFocusedCardIndex] = useState<number>(-1);
+  const [cinemaNightTick, setCinemaNightTick] = useState<number>(0);
 
   const cardRefs = useRef<Record<string, HTMLElement | null>>({});
 
@@ -178,6 +186,44 @@ export function CinemaHubSection({
     () => new Map(customCinemaSources.map((s) => [s.id, s])),
     [customCinemaSources],
   );
+
+  useEffect(() => {
+    if (!isAdmin || !secretVodRuntimeCache.isUnlocked || customCinemaSources.length === 0) {
+      return;
+    }
+    const pending: VodNightBatchCandidate[] = [];
+    for (const src of customCinemaSources.slice(0, 28)) {
+      const mType = src.cinemaMeta?.mediaType === 'series' ? 'series' : 'vod';
+      const lKey = buildVodNightLookupKey({
+        kind: mType,
+        name: src.name,
+        year: src.cinemaMeta?.year,
+        tmdbId: src.cinemaMeta?.tmdbId,
+      });
+      if (secretVodRuntimeCache.nightBadgesByKey.has(lKey)) continue;
+      pending.push({
+        lookupKey: lKey,
+        title: src.name,
+        year: src.cinemaMeta?.year,
+        kind: mType,
+        tmdbId: src.cinemaMeta?.tmdbId,
+        plot: src.cinemaMeta?.overview,
+      });
+    }
+    if (pending.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (let i = 0; i < pending.length; i += 14) {
+        if (cancelled || !secretVodRuntimeCache.isUnlocked) break;
+        await fetchVodNightBadgesBatchClient(pending.slice(i, i + 14));
+        if (!cancelled) setCinemaNightTick((v) => v + 1);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [customCinemaSources, isAdmin]);
 
   const continueWatchingItems = useMemo(() => {
     const out: Array<{ source: StreamSource; progress: CinemaWatchProgress }> = [];
@@ -735,6 +781,17 @@ export function CinemaHubSection({
                   const isFocused = focusedCardIndex === idx;
                   const streamCount = source.urls?.length ?? 1;
                   const primaryTag = meta?.variantLabels?.[0] ?? '';
+                  const cinNightBadge =
+                    isAdmin && secretVodRuntimeCache.isUnlocked && cinemaNightTick >= 0
+                      ? secretVodRuntimeCache.nightBadgesByKey.get(
+                          buildVodNightLookupKey({
+                            kind: meta?.mediaType === 'series' ? 'series' : 'vod',
+                            name: source.name,
+                            year: meta?.year,
+                            tmdbId: meta?.tmdbId,
+                          }),
+                        ) ?? null
+                      : null;
 
                   return (
                     <article
@@ -774,13 +831,23 @@ export function CinemaHubSection({
                         )}
 
                         <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
-                          {meta?.rating ? (
-                            <span className="rounded-md border border-amber-400/40 bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                              ★ {meta.rating}
-                            </span>
-                          ) : (
-                            <span />
-                          )}
+                          <div className="flex flex-col items-start gap-1">
+                            {meta?.rating && (
+                              <span className="rounded-md border border-amber-400/40 bg-zinc-950/85 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                                ★ {meta.rating}
+                              </span>
+                            )}
+                            {cinNightBadge && (
+                              <span
+                                title={`${cinNightBadge.badge} • ${cinNightBadge.shieldTags.join(' • ')}`}
+                                className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold shadow ${getNightBadgeVisualClasses(
+                                  cinNightBadge.tier,
+                                )}`}
+                              >
+                                {cinNightBadge.badge}
+                              </span>
+                            )}
+                          </div>
 
                           <div className="flex items-center gap-1">
                             <button

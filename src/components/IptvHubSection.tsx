@@ -9,6 +9,10 @@ import {
 } from 'react';
 import type { StorageMode } from '../types/stream';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
+import {
+  detectClientOsPlatform,
+  launchStreamInExternalPlayer,
+} from '../utils/externalPlayerLauncher';
 import { normalizeSearchText } from '../utils/favorites';
 import {
   absorbCatalogItemsIntoFavorites,
@@ -92,10 +96,15 @@ import {
 } from '../utils/iptvHelpers';
 
 import {
+  buildVodNightLookupKey,
+  fetchVodNightBadgesBatchClient,
+  getNightBadgeVisualClasses,
   isExplicitAdultCatalogItem,
   isExplicitAdultFolderName,
   lockSecretVodRuntimeSession,
   secretVodRuntimeCache,
+  type VodNightBadgeInfo,
+  type VodNightBatchCandidate,
 } from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
 import { SecretVodVaultModal } from './SecretVodVaultModal';
@@ -378,11 +387,42 @@ export function IptvHubSection({
     setIsSecretSessionUnlockedState(next);
   }, []);
 
+  const [nightBadgeVersion, setNightBadgeVersion] = useState<number>(0);
+  const [onlyShowNightBadgedVods, setOnlyShowNightBadgedVods] = useState<boolean>(false);
+  const [inspectedNightVod, setInspectedNightVod] = useState<{
+    item: IptvCatalogItem;
+    badgeInfo: VodNightBadgeInfo;
+  } | null>(null);
+  const inFlightNightKeysRef = useRef<Set<string>>(new Set());
+  const clientOsForNight = useMemo(() => detectClientOsPlatform(), []);
+
   const handleLockSecretSessionCompletely = useCallback(() => {
     lockSecretVodRuntimeSession();
+    inFlightNightKeysRef.current.clear();
+    setInspectedNightVod(null);
+    setOnlyShowNightBadgedVods(false);
+    setNightBadgeVersion((v) => v + 1);
     setIsSecretSessionUnlockedState(false);
     setIsSecretModalOpenState(false);
   }, []);
+
+  const readNightBadgeForCatalogItem = useCallback(
+    (item: IptvCatalogItem): VodNightBadgeInfo | null => {
+      if (!isSecretSessionUnlocked || (item.kind !== 'vod' && item.kind !== 'series')) {
+        return null;
+      }
+      if (isFakeSeparatorItemTitle(item.name)) return null;
+      if (nightBadgeVersion < 0) return null;
+      const lKey = buildVodNightLookupKey({
+        kind: item.kind,
+        name: item.name,
+        year: item.year,
+        tmdbId: item.tmdbId,
+      });
+      return secretVodRuntimeCache.nightBadgesByKey.get(lKey) ?? null;
+    },
+    [isSecretSessionUnlocked, nightBadgeVersion],
+  );
   const isBackgroundRebindingFavsRef = useRef<boolean>(false);
   const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
   const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
@@ -2597,8 +2637,13 @@ export function IptvHubSection({
       working = working.filter((item) => Boolean(findMatchingFavoriteForCatalogItem(item)));
     }
 
+    if (isSecretSessionUnlocked && onlyShowNightBadgedVods) {
+      working = working.filter((item) => Boolean(readNightBadgeForCatalogItem(item)));
+    }
+
     const sorted = sortIptvItemsPreservingBatches(working, prioritizeTrFolders);
-    const capped = q || onlyShowFavItems ? sorted.slice(0, 1500) : sorted;
+    const capped =
+      q || onlyShowFavItems || onlyShowNightBadgedVods ? sorted.slice(0, 1500) : sorted;
 
     if (!prioritizeFavItems || onlyShowFavItems || favoriteByLookupKeyMap.size === 0) {
       return capped;
@@ -2621,8 +2666,10 @@ export function IptvHubSection({
     itemSearch,
     items,
     onlyShowFavItems,
+    onlyShowNightBadgedVods,
     prioritizeFavItems,
     prioritizeTrFolders,
+    readNightBadgeForCatalogItem,
     rawM3uAllItems,
     selectedServer,
   ]);
@@ -2883,6 +2930,89 @@ export function IptvHubSection({
   );
   const activeRenderedList = isGlobalSearchActive ? renderedGlobalResults : renderedFolderItems;
 
+  const folderNightBadgeMatchCount = useMemo(() => {
+    if (!isSecretSessionUnlocked || (browseKind !== 'vod' && browseKind !== 'series')) {
+      return 0;
+    }
+    let cnt = 0;
+    for (const it of items) {
+      if (readNightBadgeForCatalogItem(it)) cnt += 1;
+    }
+    return cnt;
+  }, [browseKind, isSecretSessionUnlocked, items, readNightBadgeForCatalogItem]);
+
+  // Gece Modu acikken ekrandaki normal VOD film ve dizileri arka planda otomatik tarayip
+  // Ne Izlesem Gizli Mod etiketlerini (🔥 Cazibeli | 💋 Acik Sahne | 🔞 Yogun Erotizm) yapistirir!
+  useEffect(() => {
+    if (!isSecretSessionUnlocked || activeRenderedList.length === 0) return;
+
+    const pendingMap = new Map<string, VodNightBatchCandidate>();
+    for (const item of activeRenderedList) {
+      if (item.kind !== 'vod' && item.kind !== 'series') continue;
+      if (!item.name || isFakeSeparatorItemTitle(item.name)) continue;
+
+      const lKey = buildVodNightLookupKey({
+        kind: item.kind,
+        name: item.name,
+        year: item.year,
+        tmdbId: item.tmdbId,
+      });
+      if (secretVodRuntimeCache.nightBadgesByKey.has(lKey)) continue;
+      if (inFlightNightKeysRef.current.has(lKey)) continue;
+      if (!pendingMap.has(lKey)) {
+        pendingMap.set(lKey, {
+          lookupKey: lKey,
+          title: item.name,
+          year: item.year,
+          kind: item.kind,
+          tmdbId: item.tmdbId,
+          group: item.group,
+          plot: item.plot,
+        });
+      }
+    }
+
+    const pendingList = Array.from(pendingMap.values());
+    if (pendingList.length === 0) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const CHUNK_SIZE = 14;
+        for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
+          if (cancelled || !secretVodRuntimeCache.isUnlocked) break;
+          const chunk = pendingList
+            .slice(i, i + CHUNK_SIZE)
+            .filter(
+              (c) =>
+                !secretVodRuntimeCache.nightBadgesByKey.has(c.lookupKey) &&
+                !inFlightNightKeysRef.current.has(c.lookupKey),
+            );
+          if (chunk.length === 0) continue;
+
+          for (const c of chunk) {
+            inFlightNightKeysRef.current.add(c.lookupKey);
+          }
+          try {
+            await fetchVodNightBadgesBatchClient(chunk);
+          } finally {
+            for (const c of chunk) {
+              inFlightNightKeysRef.current.delete(c.lookupKey);
+            }
+          }
+          if (!cancelled && secretVodRuntimeCache.isUnlocked) {
+            setNightBadgeVersion((v) => v + 1);
+          }
+        }
+      })();
+    }, 240);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeRenderedList, isSecretSessionUnlocked]);
+
   const isCompactLiveGridActive = isGlobalSearchActive
     ? globalKindFilter === 'live' ||
       (renderedGlobalResults.length > 0 &&
@@ -3098,6 +3228,13 @@ export function IptvHubSection({
   useEffect(() => {
     function handleIptvTvKeys(event: KeyboardEvent) {
       if (isSecretModalOpen) return;
+      if (inspectedNightVod) {
+        if (event.key === 'Escape' || isRemoteBackKey(event)) {
+          event.preventDefault();
+          setInspectedNightVod(null);
+        }
+        return;
+      }
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
 
       const target = event.target as HTMLElement | null;
@@ -3239,7 +3376,9 @@ export function IptvHubSection({
     folderPagination?.hasMoreOnServer,
     handleLoadMoreFolderItems,
     handleOpenItem,
+    inspectedNightVod,
     isCompactLiveGridActive,
+    isSecretModalOpen,
     isGlobalSearchActive,
     launchSeriesEpisodeWithQueue,
     onSwitchToLiveTv,
@@ -4514,6 +4653,7 @@ export function IptvHubSection({
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const matchedFav = findMatchingFavoriteForCatalogItem(item);
                     const isFav = Boolean(matchedFav);
+                    const nightBadge = readNightBadgeForCatalogItem(item);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
                     const isTr = isTurkishPriorityItem(item);
                     const isLastPlayed = lastPlayedItemId === item.id;
@@ -4679,29 +4819,51 @@ export function IptvHubSection({
                           )}
 
                           <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
-                            <div className="flex flex-wrap items-center gap-1">
-                              {isTr && (
-                                <span className="rounded border border-emerald-400/70 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-emerald-200">
-                                  🇹🇷 TR
-                                </span>
-                              )}
-                              <span
-                                className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
-                                  item.kind === 'live'
-                                    ? 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
+                            <div className="flex flex-col items-start gap-1">
+                              <div className="flex flex-wrap items-center gap-1">
+                                {isTr && (
+                                  <span className="rounded border border-emerald-400/70 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-emerald-200">
+                                    🇹🇷 TR
+                                  </span>
+                                )}
+                                <span
+                                  className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                    item.kind === 'live'
+                                      ? 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
+                                      : item.kind === 'series'
+                                      ? 'border-purple-400/60 bg-zinc-950/90 text-purple-200'
+                                      : extUpper === 'MP4'
+                                      ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
+                                      : 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
+                                  }`}
+                                >
+                                  {item.kind === 'live'
+                                    ? 'CANLI'
                                     : item.kind === 'series'
-                                    ? 'border-purple-400/60 bg-zinc-950/90 text-purple-200'
-                                    : extUpper === 'MP4'
-                                    ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
-                                    : 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
-                                }`}
-                              >
-                                {item.kind === 'live'
-                                  ? 'CANLI'
-                                  : item.kind === 'series'
-                                  ? 'DIZI'
-                                  : extUpper}
-                              </span>
+                                    ? 'DIZI'
+                                    : extUpper}
+                                </span>
+                              </div>
+
+                              {nightBadge && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setInspectedNightVod({ item, badgeInfo: nightBadge });
+                                  }}
+                                  title={`${nightBadge.badge}${
+                                    nightBadge.shieldTags.length > 0
+                                      ? ` • ${nightBadge.shieldTags.join(' • ')}`
+                                      : ''
+                                  } — Icerigi okumak icin tiklayin`}
+                                  className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold shadow transition ${getNightBadgeVisualClasses(
+                                    nightBadge.tier,
+                                  )}`}
+                                >
+                                  {nightBadge.badge}
+                                </button>
+                              )}
                             </div>
 
                             {item.kind !== 'series' && (
@@ -4898,6 +5060,24 @@ export function IptvHubSection({
                   🇹🇷 TR Ustte: {prioritizeTrFolders ? 'Acik' : 'Orijinal Sira'}
                 </button>
 
+                {isSecretSessionUnlocked && (browseKind === 'vod' || browseKind === 'series') && (
+                  <button
+                    type="button"
+                    onClick={() => setOnlyShowNightBadgedVods((v) => !v)}
+                    className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                      onlyShowNightBadgedVods
+                        ? 'border-rose-400 bg-rose-500 font-extrabold text-white'
+                        : folderNightBadgeMatchCount > 0
+                        ? 'border-rose-400/70 bg-rose-500/15 text-rose-100 hover:border-rose-300'
+                        : 'border-zinc-800 bg-black text-rose-200/80 hover:border-rose-400/60'
+                    }`}
+                    title="Gece Modu acikken bu klasordeki normal filmler otomatik taranir; tiklayinca sadece 🔥 Cazibeli / 💋 Acik Sahne / 🔞 Yogun Erotizm etiketli yapimlari suzer"
+                  >
+                    🌙 Gece Etiketli
+                    {folderNightBadgeMatchCount > 0 ? ` (${folderNightBadgeMatchCount})` : ''}
+                  </button>
+                )}
+
                 {iptvFavorites.length > 0 && (
                   <>
                     <button
@@ -5005,14 +5185,19 @@ export function IptvHubSection({
               ) : renderedFolderItems.length === 0 ? (
                 <div className="space-y-2 py-10 text-center text-xs text-zinc-500">
                   <p>
-                    {onlyShowFavItems
+                    {onlyShowNightBadgedVods
+                      ? 'Bu klasorde simdilik Gece Modu (🔥 / 💋 / 🔞) etiketi alan yapim bulunamadi.'
+                      : onlyShowFavItems
                       ? 'Bu klasorde favorilerinizle eslesen kanal bulunamadi.'
                       : 'Bu klasorde gosterilecek icerik bulunamadi.'}
                   </p>
-                  {onlyShowFavItems && (
+                  {(onlyShowFavItems || onlyShowNightBadgedVods) && (
                     <button
                       type="button"
-                      onClick={() => setOnlyShowFavItems(false)}
+                      onClick={() => {
+                        setOnlyShowFavItems(false);
+                        setOnlyShowNightBadgedVods(false);
+                      }}
                       className="rounded-lg border border-amber-400/50 bg-amber-500/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:border-amber-300"
                     >
                       Tum Klasor Icerigini Goster
@@ -5033,6 +5218,7 @@ export function IptvHubSection({
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const matchedFav = findMatchingFavoriteForCatalogItem(item);
                     const isFav = Boolean(matchedFav);
+                    const nightBadge = readNightBadgeForCatalogItem(item);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
                     const isSeparatorRow = isFakeSeparatorItemTitle(item.name);
                     const isLastPlayed = lastPlayedItemId === item.id;
@@ -5175,6 +5361,8 @@ export function IptvHubSection({
                             ? 'border-cyan-400 bg-cyan-950/25 ring-2 ring-cyan-400/60'
                             : isSeparatorRow
                             ? 'border-amber-500/50 bg-amber-950/20 hover:border-amber-400'
+                            : nightBadge
+                            ? 'border-rose-500/60 bg-black/85 hover:border-rose-400'
                             : 'border-zinc-800 bg-black/80 hover:border-emerald-400/80'
                         }`}
                       >
@@ -5209,23 +5397,45 @@ export function IptvHubSection({
                           )}
 
                           <div className="absolute inset-x-2 top-2 flex items-start justify-between gap-1">
-                            <span
-                              className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
-                                isSeparatorRow
-                                  ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
-                                  : extUpper === 'MP4'
-                                  ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
-                                  : extUpper === 'MKV'
-                                  ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
-                                  : 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
-                              }`}
-                            >
-                              {isSeparatorRow
-                                ? 'AYRAC'
-                                : item.kind === 'series'
-                                ? 'DIZI'
-                                : extUpper}
-                            </span>
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                className={`rounded border px-1.5 py-0.5 text-[9.5px] font-extrabold ${
+                                  isSeparatorRow
+                                    ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
+                                    : extUpper === 'MP4'
+                                    ? 'border-emerald-400/60 bg-zinc-950/90 text-emerald-300'
+                                    : extUpper === 'MKV'
+                                    ? 'border-amber-400/60 bg-zinc-950/90 text-amber-200'
+                                    : 'border-cyan-400/60 bg-zinc-950/90 text-cyan-200'
+                                }`}
+                              >
+                                {isSeparatorRow
+                                  ? 'AYRAC'
+                                  : item.kind === 'series'
+                                  ? 'DIZI'
+                                  : extUpper}
+                              </span>
+
+                              {nightBadge && !isSeparatorRow && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setInspectedNightVod({ item, badgeInfo: nightBadge });
+                                  }}
+                                  title={`${nightBadge.badge}${
+                                    nightBadge.shieldTags.length > 0
+                                      ? ` • ${nightBadge.shieldTags.join(' • ')}`
+                                      : ''
+                                  } — Icerigi okumak icin tiklayin`}
+                                  className={`rounded-md border px-1.5 py-0.5 text-[9.5px] font-extrabold shadow transition ${getNightBadgeVisualClasses(
+                                    nightBadge.tier,
+                                  )}`}
+                                >
+                                  {nightBadge.badge}
+                                </button>
+                              )}
+                            </div>
 
                             {item.kind === 'vod' && (
                               <div className="flex items-center gap-1">
@@ -5443,6 +5653,125 @@ export function IptvHubSection({
                   </div>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Normal VOD / Dizi Uzerindeki Gizli Mod Etiketine Tiklandiginda Acilan Icerik Kalkani Karti */}
+      {isSecretSessionUnlocked && inspectedNightVod && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-3 sm:p-6"
+          onClick={() => setInspectedNightVod(null)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl space-y-3.5 rounded-2xl border border-rose-500/50 bg-zinc-950 p-4 text-xs text-zinc-100 shadow-2xl sm:p-5"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-zinc-800 pb-3">
+              <div className="flex items-start gap-3">
+                {inspectedNightVod.item.poster && (
+                  <img
+                    src={inspectedNightVod.item.poster}
+                    alt={inspectedNightVod.item.name}
+                    className="h-20 w-14 shrink-0 rounded-lg border border-zinc-800 object-cover"
+                  />
+                )}
+                <div className="space-y-1">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded-md border px-2 py-0.5 text-[11px] font-extrabold ${getNightBadgeVisualClasses(
+                        inspectedNightVod.badgeInfo.tier,
+                      )}`}
+                    >
+                      {inspectedNightVod.badgeInfo.badge}
+                    </span>
+                    {inspectedNightVod.badgeInfo.rating && (
+                      <span className="rounded-md border border-amber-400/50 bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-bold text-amber-200">
+                        ★ {inspectedNightVod.badgeInfo.rating}
+                      </span>
+                    )}
+                    {inspectedNightVod.badgeInfo.year && (
+                      <span className="rounded-md border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                        {inspectedNightVod.badgeInfo.year}
+                      </span>
+                    )}
+                  </div>
+                  <h3 className="text-sm font-extrabold text-white sm:text-base">
+                    {inspectedNightVod.badgeInfo.title || inspectedNightVod.item.name}
+                  </h3>
+                  <p className="text-[11px] text-zinc-400">
+                    {inspectedNightVod.item.name}
+                  </p>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setInspectedNightVod(null)}
+                className="rounded-lg border border-zinc-700 px-2 py-1 text-xs text-zinc-400 hover:text-white"
+              >
+                ✕
+              </button>
+            </div>
+
+            {inspectedNightVod.badgeInfo.shieldTags.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {inspectedNightVod.badgeInfo.shieldTags.map((tag) => (
+                  <span
+                    key={tag}
+                    className="rounded-md border border-rose-400/40 bg-rose-500/10 px-2 py-0.5 text-[10.5px] font-bold text-rose-100"
+                  >
+                    🛡️ {tag}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <div className="rounded-xl border border-zinc-800 bg-black/80 p-3">
+              <p className="mb-1 text-[11px] font-extrabold uppercase tracking-wider text-rose-300">
+                📖 Filmin / Dizinin Icerigi
+              </p>
+              <p className="leading-relaxed text-zinc-200">
+                {inspectedNightVod.badgeInfo.overviewTr}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = inspectedNightVod.item;
+                  setInspectedNightVod(null);
+                  handleOpenItem(target);
+                }}
+                className="rounded-xl bg-emerald-400 px-4 py-2 text-xs font-extrabold text-zinc-950 hover:bg-emerald-300"
+              >
+                {inspectedNightVod.item.kind === 'series'
+                  ? '📚 Bolumleri Ac'
+                  : '▶ Panelde Hemen Izle'}
+              </button>
+
+              {clientOsForNight !== 'tv' &&
+                inspectedNightVod.item.kind === 'vod' &&
+                Boolean(inspectedNightVod.item.streamUrl) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = inspectedNightVod.item;
+                      setInspectedNightVod(null);
+                      void launchStreamInExternalPlayer({
+                        rawStreamUrl: target.streamUrl,
+                        title: target.name,
+                        player: 'vlc',
+                        isAutoTriggered: false,
+                      });
+                    }}
+                    className="rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 hover:bg-amber-300"
+                  >
+                    🟠 VLC&apos;de Ac
+                  </button>
+                )}
             </div>
           </div>
         </div>
