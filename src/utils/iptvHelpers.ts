@@ -5553,6 +5553,28 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
 
 const SERIES_EPISODE_GUARD_RE = /\bS\d{1,2}\s*E\d{1,3}\b|\b\d{1,2}\.\s*Bolum\b/i;
 
+const EXTRA_VOD_NOISE_TOKENS = new Set([
+  'film',
+  'filmi',
+  'movie',
+  'vod',
+  'sinema',
+  'yerli',
+  'yabanci',
+  'uncut',
+  'unrated',
+  'sansursuz',
+  'extended',
+  'subtitled',
+  'subtitle',
+  'eng',
+  'en',
+  'tl',
+  'fil',
+  'kor',
+  'jpn',
+]);
+
 function cleanVodTitleAndTokensForMatch(rawTitle: string): {
   cleanQuery: string;
   tokens: string[];
@@ -5561,34 +5583,39 @@ function cleanVodTitleAndTokensForMatch(rawTitle: string): {
   bilingualParts: string[];
 } {
   let s = String(rawTitle || '').trim();
+  if (!s.includes(' ') && (s.match(/\./g) || []).length >= 2) {
+    s = s.replace(/\./g, ' ');
+  }
   const yrM = s.match(/(?:\(|\[|\b)(19\d{2}|20\d{2})(?:\)|\]|\b)/);
   const extractedYear = yrM ? yrM[1] : '';
 
   s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(/^\d{1,4}\s*[.\-:|]\s+(?=[A-Za-zÇĞİÖŞÜçğıöşü])/, '');
   s = s.replace(
-    /^(?:(?:TR|EN|DE|FR|US|UK|VIP|VOD|FILM|NETFLIX|DISNEY|EXXEN|BLUTV|GAIN|MUBI|AMAZON|APPLE|HBO|TOD)\s*[:|\-•┃\]>]+\s*)+/i,
+    /^(?:(?:TR|EN|DE|FR|IT|ES|KR|JP|PH|US|UK|VIP|VOD|FILM|FİLM|SINEMA|NETFLIX|DISNEY\+?|EXXEN|BLUTV|GAIN|MUBI|AMAZON|APPLE|HBO|MAX|TOD|TABII|VIVAMAX|VMX)\s*[:|\-•┃\]>]+\s*)+/i,
     '',
   );
   s = s.replace(/\[[^\]]*\]/g, ' ');
   s = s.replace(
-    /\((?:[^)]*(?:4k|uhd|fhd|hd|1080p|720p|dublaj|altyazi|dual|multi|hevc|xyz|com|net|org|vip|panel|iptv)[^)]*)\)/gi,
+    /\((?:[^)]*(?:4k|uhd|fhd|hd|sd|1080p|720p|dublaj|altyaz|dual|multi|hevc|uncut|unrated|sansursuz|sansürsüz|xyz|com|net|org|vip|panel|iptv|port|\d{2,5})[^)]*)\)/gi,
     ' ',
   );
   if (extractedYear) {
     s = s.replace(new RegExp(`[\\[(]?\\b${extractedYear}\\b[\\])]?`, 'g'), ' ');
   }
   s = s.replace(
-    /\b(?:4K|UHD|2160p|1080p|FHD|720p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI)\b/gi,
+    /\b(?:4K|UHD|2160p|1080p|FHD|720p|480p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|HDRip|DVDRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|TURKCE\s*ALTYAZILI|TÜRKÇE\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI|SANSURSUZ|SANSÜRSÜZ|UNCUT|UNRATED)\b/gi,
     ' ',
   );
   s = s.replace(/[()]/g, ' ').replace(/\s+/g, ' ').trim();
 
-  const bilingualParts = /\s+[-–/]\s+/.test(s)
-    ? s
-        .split(/\s+[-–/]\s+/)
-        .map((p) => p.trim())
-        .filter((p) => p.length >= 2)
-    : [s];
+  const bilingualParts =
+    /\s+[-–/|]\s+/.test(s) || s.includes('|')
+      ? s
+          .split(/\s*[-–/|┃]\s*/)
+          .map((p) => p.trim())
+          .filter((p) => p.length >= 2)
+      : [s];
 
   const folded = foldAsciiChannelText(s)
     .replace(/\bii\b/g, '2')
@@ -5597,7 +5624,12 @@ function cleanVodTitleAndTokensForMatch(rawTitle: string): {
 
   const tokens = folded
     .split(/[^a-z0-9]+/)
-    .filter((t) => t.length >= 1 && !CHANNEL_NOISE_TOKENS.has(t));
+    .filter(
+      (t) =>
+        t.length >= 1 &&
+        !CHANNEL_NOISE_TOKENS.has(t) &&
+        !EXTRA_VOD_NOISE_TOKENS.has(t),
+    );
   const numbers = tokens.filter((t) => /^\d+$/.test(t));
 
   return {
@@ -5648,9 +5680,17 @@ function scoreCrossServerVodCandidate(
       if (targ.cleanQuery === cv.cleanQuery) {
         bestBaseScore = Math.max(bestBaseScore, 260);
       } else if (
+        targ.tokens.length === 1 &&
+        targ.tokens[0].length >= 3 &&
+        cv.tokens.includes(targ.tokens[0]) &&
+        cv.tokens.length <= 2
+      ) {
+        // Tek kelimeli filmler ("Hibang", "Tubero", "Oppenheimer", "Gladiator") artik elenmez!
+        bestBaseScore = Math.max(bestBaseScore, 205);
+      } else if (
         targ.tokens.length >= 2 &&
         targ.tokens.every((tok) => cv.tokens.includes(tok)) &&
-        cv.tokens.length <= targ.tokens.length + 1
+        cv.tokens.length <= targ.tokens.length + 2
       ) {
         bestBaseScore = Math.max(bestBaseScore, 195);
       }
@@ -5695,23 +5735,27 @@ export async function discoverCrossServerVodBackups(params: {
   let targetYear = (params.year || initialParsed.extractedYear || '').slice(0, 4);
   const rawSearchQueries = new Set<string>();
 
+  // Sunuculara ham gurultulu baslik ("TR: Film (2023) 1080p") YERINE temizlenmis aramayi gonder!
   for (const bp of initialParsed.bilingualParts) {
     const cleanedBp = cleanVodTitleAndTokensForMatch(bp).cleanQuery;
     if (cleanedBp.length >= 2) {
-      rawSearchQueries.add(bp.trim());
+      rawSearchQueries.add(cleanedBp);
     }
   }
+  if (initialParsed.cleanQuery.length >= 2) {
+    rawSearchQueries.add(initialParsed.cleanQuery);
+  }
   for (const ka of params.knownAliases ?? []) {
-    if (ka && ka.trim().length >= 2) rawSearchQueries.add(ka.trim());
+    const cleanedKa = cleanVodTitleAndTokensForMatch(ka).cleanQuery;
+    if (cleanedKa.length >= 2) rawSearchQueries.add(cleanedKa);
   }
 
-  if (rawSearchQueries.size < 2 || params.tmdbId) {
+  if (rawSearchQueries.size < 2) {
     try {
       const qs = new URLSearchParams({
         action: 'vod_aliases',
-        title: initialParsed.bilingualParts[0] || rawTitle,
+        title: initialParsed.bilingualParts[0] || initialParsed.cleanQuery || rawTitle,
         ...(targetYear ? { year: targetYear } : {}),
-        ...(params.tmdbId ? { tmdbId: params.tmdbId } : {}),
       });
       const aliasRes = await fetch(`/api/cinema?${qs.toString()}`, {
         signal: params.signal,
@@ -5725,14 +5769,15 @@ export async function discoverCrossServerVodBackups(params: {
       };
       if (aliasData?.ok) {
         if (!targetYear && aliasData.year) targetYear = aliasData.year.slice(0, 4);
-        if (aliasData.titleTr && aliasData.titleTr.length >= 2) {
-          rawSearchQueries.add(aliasData.titleTr.trim());
-        }
-        if (aliasData.originalTitle && aliasData.originalTitle.length >= 2) {
-          rawSearchQueries.add(aliasData.originalTitle.trim());
-        }
-        for (const a of aliasData.aliases ?? []) {
-          if (a && a.trim().length >= 2) rawSearchQueries.add(a.trim());
+        for (const candAlias of [
+          aliasData.titleTr || '',
+          aliasData.originalTitle || '',
+          ...(aliasData.aliases ?? []),
+        ]) {
+          const cleanedAlias = cleanVodTitleAndTokensForMatch(candAlias).cleanQuery;
+          if (cleanedAlias.length >= 2) {
+            rawSearchQueries.add(cleanedAlias);
+          }
         }
       }
     } catch {
@@ -5744,7 +5789,7 @@ export async function discoverCrossServerVodBackups(params: {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
-  const queryList = Array.from(rawSearchQueries).slice(0, 3);
+  const queryList = Array.from(rawSearchQueries).slice(0, 4);
   const parsedTargets = queryList
     .map((q) => cleanVodTitleAndTokensForMatch(q))
     .filter((p) => p.tokens.length > 0);
@@ -5753,14 +5798,33 @@ export async function discoverCrossServerVodBackups(params: {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
-  const candidateServers = sortIptvServersByQuality(
-    params.allServers.filter(
-      (s) =>
-        s.id !== params.primaryServerId &&
-        s.health?.active !== false &&
-        !isServerConfirmedLocked(s.health),
-    ),
-  ).slice(0, 18);
+  const evergreenLiveM3uUrls = new Set(
+    EVERGREEN_OPEN_MUSIC_M3U_URLS.map((e) => e.url.trim().toLowerCase()),
+  );
+
+  // Sabitlenmis canli TV / muzik M3U listelerinin VOD sunucu kotasini harcamasini engelle;
+  // gercek VOD katalogu tasiyan Xtream ve STB Portal sunucularini en one al!
+  const eligibleVodServers = params.allServers.filter((s) => {
+    if (s.id === params.primaryServerId) return false;
+    if (s.health?.active === false || isServerConfirmedLocked(s.health)) return false;
+    if (s.health?.vodWorks === false) return false;
+    if (s.kind === 'm3u' && s.m3uUrl && evergreenLiveM3uUrls.has(s.m3uUrl.trim().toLowerCase())) {
+      return false;
+    }
+    return true;
+  });
+
+  const candidateServers = [...eligibleVodServers]
+    .sort((a, b) => {
+      const aApi = isApiCatalogIptvServer(a) ? 1 : 0;
+      const bApi = isApiCatalogIptvServer(b) ? 1 : 0;
+      if (aApi !== bApi) return bApi - aApi;
+      const aVodOk = a.health?.vodWorks === true ? 1 : 0;
+      const bVodOk = b.health?.vodWorks === true ? 1 : 0;
+      if (aVodOk !== bVodOk) return bVodOk - aVodOk;
+      return computeIptvServerSmartScore(b) - computeIptvServerSmartScore(a);
+    })
+    .slice(0, 24);
 
   if (candidateServers.length === 0) {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
@@ -5773,7 +5837,7 @@ export async function discoverCrossServerVodBackups(params: {
   }> = [];
 
   let cursor = 0;
-  const CONCURRENCY = 5;
+  const CONCURRENCY = 6;
 
   const worker = async () => {
     while (!params.signal?.aborted && cursor < candidateServers.length) {
@@ -5810,10 +5874,9 @@ export async function discoverCrossServerVodBackups(params: {
   scoredHits.sort((a, b) => b.score - a.score);
 
   const existingUrlSet = new Set<string>(params.primaryStreamUrls.map((u) => u.trim()));
-  const seenHosts = new Set<string>();
-  for (const pu of params.primaryStreamUrls) {
-    const hk = extractStreamHostKey(pu, '');
-    if (hk) seenHosts.add(hk);
+  const seenServerAccounts = new Set<string>();
+  if (params.primaryServerId) {
+    seenServerAccounts.add(params.primaryServerId);
   }
 
   const backupUrls: string[] = [];
@@ -5821,16 +5884,16 @@ export async function discoverCrossServerVodBackups(params: {
   let distinctServersAdded = 0;
 
   for (const hit of scoredHits) {
-    if (distinctServersAdded >= 7 || backupUrls.length >= 10) break;
-    const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
-    const hostKey = extractStreamHostKey(hit.item.streamUrl, srvClean);
-    if (seenHosts.has(hostKey)) continue;
+    if (distinctServersAdded >= 8 || backupUrls.length >= 12) break;
+    const srvAccountKey = buildIptvServerKey(hit.server) || hit.server.id;
+    if (seenServerAccounts.has(srvAccountKey)) continue;
 
+    const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
     const prepared = prepareIptvStreamUrlsForPlayer(hit.item.streamUrl, hit.item.fallbackTsUrl);
     const freshPrepared = prepared.filter((u) => u && !existingUrlSet.has(u.trim()));
     if (freshPrepared.length === 0) continue;
 
-    seenHosts.add(hostKey);
+    seenServerAccounts.add(srvAccountKey);
     distinctServersAdded += 1;
 
     const langTag = /\b(dublaj|dual|multi)\b/i.test(hit.item.name)

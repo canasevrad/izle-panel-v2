@@ -881,9 +881,15 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
   let certTier = '';
   let ageRating = '';
   let hasStrict18Cert = false;
+  let hasExplicitSafeYouthCert = false;
 
   if (detail?.adult) {
-    return { certTier: 'nc17', ageRating: '+18', hasStrict18Cert: true };
+    return {
+      certTier: 'nc17',
+      ageRating: '+18',
+      hasStrict18Cert: true,
+      hasExplicitSafeYouthCert: false,
+    };
   }
 
   const applyCertCode = (country, rawCode) => {
@@ -973,6 +979,32 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
         certTier = '16';
         ageRating = '16+';
       }
+      return;
+    }
+
+    if (
+      code === 'G' ||
+      code === 'PG' ||
+      code === 'PG-13' ||
+      code === 'R-13' ||
+      code === 'TV-G' ||
+      code === 'TV-Y' ||
+      code === 'TV-Y7' ||
+      code === 'TV-PG' ||
+      code === 'U' ||
+      code === 'ALL' ||
+      code === '7' ||
+      code === '7+' ||
+      code === '12' ||
+      code === '12+' ||
+      code === '12A' ||
+      code === 'FSK 0' ||
+      code === 'FSK 6' ||
+      code === 'FSK 12' ||
+      rawTrimmed.includes('전체') ||
+      rawTrimmed.includes('12세')
+    ) {
+      hasExplicitSafeYouthCert = true;
     }
   };
 
@@ -1011,7 +1043,12 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
     }
   }
 
-  return { certTier, ageRating, hasStrict18Cert };
+  return {
+    certTier,
+    ageRating,
+    hasStrict18Cert,
+    hasExplicitSafeYouthCert: !certTier && hasExplicitSafeYouthCert,
+  };
 }
 
 function computeNeIzlesemTierFromSignals({
@@ -1019,9 +1056,11 @@ function computeNeIzlesemTierFromSignals({
   certTier,
   ageRating,
   hasStrict18Cert,
+  hasExplicitSafeYouthCert,
   keywordNames,
   genreIds,
   plotText,
+  titleText,
   directorText,
   castText,
   companyNamesText,
@@ -1051,17 +1090,46 @@ function computeNeIzlesemTierFromSignals({
   // original_language alani 'en' veya 'fil' girilmistir ve turleri Komedi (35) veya Korku (27) olabilir!
   // Bu yuzden origLang === 'tl' kilidi KALDIRILDI; Vivamax kadrosu, yonetmeni veya PH/Viva 2021+ profili dogrudan yakalanir!
   const isPhilippineContext =
-    origLang === 'tl' || origLang === 'fil' || countries.includes('PH') || VIVA_GROUP_COMPANY_RE.test(companies);
+    origLang === 'tl' ||
+    origLang === 'fil' ||
+    countries.includes('PH') ||
+    VIVA_GROUP_COMPANY_RE.test(companies);
+
+  const isNonKidsNonDocGenre =
+    !Array.isArray(genreIds) ||
+    (!genreIds.includes(10751) &&
+      !genreIds.includes(10762) &&
+      !genreIds.includes(16) &&
+      !genreIds.includes(99) &&
+      !genreIds.includes(10402));
+
+  // TMDB'de yapim sirketi, sertifikasi ve anahtar kelimeleri tamamen BOS birakilmis 2020+ Filipinler / Tagalog
+  // dijital yetiskin VOD yapimlari (orn. 1214784-hibang, 1126629-live-show-4, 1029445-tubero):
+  // G/PG/R-13 aile sertifikasi yoksa ve dusuk oylu (<= 45 oy) dijital VOD ise dogrudan yakala!
+  const isModernPhilippineDigitalAdultVod =
+    isPhilippineContext &&
+    isNonKidsNonDocGenre &&
+    !hasExplicitSafeYouthCert &&
+    relYearNum >= 2020 &&
+    (typeof voteCount !== 'number' || voteCount <= 45) &&
+    (typeof runtimeMin !== 'number' || runtimeMin === 0 || (runtimeMin >= 35 && runtimeMin <= 125)) &&
+    (hasStrict18Cert ||
+      certTier === '16' ||
+      !certTier ||
+      /\b(live\s*show|room\s*service|hibang|tubero|boso|silip|kabit|uhaw|init|tukso|laman|kama|parausan|scorpio|toro|hubad|ligaya|tuhog|higop|sagad|dilig|kiskis|salsal|kalabit|himas|haplos|kiliti|sikíp|sikip|basa|patikim|tikim|kasa|paupahan|bedspacer|boarder)\b/i.test(
+        String(titleText || ''),
+      ));
 
   const isFilipinoVivamaxEcosystem =
     Boolean(matchedEroticStudio) ||
     vivamaxCastMatches.length >= 1 ||
     (isPhilippineContext && isEroticAuteur) ||
+    isModernPhilippineDigitalAdultVod ||
     (isPhilippineContext &&
       VIVA_GROUP_COMPANY_RE.test(companies) &&
-      relYearNum >= 2021 &&
-      !(Array.isArray(genreIds) && (genreIds.includes(10751) || genreIds.includes(16))) &&
-      (hasStrict18Cert || certTier === '16' || !certTier));
+      relYearNum >= 2020 &&
+      isNonKidsNonDocGenre &&
+      !hasExplicitSafeYouthCert);
 
   // Kore 19+ Direct-to-VOD Erotik Film Profili (orn. Live Show 1126629 ve benzeri Kore 19+ VOD filmleri):
   const isKoreanAdultVodEcosystem =
@@ -1461,9 +1529,11 @@ async function inspectSingleTmdbIdForNightBadge({
     certTier: certInfo.certTier,
     ageRating: certInfo.ageRating,
     hasStrict18Cert: certInfo.hasStrict18Cert,
+    hasExplicitSafeYouthCert: certInfo.hasExplicitSafeYouthCert,
     keywordNames,
     genreIds,
     plotText: `${combinedPlotForSignals} ${cmFallbackDescription}`,
+    titleText: `${resolvedTitle} ${resolvedOriginalTitle} ${rawTitle}`,
     directorText: directorNames,
     castText: topCastNames,
     companyNamesText,
@@ -1541,7 +1611,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     return null;
   }
 
-  const cacheKey = `v4|${kind}|${posterHint}|${normalizeTitleKey(parsed.cleanTitle)}|${year}|${rawTmdbId}`;
+  const cacheKey = `v5|${kind}|${posterHint}|${normalizeTitleKey(parsed.cleanTitle)}|${year}|${rawTmdbId}`;
   const cached = nightBadgeEvalCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
@@ -1551,8 +1621,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   let sawTransientError = false;
   let inspectedBest = null;
 
-  // 1. Eger sunucudan tmdbId geldiyse ONCE basligin gercekten bu filmle eslesip eslesmedigini dogrula!
-  //    (Sahte / klonlanmis Xtream tmdb_id verilmisse reddedip baslik aramasina gec!)
+  // 1. Eger sunucudan tmdbId geldiyse basligin ve yilin gercekten bu filmle eslesip eslesmedigini dogrula!
   if (/^\d+$/.test(rawTmdbId) && rawTmdbId !== '0' && rawTmdbId !== '1') {
     const checkDirect = await inspectSingleTmdbIdForNightBadge({
       resolvedId: rawTmdbId,
@@ -1573,87 +1642,115 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
       (Boolean(parsed.explicitTmdbSlugId) ||
         doesTmdbDetailMatchCandidateTitle(checkDirect.detail, parsed, posterHint))
     ) {
-      inspectedBest = { ...checkDirect, resolvedId: rawTmdbId };
+      // Eger sunucu tmdbId ayni isimli ESKI/TEMIZ bir filme isaret ediyorsa (orn. 1938 Room Service veya baska Live Show)
+      // ve tierEval null donduyse burada durma, asagidaki coklu aday aramasinin diger homonimleri kontrol etmesine izin ver!
+      if (checkDirect.tierEval || Boolean(parsed.explicitTmdbSlugId)) {
+        inspectedBest = { ...checkDirect, resolvedId: rawTmdbId };
+      }
     }
   }
 
-  // 2. Baslikla TMDB aramasi + Ayni isimli coklu sonuc incelemesi (Orn. "Live Show" -> 4 farkli film, "Hibang" -> 3 farkli film!)
+  // 2. Baslikla TMDB aramasi (YIL FILTRESI OLMADAN ara ki 2023-12-29 Hibang <-> 2024 sapmalari HIC elenmesin!)
+  //    ve ayni isimli 5 adaya kadar PARALEL inceleme (1126629-live-show-4 gibi 4. siradaki homonimleri %100 yakalar!)
   if (!inspectedBest) {
     const candidateIdsToInspect = [];
     const seenCandIds = new Set();
 
     for (const q of parsed.altQueries) {
-      const yearParam =
-        year && tmdbType === 'movie'
-          ? `&year=${encodeURIComponent(year)}`
-          : year && tmdbType === 'tv'
-          ? `&first_air_date_year=${encodeURIComponent(year)}`
-          : '';
-      const sUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
+      const trUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
         tmdbKey,
-      )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}${yearParam}`;
-      let sFetch = await fetchTmdbJsonWithRetry(sUrl, 4000);
-      if (sFetch.transient) sawTransientError = true;
-      let sList = Array.isArray(sFetch.data?.results) ? sFetch.data.results : [];
+      )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`;
+      const trFetch = await fetchTmdbJsonWithRetry(trUrl, 3600);
+      if (trFetch.transient) sawTransientError = true;
+      const combinedResults = Array.isArray(trFetch.data?.results) ? [...trFetch.data.results] : [];
 
-      if (sList.length === 0 && yearParam) {
-        const retryUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
-          tmdbKey,
-        )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`;
-        sFetch = await fetchTmdbJsonWithRetry(retryUrl, 4000);
-        if (sFetch.transient) sawTransientError = true;
-        sList = Array.isArray(sFetch.data?.results) ? sFetch.data.results : [];
-      }
-
-      if (sList.length === 0) {
-        const enRetryUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
+      // en-US aramasini da birlestir ki TR baslik indeksinde geride kalan Asya/Vivamax filmleri listeye girsin
+      if (combinedResults.length < 6) {
+        const enUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
           tmdbKey,
         )}&language=en-US&include_adult=true&query=${encodeURIComponent(q)}`;
-        sFetch = await fetchTmdbJsonWithRetry(enRetryUrl, 4000);
-        if (sFetch.transient) sawTransientError = true;
-        sList = Array.isArray(sFetch.data?.results) ? sFetch.data.results : [];
+        const enFetch = await fetchTmdbJsonWithRetry(enUrl, 3400);
+        if (enFetch.transient) sawTransientError = true;
+        if (Array.isArray(enFetch.data?.results)) {
+          const existingIds = new Set(combinedResults.map((x) => x?.id));
+          for (const er of enFetch.data.results) {
+            if (er?.id && !existingIds.has(er.id)) {
+              combinedResults.push(er);
+              existingIds.add(er.id);
+            }
+          }
+        }
       }
 
-      const ranked = rankTmdbSearchCandidates(sList, q, year, posterHint);
+      const ranked = rankTmdbSearchCandidates(combinedResults, q, year, posterHint);
       for (const r of ranked) {
         const idStr = String(r.item.id);
         if (seenCandIds.has(idStr)) continue;
-        // Ilk en yuksek aday + ayni basliga sahip modern/aday alternatifleri (toplam en fazla 3 aday) incele!
-        if (candidateIdsToInspect.length === 0 || (r.isExactTitle && candidateIdsToInspect.length < 3)) {
+        const candYearNum =
+          Number.parseInt(
+            String(r.item.release_date || r.item.first_air_date || '').slice(0, 4),
+            10,
+          ) || 0;
+        const targetYearNum = Number.parseInt(year, 10) || 0;
+        const yearCompatible =
+          !targetYearNum || !candYearNum || Math.abs(targetYearNum - candYearNum) <= 2;
+
+        if (
+          candidateIdsToInspect.length === 0 ||
+          r.score >= 800 ||
+          (r.isExactTitle && yearCompatible && candidateIdsToInspect.length < 5)
+        ) {
           seenCandIds.add(idStr);
-          candidateIdsToInspect.push({ id: idStr, posterMatched: r.score >= 800 });
+          candidateIdsToInspect.push({
+            id: idStr,
+            posterMatched: r.score >= 800,
+            yearCompatible,
+          });
         }
+        if (candidateIdsToInspect.length >= 5) break;
       }
-      if (candidateIdsToInspect.length >= 2) break;
+      if (candidateIdsToInspect.some((c) => c.posterMatched) || candidateIdsToInspect.length >= 4) {
+        break;
+      }
     }
 
-    for (let cIdx = 0; cIdx < candidateIdsToInspect.length; cIdx += 1) {
-      const candObj = candidateIdsToInspect[cIdx];
-      const inspected = await inspectSingleTmdbIdForNightBadge({
-        resolvedId: candObj.id,
-        tmdbType,
-        kind,
-        tmdbKey,
-        parsed,
-        rawTitle,
-        year,
-        inlinePlot,
-        inlineCast,
-        inlineDirector,
-      });
-      if (inspected.transientError) {
-        sawTransientError = true;
-        continue;
-      }
-      if (!inspected.detail) continue;
+    if (candidateIdsToInspect.length > 0) {
+      const inspectedList = await Promise.all(
+        candidateIdsToInspect.map(async (candObj) => {
+          const inspected = await inspectSingleTmdbIdForNightBadge({
+            resolvedId: candObj.id,
+            tmdbType,
+            kind,
+            tmdbKey,
+            parsed,
+            rawTitle,
+            year,
+            inlinePlot,
+            inlineCast,
+            inlineDirector,
+          });
+          return { candObj, inspected };
+        }),
+      );
 
-      if (!inspectedBest) {
-        inspectedBest = { ...inspected, resolvedId: candObj.id };
-      }
-      // Eger poster birebir eslestiyse veya bu aday Gece Etiketi aldiysa aninda sec ve dur!
-      if (candObj.posterMatched || inspected.tierEval) {
-        inspectedBest = { ...inspected, resolvedId: candObj.id };
-        break;
+      for (const { candObj, inspected } of inspectedList) {
+        if (inspected.transientError) {
+          sawTransientError = true;
+          continue;
+        }
+        if (!inspected.detail) continue;
+
+        if (!inspectedBest) {
+          inspectedBest = { ...inspected, resolvedId: candObj.id };
+        }
+        if (candObj.posterMatched) {
+          inspectedBest = { ...inspected, resolvedId: candObj.id };
+          break;
+        }
+        if (inspected.tierEval && candObj.yearCompatible) {
+          inspectedBest = { ...inspected, resolvedId: candObj.id };
+          break;
+        }
       }
     }
   }
@@ -1665,9 +1762,11 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
         certTier: '',
         ageRating: '',
         hasStrict18Cert: false,
+        hasExplicitSafeYouthCert: false,
         keywordNames: [],
         genreIds: [],
         plotText: inlinePlot,
+        titleText: rawTitle,
         directorText: inlineDirector,
         castText: inlineCast,
         companyNamesText: '',
@@ -2452,13 +2551,14 @@ export default async function handler(req, res) {
       }
     }
 
-    const boundedItems = rawItems.slice(0, 40);
+    const boundedItems = rawItems.slice(0, 20);
     const badges = {};
     let cursor = 0;
-    const CONCURRENCY = 8;
+    const CONCURRENCY = 7;
+    const batchDeadlineAt = Date.now() + 6600;
 
     const runWorker = async () => {
-      while (cursor < boundedItems.length) {
+      while (cursor < boundedItems.length && Date.now() < batchDeadlineAt) {
         const idx = cursor;
         cursor += 1;
         const entry = boundedItems[idx];

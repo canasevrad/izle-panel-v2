@@ -17,7 +17,7 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v4';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v5';
 const SECRET_NIGHT_PROGRESS_KEY = 'stream-hub-night-filter-prog-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
@@ -817,7 +817,7 @@ export async function fetchVodNightBadgesBatchClient(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         tmdbKey: customTmdb,
-        items: candidates.slice(0, 48),
+        items: candidates.slice(0, 18),
       }),
     });
     const data = (await res.json()) as {

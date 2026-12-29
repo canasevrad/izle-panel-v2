@@ -458,6 +458,9 @@ export function IptvHubSection({
     badgeInfo: VodNightBadgeInfo;
   } | null>(null);
   const inFlightNightKeysRef = useRef<Set<string>>(new Set());
+  const autoExpandedFolderKeysRef = useRef<Set<string>>(new Set());
+  const isAutoExpandingFolderRef = useRef<boolean>(false);
+  const [nightRetryNonce, setNightRetryNonce] = useState<number>(0);
   const clientOsForNight = useMemo(() => detectClientOsPlatform(), []);
 
   const handleLockSecretSessionCompletely = useCallback(() => {
@@ -3069,13 +3072,15 @@ export function IptvHubSection({
     return cnt;
   }, [browseKind, isSecretSessionUnlocked, items, readNightBadgeForCatalogItem]);
 
+  // Eger klasor daha once eski 600 limitiyle onbellege alinmissa klasor basina TEK BIR KEZ
+  // sessizce (alt butonu hic titretmeden ve sonsuz donguye girmeden!) 7500'e tamamla:
   useEffect(() => {
     if (
       !isSecretSessionUnlocked ||
       isHidden ||
       isGlobalSearchActive ||
       isLoadingItems ||
-      isLoadingMoreItems ||
+      isAutoExpandingFolderRef.current ||
       (browseKind !== 'vod' && browseKind !== 'series')
     ) {
       return;
@@ -3092,45 +3097,55 @@ export function IptvHubSection({
       return;
     }
 
-    let cancelled = false;
     const itemCacheKey = `${contextKey}::${selectedFolderId}`;
+    if (autoExpandedFolderKeysRef.current.has(itemCacheKey)) {
+      return;
+    }
+    autoExpandedFolderKeysRef.current.add(itemCacheKey);
+    isAutoExpandingFolderRef.current = true;
+
+    const baseItemsSnap = items;
+    const pagSnap = folderPagination;
 
     void (async () => {
-      setIsLoadingMoreItems(true);
-      const res =
-        srv.kind === 'portal'
-          ? await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
-              startPage: folderPagination.nextPortalPage ?? 9,
-              pages: 16,
-            })
-          : await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
-              offset: folderPagination.nextOffset,
-              limit: Math.max(1500, 7500 - items.length),
-            });
-      setIsLoadingMoreItems(false);
-      if (cancelled || !res.ok) return;
+      try {
+        const res =
+          srv.kind === 'portal'
+            ? await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
+                startPage: pagSnap.nextPortalPage ?? 9,
+                pages: 16,
+              })
+            : await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
+                offset: pagSnap.nextOffset,
+                limit: Math.max(1500, 7500 - baseItemsSnap.length),
+              });
+        if (!res.ok) return;
 
-      const currentMaxBatch = items.reduce((mx, it) => Math.max(mx, it.pageBatch ?? 0), 0);
-      const uniqueNew = deduplicateCatalogItems(items, res.items, currentMaxBatch + 1);
-      const mergedItems = uniqueNew.length > 0 ? [...items, ...uniqueNew] : items;
-      const nextMeta: IptvFolderPaginationMeta = {
-        totalAvailable:
-          uniqueNew.length > 0 && res.hasMore
-            ? Math.max(res.totalAvailable, mergedItems.length)
-            : mergedItems.length,
-        hasMoreOnServer: uniqueNew.length > 0 && res.hasMore,
-        nextOffset: res.nextOffset,
-        nextPortalPage: uniqueNew.length > 0 ? res.nextPortalPage : null,
-      };
-      iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, mergedItems);
-      iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, nextMeta);
-      setItems(mergedItems);
-      setFolderPagination(nextMeta);
+        const currentMaxBatch = baseItemsSnap.reduce(
+          (mx, it) => Math.max(mx, it.pageBatch ?? 0),
+          0,
+        );
+        const uniqueNew = deduplicateCatalogItems(baseItemsSnap, res.items, currentMaxBatch + 1);
+        const mergedItems = uniqueNew.length > 0 ? [...baseItemsSnap, ...uniqueNew] : baseItemsSnap;
+        const nextMeta: IptvFolderPaginationMeta = {
+          totalAvailable:
+            uniqueNew.length > 0 && res.hasMore
+              ? Math.max(res.totalAvailable, mergedItems.length)
+              : mergedItems.length,
+          hasMoreOnServer: uniqueNew.length > 0 && res.hasMore,
+          nextOffset: res.nextOffset,
+          nextPortalPage: uniqueNew.length > 0 ? res.nextPortalPage : null,
+        };
+        iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, mergedItems);
+        iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, nextMeta);
+        if (`${selectedServerRef.current ? buildIptvServerKey(selectedServerRef.current) : ''}::${browseKind}::${selectedFolderId}` === itemCacheKey) {
+          setItems(mergedItems);
+          setFolderPagination(nextMeta);
+        }
+      } finally {
+        isAutoExpandingFolderRef.current = false;
+      }
     })();
-
-    return () => {
-      cancelled = true;
-    };
   }, [
     browseKind,
     contextKey,
@@ -3138,7 +3153,6 @@ export function IptvHubSection({
     isGlobalSearchActive,
     isHidden,
     isLoadingItems,
-    isLoadingMoreItems,
     isSecretSessionUnlocked,
     items,
     selectedFolderId,
@@ -3205,7 +3219,7 @@ export function IptvHubSection({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void (async () => {
-        const CHUNK_SIZE = 36;
+        const CHUNK_SIZE = 14;
         const chunks: VodNightBatchCandidate[][] = [];
         for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
           chunks.push(pendingList.slice(i, i + CHUNK_SIZE));
@@ -3266,6 +3280,24 @@ export function IptvHubSection({
           if (learnedPositiveTotal > 0) {
             scheduleCloudVaultPush();
           }
+          // Gecici 6.6s sinirina veya TMDB 429'a takilip yanitsiz kalan tek-tuk film varsa 1.5 sn sonra tamamla:
+          const stillUnresolved = pendingList.some(
+            (c) =>
+              !secretVodRuntimeCache.nightBadgesByKey.has(c.lookupKey) &&
+              lookupVodNightMemoryStatus({
+                kind: c.kind,
+                name: c.title,
+                year: c.year,
+                tmdbId: c.tmdbId,
+              }) === undefined,
+          );
+          if (stillUnresolved && secretVodRuntimeCache.isUnlocked && !isHiddenRef.current) {
+            window.setTimeout(() => {
+              if (!cancelled && secretVodRuntimeCache.isUnlocked) {
+                setNightRetryNonce((n) => n + 1);
+              }
+            }, 1400);
+          }
         }
       })();
     }, 60);
@@ -3281,6 +3313,7 @@ export function IptvHubSection({
     isHidden,
     isSecretSessionUnlocked,
     items,
+    nightRetryNonce,
     scheduleCloudVaultPush,
     selectedFolderId,
     sortedGlobalResults,
