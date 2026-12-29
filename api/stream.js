@@ -279,20 +279,30 @@ function parseHuhuTargetInput(rawInput) {
     return null;
   }
 
-  // Worker /play/<domain>/<id>.m3u8
+  // Worker /play/<domain>/<id>.m3u8 (Astra http://IP:6333/play/a01q adresleriyle karismamasi icin kati kontrol!)
   const playWorkerMatch = parsed.pathname.match(
     /^\/play\/(?:([a-z0-9.-]+\.to)\/)?([A-Za-z0-9_-]+?)(?:\.m3u8)?$/i,
   );
   const host = parsed.hostname.toLowerCase().replace(/^www\d*\./, '');
+  const isRawIpv4Host = /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host);
 
-  if (!ALLOWED_HUHU_DOMAINS.has(host) && playWorkerMatch && playWorkerMatch[2]) {
-    const dom = sanitizeHuhuDomain(playWorkerMatch[1] || 'huhu.to');
-    const cid = playWorkerMatch[2].replace(/\.m3u8$/i, '');
-    return {
-      baseDomain: dom,
-      channelId: cid,
-      canonicalPlayUrl: `https://${dom}/live/play/${cid}`,
-    };
+  if (
+    !ALLOWED_HUHU_DOMAINS.has(host) &&
+    !isRawIpv4Host &&
+    parsed.protocol === 'https:' &&
+    playWorkerMatch &&
+    playWorkerMatch[2]
+  ) {
+    const rawCid = playWorkerMatch[2].replace(/\.m3u8$/i, '');
+    const hasExplicitToDom = Boolean(playWorkerMatch[1]);
+    if (hasExplicitToDom || /^\d{4,16}$/.test(rawCid)) {
+      const dom = sanitizeHuhuDomain(playWorkerMatch[1] || 'huhu.to');
+      return {
+        baseDomain: dom,
+        channelId: rawCid,
+        canonicalPlayUrl: `https://${dom}/live/play/${rawCid}`,
+      };
+    }
   }
 
   // Vercel /api/stream?mode=play&domain=huhu.to&id=...

@@ -255,9 +255,21 @@ export function unwrapWorkerProxiedStreamUrl(
 // VLC, PotPlayer veya pano kopyalama icin Worker (/direct.mp4?u=..., /seg?u=...) veya
 // Vercel Tunel (/api/stream?mode=seg&u=..., mode=m3u8&u=...) icindeki gercek ham yayin URL'sini cikarir.
 // Dinamik STB Portal (mode=portal) veya Huhu /play/ linklerinde ise dogrudan tam HTTPS tunel adresini dondurur.
-export function unwrapAnyProxiedStreamUrl(rawUrl: string): string {
-  const trimmed = (rawUrl || '').trim();
-  if (!trimmed) return '';
+export function unwrapExternalStreamWithMeta(rawUrl: string): {
+  streamUrl: string;
+  referer: string;
+} {
+  let trimmed = (rawUrl || '').trim();
+  if (!trimmed) return { streamUrl: '', referer: '' };
+
+  let inlineRef = '';
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx > 0) {
+    const meta = trimmed.slice(pipeIdx + 1).trim();
+    trimmed = trimmed.slice(0, pipeIdx).trim();
+    const refM = meta.match(/(?:referer|origin)\s*=\s*([^\s|]+)/i);
+    if (refM?.[1]) inlineRef = refM[1].trim();
+  }
 
   const baseOrigin =
     typeof window !== 'undefined' && window.location?.origin
@@ -268,7 +280,14 @@ export function unwrapAnyProxiedStreamUrl(rawUrl: string): string {
 
   const workerUnwrapped = unwrapWorkerProxiedStreamUrl(fullUrl);
   if (workerUnwrapped?.rawStreamUrl) {
-    return workerUnwrapped.rawStreamUrl;
+    const resolvedRef =
+      workerUnwrapped.inlineReferer ||
+      inlineRef ||
+      (workerUnwrapped.refDomain ? `https://www.${workerUnwrapped.refDomain}/` : '');
+    return {
+      streamUrl: workerUnwrapped.rawStreamUrl,
+      referer: resolvedRef,
+    };
   }
 
   try {
@@ -276,26 +295,46 @@ export function unwrapAnyProxiedStreamUrl(rawUrl: string): string {
     if (parsed.pathname === '/api/stream') {
       const mode = (parsed.searchParams.get('mode') || '').toLowerCase();
       if (mode === 'portal' || mode === 'play') {
-        return parsed.href;
+        return { streamUrl: parsed.href, referer: '' };
       }
+
+      const rB64 = parsed.searchParams.get('r');
+      const rRaw = parsed.searchParams.get('ref');
+      const domParam = (parsed.searchParams.get('d') || parsed.searchParams.get('domain') || '').trim();
+      const extractedRef = rB64
+        ? fromBase64UrlUtf8(rB64).trim()
+        : rRaw
+        ? rRaw.trim()
+        : inlineRef || (domParam ? `https://www.${domParam}/` : '');
+
       const origB64 = parsed.searchParams.get('orig');
       if (origB64) {
         const decodedOrig = fromBase64UrlUtf8(origB64).trim();
-        if (/^https?:\/\//i.test(decodedOrig)) return decodedOrig;
+        if (/^https?:\/\//i.test(decodedOrig)) {
+          return { streamUrl: decodedOrig, referer: extractedRef };
+        }
       }
       const uB64 = parsed.searchParams.get('u');
       if (uB64) {
         const decodedU = fromBase64UrlUtf8(uB64).trim();
-        if (/^https?:\/\//i.test(decodedU)) return decodedU;
+        if (/^https?:\/\//i.test(decodedU)) {
+          return { streamUrl: decodedU, referer: extractedRef };
+        }
       }
       const directParam = (parsed.searchParams.get('url') || '').trim();
-      if (/^https?:\/\//i.test(directParam)) return directParam;
+      if (/^https?:\/\//i.test(directParam)) {
+        return { streamUrl: directParam, referer: extractedRef };
+      }
     }
   } catch {
     // Keep fullUrl
   }
 
-  return fullUrl;
+  return { streamUrl: fullUrl, referer: inlineRef };
+}
+
+export function unwrapAnyProxiedStreamUrl(rawUrl: string): string {
+  return unwrapExternalStreamWithMeta(rawUrl).streamUrl;
 }
 
 export function upgradeRawStreamUrlForHttpsPlayback(
@@ -539,11 +578,14 @@ export function parseWorkerBackedHuhuUrl(
     const parsed = new URL(trimmed);
     const host = parsed.hostname.toLowerCase().replace(/^www\d*\./, '');
     if (HUHU_DOMAINS.has(host)) return null;
+    if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
+    if (parsed.protocol !== 'https:' && host !== 'localhost') return null;
 
     const match = parsed.pathname.match(
       /^\/play\/(?:(huhu\.to|oha\.to|kool\.to|vavoo\.to)\/)?([A-Za-z0-9_-]+?)\.m3u8$/i,
     );
     if (!match || !match[2]) return null;
+    if (!match[1] && !/^\d{4,16}$/.test(match[2])) return null;
 
     const baseDomain = (match[1] || 'huhu.to').toLowerCase();
     const channelId = match[2];

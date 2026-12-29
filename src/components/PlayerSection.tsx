@@ -4,6 +4,7 @@ import {
   RefObject,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -28,7 +29,20 @@ import {
   loadRemoteSubtitleAsVttBlobUrl,
   parseSeasonEpisodeTag,
 } from '../utils/cinemaHelpers';
-import { unwrapAnyProxiedStreamUrl } from '../utils/huhuHelpers';
+import {
+  detectClientOsPlatform,
+  downloadWindowsVlcBridgeInstallerBat,
+  getAutoExternalLaunchEnabled,
+  getExternalPlayerShortActionLabel,
+  getPreferredExternalPlayer,
+  isWindowsVlcBridgeMarkedInstalled,
+  launchStreamInExternalPlayer,
+  setAutoExternalLaunchEnabled,
+  setPreferredExternalPlayer,
+  setWindowsVlcBridgeMarkedInstalled,
+  type ExternalPlayerKind,
+} from '../utils/externalPlayerLauncher';
+import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import { isIptvVirtualSourceId } from '../utils/iptvHelpers';
 import {
@@ -239,6 +253,27 @@ export function PlayerSection({
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement | null>(null);
 
+  const clientOsPlatform = useMemo(() => detectClientOsPlatform(), []);
+  const [autoExternalEnabled, setAutoExternalEnabledState] = useState<boolean>(() =>
+    getAutoExternalLaunchEnabled(),
+  );
+  const [preferredExtPlayer, setPreferredExtPlayerState] = useState<ExternalPlayerKind>(() =>
+    getPreferredExternalPlayer(),
+  );
+  const [winVlcBridgeReady, setWinVlcBridgeReadyState] = useState<boolean>(() =>
+    isWindowsVlcBridgeMarkedInstalled(),
+  );
+  const [externalHandoff, setExternalHandoff] = useState<{
+    playerLabel: string;
+    reason: 'manual' | 'failed' | 'black_video';
+    needsMobileTapConfirm: boolean;
+    showWindowsSetupHint: boolean;
+  } | null>(null);
+  const isExternalHandoffActive = Boolean(externalHandoff);
+  const autoLaunchedAttemptKeyRef = useRef<string>('');
+  const autoExternalEnabledLiveRef = useRef<boolean>(autoExternalEnabled);
+  autoExternalEnabledLiveRef.current = autoExternalEnabled;
+
   const [isBlackVideoCodecWarning, setIsBlackVideoCodecWarning] = useState(false);
   const [isBlackVideoWarningDismissed, setIsBlackVideoWarningDismissed] = useState(false);
   const [isExternalMenuOpen, setIsExternalMenuOpen] = useState(false);
@@ -351,6 +386,7 @@ export function PlayerSection({
   useEffect(() => {
     setIsBlackVideoCodecWarning(false);
     setIsBlackVideoWarningDismissed(false);
+    setExternalHandoff(null);
   }, [activeSource?.id, activeSource?.url, reloadNonce]);
 
   const replaceSubtitleBlob = useCallback((nextBlobUrl: string) => {
@@ -1074,43 +1110,112 @@ export function PlayerSection({
     showActionNotice(result.message);
   }, [canTogglePip, videoRef, showActionNotice]);
 
-  const rawExternalStreamUrl = activeSource ? unwrapAnyProxiedStreamUrl(activeSource.url) : '';
+  const extStreamMeta = activeSource
+    ? unwrapExternalStreamWithMeta(activeSource.url)
+    : { streamUrl: '', referer: '' };
+  const rawExternalStreamUrl = extStreamMeta.streamUrl;
+  const rawExternalReferer = extStreamMeta.referer;
 
-  const handleLaunchVlcM3u = useCallback(() => {
-    if (!activeSource || !rawExternalStreamUrl) return;
-    const safeTitle = (activeSource.name || 'Yayin').replace(/[\r\n]+/g, ' ').trim();
-    const fileSlug =
-      safeTitle
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '-')
-        .replace(/^-+|-+$/g, '')
-        .slice(0, 36) || 'yayin';
-    const m3uBody = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${rawExternalStreamUrl}\n`;
-    const blob = new Blob([m3uBody], { type: 'audio/x-mpegurl;charset=utf-8' });
-    const blobUrl = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = blobUrl;
-    link.download = `izle-${fileSlug}.m3u`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 6000);
-    setIsExternalMenuOpen(false);
+  const detachBrowserVideoForExternalPlayer = useCallback(() => {
+    clearRecoveryTimer();
+    setIsReconnecting(false);
+    setRecoveryNotice('');
+    streamControllerRef.current?.destroy();
+    streamControllerRef.current = null;
+    const vid = videoRef.current;
+    if (vid) {
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // Ignore media reset errors
+      }
+    }
+  }, [clearRecoveryTimer, videoRef]);
+
+  const executeExternalPlayerLaunch = useCallback(
+    async (
+      overridePlayer?: ExternalPlayerKind,
+      reason: 'manual' | 'failed' | 'black_video' = 'manual',
+    ) => {
+      if (!activeSource || !rawExternalStreamUrl) return;
+      const targetPlayer = overridePlayer ?? preferredExtPlayer;
+
+      // 1/1 IPTV sunucu koltugunu VLC icin aninda bosalt ve cift ses yanki olusmasini engelle!
+      detachBrowserVideoForExternalPlayer();
+      setIsExternalMenuOpen(false);
+
+      const res = await launchStreamInExternalPlayer({
+        rawStreamUrl: rawExternalStreamUrl,
+        title: activeSource.name || 'Canli Yayin',
+        referer: rawExternalReferer,
+        player: targetPlayer,
+        isAutoTriggered: reason !== 'manual',
+      });
+
+      if (!res.ok) return;
+
+      setExternalHandoff({
+        playerLabel: res.playerLabel,
+        reason,
+        needsMobileTapConfirm: res.needsMobileTapConfirm,
+        showWindowsSetupHint: res.showWindowsSetupHint,
+      });
+
+      if (!res.needsMobileTapConfirm) {
+        showActionNotice(
+          reason === 'manual'
+            ? `🟠 ${res.playerLabel} baslatiliyor...`
+            : `⚡ Tarayicida acilamayan yayin otomatik olarak ${res.playerLabel} uygulamasina aktarildi.`,
+        );
+      }
+    },
+    [
+      activeSource,
+      detachBrowserVideoForExternalPlayer,
+      preferredExtPlayer,
+      rawExternalReferer,
+      rawExternalStreamUrl,
+      showActionNotice,
+    ],
+  );
+
+  const executeExternalLaunchLiveRef = useRef(executeExternalPlayerLaunch);
+  executeExternalLaunchLiveRef.current = executeExternalPlayerLaunch;
+
+  const handleToggleAutoExternalLaunch = useCallback(() => {
+    setAutoExternalEnabledState((prev) => {
+      const next = !prev;
+      setAutoExternalLaunchEnabled(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectPreferredExtPlayer = useCallback((kind: ExternalPlayerKind) => {
+    setPreferredExtPlayerState(kind);
+    setPreferredExternalPlayer(kind);
+  }, []);
+
+  const handleDownloadWinVlcBridge = useCallback(() => {
+    downloadWindowsVlcBridgeInstallerBat();
+    setWinVlcBridgeReadyState(true);
+    setExternalHandoff((prev) => (prev ? { ...prev, showWindowsSetupHint: false } : null));
     showActionNotice(
-      '🟠 .m3u dosyasi indirildi; tiklayip VLC ile acin (Chrome indirmelerde "Her zaman ac" secerseniz tek tikla acar).',
+      '⚙️ izle-vlc-otomatik-baslatici-kur.bat indirildi; bir kez calistirdiginizda VLC hep otomatik acilir!',
     );
-  }, [activeSource, rawExternalStreamUrl, showActionNotice]);
+  }, [showActionNotice]);
 
-  const handleLaunchPotPlayer = useCallback(() => {
-    if (!rawExternalStreamUrl) return;
-    const link = document.createElement('a');
-    link.href = `potplayer://${rawExternalStreamUrl}`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setIsExternalMenuOpen(false);
-    showActionNotice('🟡 PotPlayer baslatiliyor...');
-  }, [rawExternalStreamUrl, showActionNotice]);
+  const handleMarkWinVlcBridgeReady = useCallback(() => {
+    setWindowsVlcBridgeMarkedInstalled(true);
+    setWinVlcBridgeReadyState(true);
+    setExternalHandoff((prev) => (prev ? { ...prev, showWindowsSetupHint: false } : null));
+  }, []);
+
+  const handleResumeInBrowserPlayer = useCallback(() => {
+    setExternalHandoff(null);
+    onReloadActiveSource();
+  }, [onReloadActiveSource]);
 
   const handleCopyRawStreamUrl = useCallback(() => {
     if (!rawExternalStreamUrl) return;
@@ -1371,7 +1476,8 @@ export function PlayerSection({
       !activeSource ||
       !canViewContent ||
       !activeSource.enabled ||
-      effectivePlaybackMode !== 'video'
+      effectivePlaybackMode !== 'video' ||
+      isExternalHandoffActive
     ) {
       streamControllerRef.current?.destroy();
       streamControllerRef.current = null;
@@ -1444,6 +1550,12 @@ export function PlayerSection({
           }
         }
 
+        if (!isTvMode && clientOsPlatform !== 'tv' && autoExternalEnabledLiveRef.current) {
+          autoLaunchedAttemptKeyRef.current = `${activeSource.id}:${activeSource.url}:${reloadNonce}`;
+          void executeExternalLaunchLiveRef.current(undefined, 'black_video');
+          return;
+        }
+
         setIsBlackVideoCodecWarning(true);
       },
       },
@@ -1464,13 +1576,72 @@ export function PlayerSection({
     activeSource?.url,
     activeSource?.enabled,
     canViewContent,
+    clientOsPlatform,
     effectivePlaybackMode,
-    reloadNonce,
+    isExternalHandoffActive,
     isMultiView,
+    isTvMode,
+    reloadNonce,
     videoRef,
     onStatusChange,
     onPlaybackReadyResetCycle,
     clearRecoveryTimer,
+  ]);
+
+  // Tarayicinin acamadigi (:6333 Astra, MPEG-2, TR IP kilitli vb.) yayinlarda tum yedekler
+  // denendikten sonra otomatik olarak VLC / PotPlayer / VLC for Android baslatici:
+  useEffect(() => {
+    if (
+      isMultiView ||
+      isTvMode ||
+      clientOsPlatform === 'tv' ||
+      !autoExternalEnabled ||
+      playerState !== 'failed' ||
+      !activeSource?.enabled ||
+      effectivePlaybackMode !== 'video' ||
+      isExternalHandoffActive ||
+      !rawExternalStreamUrl
+    ) {
+      return;
+    }
+
+    if (
+      autoSwitch &&
+      !isCinemaWorkspace &&
+      !isIptvWorkspace &&
+      !isEphemeralSourceId(activeSource.id)
+    ) {
+      return;
+    }
+
+    const attemptKey = `${activeSource.id}:${activeSource.url}:${reloadNonce}`;
+    if (autoLaunchedAttemptKeyRef.current === attemptKey) {
+      return;
+    }
+
+    const timerId = window.setTimeout(() => {
+      if (playerStateLiveRef.current !== 'failed') return;
+      if (autoLaunchedAttemptKeyRef.current === attemptKey) return;
+      autoLaunchedAttemptKeyRef.current = attemptKey;
+      void executeExternalPlayerLaunch(undefined, 'failed');
+    }, 1250);
+
+    return () => window.clearTimeout(timerId);
+  }, [
+    activeSource,
+    autoExternalEnabled,
+    autoSwitch,
+    clientOsPlatform,
+    effectivePlaybackMode,
+    executeExternalPlayerLaunch,
+    isCinemaWorkspace,
+    isExternalHandoffActive,
+    isIptvWorkspace,
+    isMultiView,
+    isTvMode,
+    playerState,
+    rawExternalStreamUrl,
+    reloadNonce,
   ]);
 
   const isSatelliteInfoVisible =
@@ -1729,6 +1900,7 @@ export function PlayerSection({
   }
 
   function onVideoCanPlay() {
+    if (isExternalHandoffActive) return;
     const video = videoRef.current;
     if (!video || !activeSource) return;
 
@@ -2342,29 +2514,38 @@ export function PlayerSection({
 
             {!isMultiView &&
               !isTvMode &&
+              clientOsPlatform !== 'tv' &&
               canViewContent &&
               activeSource?.enabled &&
               effectivePlaybackMode === 'video' &&
               Boolean(rawExternalStreamUrl) && (
-                <div ref={externalMenuRef} className="relative">
+                <div ref={externalMenuRef} className="relative inline-flex items-center">
+                  <button
+                    type="button"
+                    onClick={() => void executeExternalPlayerLaunch(undefined, 'manual')}
+                    className={`rounded-l-lg border px-2.5 py-1.5 text-xs font-bold transition ${
+                      isExternalHandoffActive || isBlackVideoCodecWarning
+                        ? 'border-amber-400 bg-amber-400 text-zinc-950 hover:bg-amber-300'
+                        : 'border-zinc-700/90 bg-zinc-900/80 text-amber-200 hover:border-amber-400 hover:bg-amber-500/15'
+                    }`}
+                    title="Dosya indirmeden dogrudan VLC / secili harici oynaticida ac (1/1 sunucu koltugunu otomatik devreder)"
+                  >
+                    {getExternalPlayerShortActionLabel(preferredExtPlayer, clientOsPlatform)}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setIsExternalMenuOpen((prev) => !prev)}
-                    className={`rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition ${
-                      isBlackVideoCodecWarning
-                        ? 'border-amber-400 bg-amber-500/20 text-amber-100'
-                        : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-amber-400 hover:text-amber-200'
-                    }`}
-                    title="H.265 / HEVC / 5.1 yayinlari PC'de VLC veya PotPlayer ile dogrudan ac"
+                    className="rounded-r-lg border border-l-0 border-zinc-700/90 bg-zinc-900/80 px-1.5 py-1.5 text-xs text-zinc-300 transition hover:border-amber-400 hover:text-white"
+                    title="Otomatik VLC baslatma ve harici oynatici ayarlari"
                   >
-                    🟠 VLC / Harici
+                    ▾
                   </button>
 
                   {isExternalMenuOpen && (
-                    <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-2 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3 text-xs text-zinc-200 shadow-xl">
+                    <div className="absolute right-0 top-full z-50 mt-2 w-80 space-y-2.5 rounded-xl border border-zinc-700/95 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-2xl">
                       <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
                         <span className="font-bold text-amber-200">
-                          🟠 PC Harici Oynatici (H.265 / 5.1)
+                          🟠 Otomatik VLC &amp; Harici Oynatici
                         </span>
                         <button
                           type="button"
@@ -2375,29 +2556,106 @@ export function PlayerSection({
                         </button>
                       </div>
 
-                      <p className="text-[11px] leading-snug text-zinc-400">
-                        Tarayicida siyah ekran veren <strong>H.265 (HEVC 10-bit)</strong> veya{' '}
-                        <strong>MKV / DTS 5.1</strong> yayinlari kayipsiz acar:
-                      </p>
+                      <button
+                        type="button"
+                        onClick={handleToggleAutoExternalLaunch}
+                        className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-black/70 px-2.5 py-2 text-left transition hover:border-amber-400/60"
+                      >
+                        <div>
+                          <p className="font-bold text-white">⚡ Acilmazsa Otomatik Baslat</p>
+                          <p className="text-[10.5px] text-zinc-400">
+                            :6333, H.265 ve MPEG-2 yayinlari dosya indirmeden acar
+                          </p>
+                        </div>
+                        <span
+                          className={`rounded px-2 py-0.5 text-[10.5px] font-extrabold ${
+                            autoExternalEnabled
+                              ? 'bg-emerald-400 text-zinc-950'
+                              : 'bg-zinc-800 text-zinc-400'
+                          }`}
+                        >
+                          {autoExternalEnabled ? 'ACIK' : 'KAPALI'}
+                        </span>
+                      </button>
 
-                      <div className="space-y-1.5">
+                      <div className="space-y-1">
+                        <span className="text-[10.5px] font-semibold text-zinc-400">
+                          Varsayilan Oynatici Secimi:
+                        </span>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSelectPreferredExtPlayer('vlc')}
+                            className={`rounded-lg border px-2.5 py-1.5 font-bold transition ${
+                              preferredExtPlayer === 'vlc'
+                                ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                                : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            🟠 VLC
+                          </button>
+
+                          {clientOsPlatform === 'windows' && (
+                            <button
+                              type="button"
+                              onClick={() => handleSelectPreferredExtPlayer('potplayer')}
+                              className={`rounded-lg border px-2.5 py-1.5 font-bold transition ${
+                                preferredExtPlayer === 'potplayer'
+                                  ? 'border-amber-400 bg-amber-500/20 text-amber-100'
+                                  : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              🟡 PotPlayer
+                            </button>
+                          )}
+
+                          {clientOsPlatform === 'android' && (
+                            <button
+                              type="button"
+                              onClick={() => handleSelectPreferredExtPlayer('mxplayer')}
+                              className={`rounded-lg border px-2.5 py-1.5 font-bold transition ${
+                                preferredExtPlayer === 'mxplayer'
+                                  ? 'border-cyan-400 bg-cyan-500/20 text-cyan-100'
+                                  : 'border-zinc-800 bg-black text-zinc-400 hover:text-zinc-200'
+                              }`}
+                            >
+                              🔵 MX Player
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 border-t border-zinc-800 pt-2">
                         <button
                           type="button"
-                          onClick={handleLaunchVlcM3u}
-                          className="flex w-full items-center justify-between rounded-lg bg-amber-400 px-3 py-2 font-bold text-zinc-950 transition hover:bg-amber-300"
+                          onClick={() => void executeExternalPlayerLaunch('vlc', 'manual')}
+                          className="flex w-full items-center justify-between rounded-lg bg-amber-400 px-3 py-2 font-extrabold text-zinc-950 transition hover:bg-amber-300"
                         >
-                          <span>🟠 VLC / Media Player (.m3u)</span>
-                          <span className="text-[10px] font-extrabold">AC</span>
+                          <span>🟠 Simdi VLC&apos;de Dogrudan Ac</span>
+                          <span className="text-[10px]">DOGRUDAN</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={handleLaunchPotPlayer}
-                          className="flex w-full items-center justify-between rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-1.5 font-semibold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/20"
-                        >
-                          <span>🟡 PotPlayer ile Ac</span>
-                          <span className="text-[10px] text-amber-300">URI</span>
-                        </button>
+                        {clientOsPlatform === 'windows' && (
+                          <button
+                            type="button"
+                            onClick={() => void executeExternalPlayerLaunch('potplayer', 'manual')}
+                            className="flex w-full items-center justify-between rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-1.5 font-semibold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/20"
+                          >
+                            <span>🟡 Simdi PotPlayer&apos;da Ac</span>
+                            <span className="text-[10px] text-amber-300">DOGRUDAN</span>
+                          </button>
+                        )}
+
+                        {clientOsPlatform === 'android' && (
+                          <button
+                            type="button"
+                            onClick={() => void executeExternalPlayerLaunch('chooser', 'manual')}
+                            className="flex w-full items-center justify-between rounded-lg border border-cyan-400/50 bg-cyan-500/10 px-3 py-1.5 font-semibold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/20"
+                          >
+                            <span>📱 Android Uygulama Secici ile Ac</span>
+                            <span className="text-[10px] text-cyan-300">INTENT</span>
+                          </button>
+                        )}
 
                         <button
                           type="button"
@@ -2407,6 +2665,20 @@ export function PlayerSection({
                           <span>📋 Ham Yayin Linkini Kopyala</span>
                           <span className="text-[10px] text-zinc-400">Ctrl+N</span>
                         </button>
+
+                        {clientOsPlatform === 'windows' && (
+                          <button
+                            type="button"
+                            onClick={handleDownloadWinVlcBridge}
+                            className="flex w-full items-center justify-between rounded-lg border border-emerald-500/45 bg-emerald-500/10 px-3 py-1.5 font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/20"
+                            title="Windows PC'de izlevlc:// protokolunu tek seferde kaydeder; yonetici izni gerektirmez"
+                          >
+                            <span>
+                              ⚙️ {winVlcBridgeReady ? 'PC VLC Koprusunu Yeniden Indir' : 'Tek-Seferlik PC VLC Koprusu Kur'}
+                            </span>
+                            <span className="text-[10px] font-bold text-emerald-300">.BAT</span>
+                          </button>
+                        )}
                       </div>
                     </div>
                   )}
@@ -2958,9 +3230,110 @@ export function PlayerSection({
               </button>
             )}
 
-          {/* H.265 / HEVC / MKV Karanlik Ekran (Ses/Sure Akiyor Fakat Goruntu Karesi Yok) Kurtarma Karti */}
+          {/* Harici Oynatici (VLC / PotPlayer / Android VLC Intent) Aktarim Karti */}
           {!isMultiView &&
             !isTvMode &&
+            canViewContent &&
+            activeSource?.enabled &&
+            externalHandoff && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                onDoubleClick={(e) => e.stopPropagation()}
+                className="absolute inset-x-4 top-1/2 z-30 mx-auto max-w-lg -translate-y-1/2 rounded-2xl border border-amber-400/65 bg-zinc-950/95 p-4 text-xs text-zinc-100 shadow-2xl"
+              >
+                <div className="space-y-1.5">
+                  <p className="text-sm font-extrabold text-amber-200">
+                    {externalHandoff.needsMobileTapConfirm
+                      ? `📱 Yayin ${externalHandoff.playerLabel} Icin Hazir`
+                      : externalHandoff.reason === 'manual'
+                      ? `🟠 Yayin ${externalHandoff.playerLabel} Uygulamasina Aktarildi`
+                      : `⚡ Yayin Otomatik Olarak ${externalHandoff.playerLabel} Uygulamasinda Baslatildi`}
+                  </p>
+                  <p className="text-[11.5px] leading-relaxed text-zinc-300">
+                    {externalHandoff.needsMobileTapConfirm
+                      ? 'Mobil tarayici guvenlik kurali geregi uygulamaya gecmek icin asagidaki dugmeye bir kez dokunun (dosya indirilmez, dogrudan acilir):'
+                      : '1/1 sunucu koltugu cakismamasi ve cift ses olusmamasi icin tarayici akisi duraklatildi.'}
+                  </p>
+                </div>
+
+                <div className="mt-3.5 flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void executeExternalPlayerLaunch('vlc', 'manual')}
+                    className="rounded-xl bg-amber-400 px-4 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
+                  >
+                    {externalHandoff.needsMobileTapConfirm
+                      ? '🟠 VLC Uygulamasinda Hemen Ac'
+                      : "🟠 VLC'de Tekrar Ac"}
+                  </button>
+
+                  {clientOsPlatform === 'windows' && (
+                    <button
+                      type="button"
+                      onClick={() => void executeExternalPlayerLaunch('potplayer', 'manual')}
+                      className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/25"
+                    >
+                      🟡 PotPlayer&apos;da Ac
+                    </button>
+                  )}
+
+                  {clientOsPlatform === 'android' && (
+                    <button
+                      type="button"
+                      onClick={() => void executeExternalPlayerLaunch('chooser', 'manual')}
+                      className="rounded-xl border border-cyan-400/60 bg-cyan-500/15 px-3 py-2 text-xs font-bold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25"
+                    >
+                      📱 Diger Oynatici Sec
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={handleResumeInBrowserPlayer}
+                    className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-emerald-400 hover:text-emerald-200"
+                  >
+                    ▶ Tarayicida Dene
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleCopyRawStreamUrl}
+                    className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-semibold text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                  >
+                    📋 Linki Kopyala
+                  </button>
+                </div>
+
+                {clientOsPlatform === 'windows' && externalHandoff.showWindowsSetupHint && (
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/30 px-3 py-2 text-[11px] text-emerald-100">
+                    <span>
+                      VLC penceresi acilmadiysa tek seferlik (1 sn) PC baslaticisini kurun:
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleDownloadWinVlcBridge}
+                        className="rounded-lg bg-emerald-400 px-2.5 py-1 font-extrabold text-zinc-950 hover:bg-emerald-300"
+                      >
+                        ⚙️ PC VLC Koprusu Indir (.bat)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleMarkWinVlcBridgeReady}
+                        className="rounded-lg border border-zinc-700 bg-black px-2 py-1 text-zinc-300 hover:text-white"
+                      >
+                        ✓ Kurdum
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+          {/* H.265 / HEVC Karanlik Ekran Karti (Yalnizca kullanici Oto-VLC ayari KAPALI iken gosterilir) */}
+          {!isMultiView &&
+            !isTvMode &&
+            !externalHandoff &&
             canViewContent &&
             activeSource?.enabled &&
             effectivePlaybackMode === 'video' &&
@@ -2978,16 +3351,15 @@ export function PlayerSection({
                       🎬 Ses/Sure Akiyor Ama Goruntu Karanlik mi? (H.265 / HEVC)
                     </p>
                     <p className="mt-1 text-[11.5px] leading-relaxed text-zinc-300">
-                      Bu yayin muhtemelen PC tarayicisinin cozemedigi{' '}
-                      <strong>H.265 (HEVC 10-bit)</strong> veya <strong>MPEG-2 / MKV</strong>{' '}
-                      goruntu kodegi kullaniyor. Tek tikla goruntulu acabilirsiniz:
+                      Bu yayin tarayicinin cozemedigi <strong>H.265 (HEVC 10-bit)</strong> veya{' '}
+                      <strong>MPEG-2 / MKV</strong> kodegi kullaniyor. Dosya indirmeden dogrudan
+                      acabilirsiniz:
                     </p>
                   </div>
                   <button
                     type="button"
                     onClick={() => setIsBlackVideoWarningDismissed(true)}
                     className="rounded-lg border border-zinc-700 px-2 py-1 text-[11px] text-zinc-400 hover:border-zinc-500 hover:text-white"
-                    title="Radyo dinliyorsaniz veya bu uyariyi gizlemek istiyorsaniz kapatin"
                   >
                     ✕
                   </button>
@@ -2996,19 +3368,21 @@ export function PlayerSection({
                 <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    onClick={handleLaunchVlcM3u}
+                    onClick={() => void executeExternalPlayerLaunch('vlc', 'manual')}
                     className="rounded-xl bg-amber-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
                   >
-                    🟠 VLC ile Ac (.m3u)
+                    🟠 VLC&apos;de Dogrudan Ac
                   </button>
 
-                  <button
-                    type="button"
-                    onClick={handleLaunchPotPlayer}
-                    className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/25"
-                  >
-                    🟡 PotPlayer&apos;da Ac
-                  </button>
+                  {clientOsPlatform === 'windows' && (
+                    <button
+                      type="button"
+                      onClick={() => void executeExternalPlayerLaunch('potplayer', 'manual')}
+                      className="rounded-xl border border-amber-400/60 bg-amber-500/15 px-3 py-2 text-xs font-bold text-amber-100 transition hover:border-amber-300 hover:bg-amber-500/25"
+                    >
+                      🟡 PotPlayer&apos;da Ac
+                    </button>
+                  )}
 
                   {canCastToTv && (
                     <button
@@ -3268,10 +3642,23 @@ export function PlayerSection({
           )}
         </div>
 
-        {!isMultiView && canViewContent && playerState === 'failed' && activeSource && (
+        {!isMultiView &&
+          canViewContent &&
+          playerState === 'failed' &&
+          !externalHandoff &&
+          activeSource && (
           <div className="shrink-0 border-t border-zinc-800 bg-zinc-950/90 px-4 py-2.5">
             <p className="text-xs text-rose-300">{playerMessage}</p>
             <div className="mt-2 flex flex-wrap items-center gap-2">
+              {!isTvMode && clientOsPlatform !== 'tv' && Boolean(rawExternalStreamUrl) && (
+                <button
+                  type="button"
+                  onClick={() => void executeExternalPlayerLaunch('vlc', 'manual')}
+                  className="rounded-lg bg-amber-400 px-3.5 py-1.5 text-xs font-extrabold text-zinc-950 transition hover:bg-amber-300"
+                >
+                  🟠 VLC&apos;de Dogrudan Ac
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onReloadActiveSource}
