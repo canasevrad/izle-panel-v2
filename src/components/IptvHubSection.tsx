@@ -3175,6 +3175,10 @@ export function IptvHubSection({
         tmdbId: item.tmdbId,
       });
       if (inFlightNightKeysRef.current.has(lKey)) continue;
+      const activeFolderNameForScan =
+        !isGlobalSearchActive && selectedFolderId && selectedFolderId !== '__all__'
+          ? folders.find((f) => f.id === selectedFolderId)?.name || ''
+          : '';
       if (!pendingMap.has(lKey)) {
         pendingMap.set(lKey, {
           lookupKey: lKey,
@@ -3183,8 +3187,11 @@ export function IptvHubSection({
           kind: item.kind,
           tmdbId: item.tmdbId,
           poster: item.poster,
-          group: item.group,
+          group: item.group || activeFolderNameForScan,
           plot: item.plot,
+          cast: item.cast,
+          director: item.director,
+          isAdult: item.isAdult,
         });
       }
     }
@@ -3198,7 +3205,7 @@ export function IptvHubSection({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void (async () => {
-        const CHUNK_SIZE = 44;
+        const CHUNK_SIZE = 36;
         const chunks: VodNightBatchCandidate[][] = [];
         for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
           chunks.push(pendingList.slice(i, i + CHUNK_SIZE));
@@ -3269,11 +3276,13 @@ export function IptvHubSection({
     };
   }, [
     activeRenderedList,
+    folders,
     isGlobalSearchActive,
     isHidden,
     isSecretSessionUnlocked,
     items,
     scheduleCloudVaultPush,
+    selectedFolderId,
     sortedGlobalResults,
   ]);
 
@@ -3482,8 +3491,8 @@ export function IptvHubSection({
                 ? {
                     progressKey: buildIptvVodProgressKey({
                       rawTitle: cand.name,
+                      itemId: cand.id,
                       year: cand.year || candAliases?.year,
-                      tmdbId: cand.tmdbId || candAliases?.tmdbId,
                     }),
                   }
                 : {}),
@@ -3532,8 +3541,8 @@ export function IptvHubSection({
           ? {
               progressKey: buildIptvVodProgressKey({
                 rawTitle: item.name,
+                itemId: item.id,
                 year: item.year || itemKnownAliases?.year,
-                tmdbId: item.tmdbId || itemKnownAliases?.tmdbId,
               }),
             }
           : {}),
@@ -5253,8 +5262,8 @@ export function IptvHubSection({
                                 ? vodProgressMap[
                                     buildIptvVodProgressKey({
                                       rawTitle: item.name,
+                                      itemId: item.id,
                                       year: item.year,
-                                      tmdbId: item.tmdbId,
                                     })
                                   ]
                                 : undefined;
@@ -5857,8 +5866,8 @@ export function IptvHubSection({
                                 ? vodProgressMap[
                                     buildIptvVodProgressKey({
                                       rawTitle: item.name,
+                                      itemId: item.id,
                                       year: item.year,
-                                      tmdbId: item.tmdbId,
                                     })
                                   ]
                                 : undefined;

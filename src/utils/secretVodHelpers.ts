@@ -17,7 +17,7 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v3';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v4';
 const SECRET_NIGHT_PROGRESS_KEY = 'stream-hub-night-filter-prog-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
@@ -80,6 +80,9 @@ export type VodNightBatchCandidate = {
   poster?: string;
   group?: string;
   plot?: string;
+  cast?: string;
+  director?: string;
+  isAdult?: boolean;
 };
 
 export type SecretVodContentMeta = {
@@ -511,14 +514,12 @@ export function buildVodNightLookupKey(params: {
   year?: string;
   tmdbId?: string;
 }): string {
-  const tmdb = (params.tmdbId || '').trim();
-  if (/^\d+$/.test(tmdb) && tmdb !== '0') {
-    return `${params.kind}:tmdb:${tmdb}`;
-  }
   const extracted = extractVodTitleAliasesAndYear(params.name, params.year);
-  const primaryNorm =
-    extracted.normAliases[0] || foldVodTitleAscii(params.name).replace(/[^a-z0-9]+/g, '');
-  return `${params.kind}:t:${primaryNorm.slice(0, 56)}:${extracted.year}`;
+  const unicodeNorm = foldVodTitleAscii(params.name)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+  const primaryNorm = extracted.normAliases[0] || unicodeNorm || 'item';
+  return `${params.kind}:t:${primaryNorm.slice(0, 64)}:${extracted.year}`;
 }
 
 function tierToBadgeText(tier: NeIzlesemNightTier): string {
@@ -619,15 +620,11 @@ export function lookupVodNightMemoryStatus(params: {
   ensureNightBadgeMemoryHydrated();
 
   const k = params.kind;
-  const tmdb = (params.tmdbId || '').trim();
   let matched: StoredVodNightMemoryRecord | undefined;
 
-  if (/^\d+$/.test(tmdb) && tmdb !== '0') {
-    matched = nightMemoryIndexByToken.get(`${k}:tmdb:${tmdb}`);
-  }
-
+  // Oncelikle HER ZAMAN filmin kendi temizlenmis basligiyla ara (sunucudan gelen sahte/klon tmdbId farkli filmleri birbirine karistirmasin!)
   const ext = extractVodTitleAliasesAndYear(params.name, params.year);
-  if (!matched && ext.year) {
+  if (ext.year) {
     for (const n of ext.normAliases) {
       matched = nightMemoryIndexByToken.get(`${k}:ny:${n}:${ext.year}`);
       if (matched) break;
@@ -833,9 +830,11 @@ export async function fetchVodNightBadgesBatchClient(
     let learnedPositiveCount = 0;
 
     for (const c of candidates) {
-      const rawVal = Object.prototype.hasOwnProperty.call(rawMap, c.lookupKey)
-        ? rawMap[c.lookupKey] ?? null
-        : null;
+      // Sunucu gecici TMDB 429/timeout nedeniyle bu anahtari yanita koymadiysa onbellege 'null' yazma ki tekrar denensin!
+      if (!Object.prototype.hasOwnProperty.call(rawMap, c.lookupKey)) {
+        continue;
+      }
+      const rawVal = rawMap[c.lookupKey] ?? null;
 
       if (!rawVal) {
         secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);

@@ -2979,6 +2979,33 @@ export default async function handler(req, res) {
     const nextOffset = offset + sliced.length;
     const hasMore = nextOffset < rawDataArray.length;
 
+    // Klonlanmis / sahte tmdb_id korumasi:
+    // Bazi Xtream (XUI.one) panellerde binlerce VOD filme ayni sablon tmdb_id (orn. "1" veya tek bir filmin ID'si)
+    // basildigi icin farkli basliklarda tekrar eden sahte tmdb_id degerlerini tespit edip temizle!
+    const poisonedTmdbIds = new Set(['0', '1']);
+    if (kind !== 'live') {
+      const titlesByTmdb = new Map();
+      for (const r of sliced) {
+        const tid = String(r?.tmdb || r?.tmdb_id || '').trim();
+        if (!/^\d+$/.test(tid) || tid === '0' || tid === '1') continue;
+        const baseName = String(r?.name || r?.title || '')
+          .toLowerCase()
+          .replace(/\b(4k|uhd|fhd|hd|1080p|720p|dublaj|altyazili|altyazi|dual|multi|tr)\b/gi, '')
+          .replace(/[^a-z0-9ğüşıöç]+/gi, '')
+          .slice(0, 32);
+        if (!baseName) continue;
+        let setForTid = titlesByTmdb.get(tid);
+        if (!setForTid) {
+          setForTid = new Set();
+          titlesByTmdb.set(tid, setForTid);
+        }
+        setForTid.add(baseName);
+        if (setForTid.size >= 2) {
+          poisonedTmdbIds.add(tid);
+        }
+      }
+    }
+
     const items = sliced
       .map((raw) => {
         if (kind === 'series') {
@@ -2986,6 +3013,15 @@ export default async function handler(req, res) {
           if (!sid) return null;
           const title = String(raw?.name || raw?.title || 'Dizi').trim();
           const ratingVal = Number.parseFloat(String(raw?.rating || '0'));
+          const rawSeriesTmdb = String(raw?.tmdb || raw?.tmdb_id || '').trim();
+          const safeSeriesTmdb =
+            /^\d+$/.test(rawSeriesTmdb) && !poisonedTmdbIds.has(rawSeriesTmdb)
+              ? rawSeriesTmdb
+              : '';
+          const inlineCast = String(raw?.cast || raw?.actors || '').trim();
+          const inlineDirector = String(raw?.director || '').trim();
+          const isAdultFlag =
+            String(raw?.is_adult ?? '').trim() === '1' || raw?.is_adult === true;
           return {
             id: `series:${sid}`,
             seriesId: sid,
@@ -2993,11 +3029,17 @@ export default async function handler(req, res) {
             name: title,
             poster: String(raw?.cover || '').trim(),
             rating: ratingVal > 0 ? ratingVal.toFixed(1) : '',
-            year: String(raw?.releaseDate || raw?.year || '').slice(0, 4),
+            year: String(
+              raw?.releaseDate || raw?.releasedate || raw?.release_date || raw?.year || '',
+            ).slice(0, 4),
             ext: 'series',
             streamUrl: '',
             plot: String(raw?.plot || '').trim(),
             genre: String(raw?.genre || '').trim(),
+            ...(inlineCast ? { cast: inlineCast } : {}),
+            ...(inlineDirector ? { director: inlineDirector } : {}),
+            ...(safeSeriesTmdb ? { tmdbId: safeSeriesTmdb } : {}),
+            ...(isAdultFlag ? { isAdult: true } : {}),
           };
         }
 
@@ -3033,21 +3075,35 @@ export default async function handler(req, res) {
         const ratingVal = Number.parseFloat(String(raw?.rating || '0'));
         const inlinePlot = String(raw?.plot || raw?.description || '').trim();
         const inlineGenre = String(raw?.genre || raw?.category_name || '').trim();
+        const inlineCast = String(raw?.cast || raw?.actors || '').trim();
+        const inlineDirector = String(raw?.director || '').trim();
         const inlineTmdb = String(raw?.tmdb || raw?.tmdb_id || '').trim();
+        const safeTmdb =
+          /^\d+$/.test(inlineTmdb) && !poisonedTmdbIds.has(inlineTmdb) ? inlineTmdb : '';
+        const rawYearStr = String(
+          raw?.year || raw?.releasedate || raw?.release_date || raw?.releaseDate || '',
+        ).trim();
+        const yearMatch = rawYearStr.match(/\b(19\d{2}|20\d{2})\b/);
+        const resolvedYear = yearMatch ? yearMatch[1] : rawYearStr.slice(0, 4);
+        const isAdultFlag =
+          String(raw?.is_adult ?? '').trim() === '1' || raw?.is_adult === true;
         return {
           id: `vod:${streamId}`,
           kind: 'vod',
           name: title,
           poster: String(raw?.stream_icon || raw?.cover || '').trim(),
           rating: ratingVal > 0 ? ratingVal.toFixed(1) : '',
-          year: String(raw?.year || '').slice(0, 4),
+          year: /^\d{4}$/.test(resolvedYear) ? resolvedYear : '',
           ext,
           streamUrl: `${cleanHost}/movie/${encodeURIComponent(username)}/${encodeURIComponent(
             password,
           )}/${streamId}.${ext}`,
           ...(inlinePlot ? { plot: inlinePlot } : {}),
           ...(inlineGenre ? { genre: inlineGenre } : {}),
-          ...(/^\d+$/.test(inlineTmdb) && inlineTmdb !== '0' ? { tmdbId: inlineTmdb } : {}),
+          ...(inlineCast ? { cast: inlineCast } : {}),
+          ...(inlineDirector ? { director: inlineDirector } : {}),
+          ...(safeTmdb ? { tmdbId: safeTmdb } : {}),
+          ...(isAdultFlag ? { isAdult: true } : {}),
         };
       })
       .filter(Boolean);

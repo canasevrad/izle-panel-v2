@@ -1098,7 +1098,9 @@ export function PlayerSection({
       window.removeEventListener('beforeunload', onPauseOrSeeked);
     };
   }, [
-    activeSource,
+    activeSource?.id,
+    activeSource?.enabled,
+    activeSource?.category,
     activeVariantIndex,
     effectivePlaybackMode,
     initialResumePositionSec,

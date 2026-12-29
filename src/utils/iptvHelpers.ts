@@ -114,6 +114,7 @@ export type IptvCatalogItem = {
   cast?: string;
   director?: string;
   tmdbId?: string;
+  isAdult?: boolean;
   serverId?: string;
   serverName?: string;
   pageBatch?: number;
@@ -5518,6 +5519,7 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
       for (const [k, v] of Object.entries(parsed.vodProgress)) {
         if (
           k.startsWith('iptv_') &&
+          !k.includes('::tmdb:') &&
           v &&
           typeof v === 'object' &&
           typeof v.pos === 'number' &&
@@ -5859,21 +5861,29 @@ export async function discoverCrossServerVodBackups(params: {
 // Sunucudan bagimsiz film/dizi kimligi ile saniyeyi kaydeder; baska sunucudan
 // acsaniz bile ayni saniyeden devam eder!
 // -------------------------------------------------------------------------
-const IPTV_VOD_PROGRESS_STORAGE_KEY = 'stream-hub-iptv-vod-progress-v1';
+// v2: Sunucularin klonlanmis/ortak tmdb_id hatasindan etkilenmemek icin 100% film basligi + yil bazli ayri anahtar!
+const IPTV_VOD_PROGRESS_STORAGE_KEY = 'stream-hub-iptv-vod-progress-v2';
 
 export function buildIptvVodProgressKey(params: {
   rawTitle: string;
+  itemId?: string;
   year?: string;
   tmdbId?: string;
   season?: number;
   episode?: number;
 }): string {
-  const tmdb = (params.tmdbId || '').trim();
-  const parsed = cleanVodTitleAndTokensForMatch(params.rawTitle);
+  const raw = String(params.rawTitle || '').trim();
+  const parsed = cleanVodTitleAndTokensForMatch(raw);
   const yr = (params.year || parsed.extractedYear || '').slice(0, 4);
-  const coreNorm =
-    parsed.tokens.join('') ||
-    foldAsciiChannelText(params.rawTitle).replace(/[^a-z0-9]+/g, '');
+
+  // Unicode harf/rakam yedegi sayesinde Arapca/Kiril/Korece/Japonca veya ozel karakterli basliklar bile ASLA bos ("") kalmaz!
+  const unicodeSlug = foldAsciiChannelText(raw)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+  const fallbackIdSlug = String(params.itemId || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+  const coreNorm = parsed.tokens.join('') || unicodeSlug || fallbackIdSlug || 'voditem';
 
   if (
     typeof params.season === 'number' &&
@@ -5881,15 +5891,10 @@ export function buildIptvVodProgressKey(params: {
     params.episode > 0
   ) {
     const seTag = `s${String(params.season).padStart(2, '0')}e${String(params.episode).padStart(2, '0')}`;
-    return tmdb && /^\d+$/.test(tmdb) && tmdb !== '0'
-      ? `iptv_ep::tmdb:${tmdb}::${seTag}`
-      : `iptv_ep::${coreNorm.slice(0, 56)}::${seTag}`;
+    return `iptv_ep::${coreNorm.slice(0, 64)}::${seTag}`;
   }
 
-  if (tmdb && /^\d+$/.test(tmdb) && tmdb !== '0') {
-    return `iptv_vod::tmdb:${tmdb}`;
-  }
-  return `iptv_vod::${coreNorm.slice(0, 56)}:${yr}`;
+  return `iptv_vod::${coreNorm.slice(0, 64)}:${yr}`;
 }
 
 export function loadIptvVodProgressMap(): Record<string, IptvVodWatchProgressEntry> {
@@ -5963,7 +5968,7 @@ export function mergeCloudIptvVodProgress(
   let changed = false;
   const next = { ...local };
   for (const [k, cloudEntry] of Object.entries(cloudMap)) {
-    if (!k.startsWith('iptv_') || !cloudEntry) continue;
+    if (!k.startsWith('iptv_') || k.includes('::tmdb:') || !cloudEntry) continue;
     const loc = next[k];
     if (!loc || (cloudEntry.ts || 0) > (loc.ts || 0)) {
       next[k] = cloudEntry;

@@ -220,8 +220,10 @@ function AppWorkspace() {
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
   const [iptvVodResumeSec, setIptvVodResumeSec] = useState<number>(0);
-  const activeIptvVodProgressKeyRef = useRef<string>('');
-  const activeIptvVodTitleRef = useRef<string>('');
+  const iptvVirtualSeqRef = useRef<number>(0);
+  const iptvProgressByVirtualIdRef = useRef<Map<string, { progressKey: string; title: string }>>(
+    new Map(),
+  );
   const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
   const [cinemaProgressMap, setCinemaProgressMap] = useState<Record<string, CinemaWatchProgress>>(
     {},
@@ -1367,7 +1369,8 @@ function AppWorkspace() {
       iptvRuntimeCache.lastPlayedItemId = target.itemId;
 
       const cleanUrls = target.urls.map((u) => withFreshStreamAttemptParams(u));
-      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
+      iptvVirtualSeqRef.current += 1;
+      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}_${iptvVirtualSeqRef.current}`;
       const computedLabels =
         target.variantLabels && target.variantLabels.length === cleanUrls.length
           ? target.variantLabels
@@ -1394,18 +1397,22 @@ function AppWorkspace() {
           target.progressKey ||
           buildIptvVodProgressKey({
             rawTitle: target.vodCrossServerSearch?.rawTitle || target.title,
+            itemId: target.itemId,
             year: target.vodCrossServerSearch?.year,
-            tmdbId: target.vodCrossServerSearch?.tmdbId,
           });
-        activeIptvVodProgressKeyRef.current = pKey;
-        activeIptvVodTitleRef.current = target.title;
+        if (iptvProgressByVirtualIdRef.current.size > 60) {
+          const oldestVid = iptvProgressByVirtualIdRef.current.keys().next().value;
+          if (oldestVid) iptvProgressByVirtualIdRef.current.delete(oldestVid);
+        }
+        iptvProgressByVirtualIdRef.current.set(virtualId, {
+          progressKey: pKey,
+          title: target.title,
+        });
         const savedEntry = pKey.startsWith('secret_vod::')
           ? loadSecretVodProgressMap()[pKey]
           : loadIptvVodProgressMap()[pKey];
         setIptvVodResumeSec(savedEntry && savedEntry.pos > 5 ? savedEntry.pos : 0);
       } else {
-        activeIptvVodProgressKeyRef.current = '';
-        activeIptvVodTitleRef.current = '';
         setIptvVodResumeSec(0);
       }
 
@@ -2401,6 +2408,7 @@ function AppWorkspace() {
     setIsIptvPlaying(false);
     // Oynaticidan cikildigi an sanal IPTV kaynagini sifirla ki arka planda eski soket veya bayat URL kalmasin!
     setIptvVirtualSource(null);
+    setIptvVodResumeSec(0);
     setActiveSourceId((prev) => (isIptvVirtualSourceId(prev) ? '' : prev));
     setPlayerState('idle');
     setWorkspaceMode('iptv');
@@ -2437,28 +2445,33 @@ function AppWorkspace() {
         prevIptvSiblingIdxRef.current = -1;
       }
 
+      iptvVirtualSeqRef.current += 1;
+      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}_${iptvVirtualSeqRef.current}`;
+
       if (request.isVod) {
         const pKey =
           request.progressKey ||
           buildIptvVodProgressKey({
             rawTitle: request.vodCrossServerSearch?.rawTitle || request.title,
             year: request.vodCrossServerSearch?.year,
-            tmdbId: request.vodCrossServerSearch?.tmdbId,
           });
-        activeIptvVodProgressKeyRef.current = pKey;
-        activeIptvVodTitleRef.current = request.title;
+        if (iptvProgressByVirtualIdRef.current.size > 60) {
+          const oldestVid = iptvProgressByVirtualIdRef.current.keys().next().value;
+          if (oldestVid) iptvProgressByVirtualIdRef.current.delete(oldestVid);
+        }
+        iptvProgressByVirtualIdRef.current.set(virtualId, {
+          progressKey: pKey,
+          title: request.title,
+        });
         const savedEntry = pKey.startsWith('secret_vod::')
           ? loadSecretVodProgressMap()[pKey]
           : loadIptvVodProgressMap()[pKey];
         setIptvVodResumeSec(savedEntry && savedEntry.pos > 5 ? savedEntry.pos : 0);
       } else {
-        activeIptvVodProgressKeyRef.current = '';
-        activeIptvVodTitleRef.current = '';
         setIptvVodResumeSec(0);
       }
 
       setLastIptvLaunch(request);
-      const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
       const computedLabels =
         request.variantLabels && request.variantLabels.length === cleanUrls.length
           ? request.variantLabels
@@ -3329,16 +3342,16 @@ function AppWorkspace() {
       durationSec: number;
     }) => {
       if (isIptvVirtualSourceId(report.sourceId)) {
-        const iptvProgKey = activeIptvVodProgressKeyRef.current;
-        if (!iptvProgKey) return;
-        if (iptvProgKey.startsWith('secret_vod::')) {
-          saveSecretVodProgressSeconds(iptvProgKey, report.positionSec, report.durationSec);
+        const boundVod = iptvProgressByVirtualIdRef.current.get(report.sourceId);
+        if (!boundVod || !boundVod.progressKey) return;
+        if (boundVod.progressKey.startsWith('secret_vod::')) {
+          saveSecretVodProgressSeconds(boundVod.progressKey, report.positionSec, report.durationSec);
         } else {
           updateIptvVodProgressSeconds(
-            iptvProgKey,
+            boundVod.progressKey,
             report.positionSec,
             report.durationSec,
-            activeIptvVodTitleRef.current,
+            boundVod.title,
           );
         }
         return;
