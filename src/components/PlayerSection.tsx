@@ -318,6 +318,7 @@ export function PlayerSection({
   const subtitleBlobUrlRef = useRef<string>('');
   const appliedResumeKeyRef = useRef<string>('');
   const lastProgressSavedAtRef = useRef<number>(0);
+  const lastValidVodPosRef = useRef<{ pos: number; dur: number }>({ pos: 0, dur: 0 });
   const cinemaProgressCallbackRef = useRef(onCinemaProgressUpdate);
   cinemaProgressCallbackRef.current = onCinemaProgressUpdate;
 
@@ -1015,18 +1016,22 @@ export function PlayerSection({
     const video = videoRef.current;
     if (!video) return;
 
-    const resumeKey = `${activeSource.id}:${activeVariantIndex}:${reloadNonce}:${initialResumePositionSec}`;
+    lastValidVodPosRef.current = { pos: 0, dur: 0 };
+    const sourceIdSnap = activeSource.id;
+    const variantIdxSnap = activeVariantIndex;
+    const resumeKey = `${sourceIdSnap}:${reloadNonce}:${initialResumePositionSec}`;
 
     const tryApplyResumeSeek = () => {
       if (initialResumePositionSec <= 5) return;
       if (appliedResumeKeyRef.current === resumeKey) return;
       const dur = video.duration;
-      if (!Number.isFinite(dur) || dur < 45 || dur > 86400) return;
+      if (!Number.isFinite(dur) || dur < 30 || dur > 86400 * 2) return;
 
-      const safeTarget = Math.min(initialResumePositionSec, Math.max(0, dur - 12));
+      const safeTarget = Math.min(initialResumePositionSec, Math.max(0, dur - 10));
       if (safeTarget > 5) {
         try {
           video.currentTime = safeTarget;
+          lastValidVodPosRef.current = { pos: safeTarget, dur };
           appliedResumeKeyRef.current = resumeKey;
           showActionNotice(`▶ Kaldigin yerden devam ediliyor (${formatDurationClock(safeTarget)})`);
         } catch {
@@ -1035,30 +1040,48 @@ export function PlayerSection({
       }
     };
 
-    const emitProgress = (force: boolean) => {
-      const now = Date.now();
-      if (!force && now - lastProgressSavedAtRef.current < 5000) return;
+    const snapshotLivePos = () => {
       const dur = video.duration;
       const pos = video.currentTime;
-      if (!Number.isFinite(dur) || !Number.isFinite(pos) || dur < 45 || dur > 86400) {
+      if (Number.isFinite(dur) && Number.isFinite(pos) && dur >= 30 && dur <= 86400 * 2 && pos > 1) {
+        lastValidVodPosRef.current = { pos, dur };
+      }
+    };
+
+    const emitProgress = (force: boolean) => {
+      const now = Date.now();
+      if (!force && now - lastProgressSavedAtRef.current < 4000) return;
+
+      snapshotLivePos();
+      let dur = video.duration;
+      let pos = video.currentTime;
+      // Oynaticidan cikilirken <video> sifirlandiysa (NaN / 0) hafizadaki son gecerli saniyeyi kaydet!
+      if (!Number.isFinite(dur) || !Number.isFinite(pos) || dur < 30 || pos <= 1) {
+        dur = lastValidVodPosRef.current.dur;
+        pos = lastValidVodPosRef.current.pos;
+      }
+      if (!Number.isFinite(dur) || !Number.isFinite(pos) || dur < 30 || dur > 86400 * 2 || pos <= 1) {
         return;
       }
       lastProgressSavedAtRef.current = now;
       cinemaProgressCallbackRef.current?.({
-        sourceId: activeSource.id,
-        variantIndex: activeVariantIndex,
+        sourceId: sourceIdSnap,
+        variantIndex: variantIdxSnap,
         positionSec: pos,
         durationSec: dur,
       });
     };
 
     const onTimeUpdate = () => emitProgress(false);
-    const onPause = () => emitProgress(true);
+    const onPauseOrSeeked = () => emitProgress(true);
 
     video.addEventListener('loadedmetadata', tryApplyResumeSeek);
     video.addEventListener('canplay', tryApplyResumeSeek);
     video.addEventListener('timeupdate', onTimeUpdate);
-    video.addEventListener('pause', onPause);
+    video.addEventListener('seeked', onPauseOrSeeked);
+    video.addEventListener('pause', onPauseOrSeeked);
+    window.addEventListener('pagehide', onPauseOrSeeked);
+    window.addEventListener('beforeunload', onPauseOrSeeked);
 
     if (video.readyState >= 1) {
       tryApplyResumeSeek();
@@ -1069,7 +1092,10 @@ export function PlayerSection({
       video.removeEventListener('loadedmetadata', tryApplyResumeSeek);
       video.removeEventListener('canplay', tryApplyResumeSeek);
       video.removeEventListener('timeupdate', onTimeUpdate);
-      video.removeEventListener('pause', onPause);
+      video.removeEventListener('seeked', onPauseOrSeeked);
+      video.removeEventListener('pause', onPauseOrSeeked);
+      window.removeEventListener('pagehide', onPauseOrSeeked);
+      window.removeEventListener('beforeunload', onPauseOrSeeked);
     };
   }, [
     activeSource,

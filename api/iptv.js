@@ -2898,10 +2898,16 @@ export default async function handler(req, res) {
     const offsetRaw = Number.parseInt(firstParam(req.query?.offset) || '0', 10);
     const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? offsetRaw : 0;
     const defaultLimit =
-      categoryId && categoryId !== 'all' ? (kind === 'live' ? 800 : 2000) : 500;
+      categoryId && categoryId !== 'all'
+        ? kind === 'live'
+          ? 1200
+          : 7500
+        : kind === 'live'
+        ? 800
+        : 2500;
     const limitRaw = Number.parseInt(firstParam(req.query?.limit) || String(defaultLimit), 10);
     const limit =
-      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(2500, limitRaw) : defaultLimit;
+      Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(10000, limitRaw) : defaultLimit;
 
     const apiAction =
       kind === 'series'

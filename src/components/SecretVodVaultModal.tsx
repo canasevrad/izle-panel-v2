@@ -7,7 +7,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
+import { formatDurationClock, getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import {
   detectClientOsPlatform,
   launchStreamInExternalPlayer,
@@ -18,8 +18,10 @@ import {
   type IptvServerEntry,
 } from '../utils/iptvHelpers';
 import {
+  buildSecretVodProgressKey,
   fetchSecretNightDiscoverFeed,
   fetchSecretVodFullDescription,
+  loadSecretVodProgressMap,
   findPlayableIptvStreamsForSecretMovie,
   getSavedCustomTmdbApiKey,
   getSecretAutoLockOnTabBlur,
@@ -54,6 +56,7 @@ type SecretVodVaultModalProps = {
     title: string;
     urls: string[];
     poster?: string;
+    progressKey?: string;
   }) => void;
   onCastSecretStreamToTv: (params: {
     urls: string[];
@@ -140,9 +143,13 @@ export function SecretVodVaultModal({
     SecretServerVodCandidate[]
   >(() => secretVodRuntimeCache.matchedDiscoverStreams);
 
-  // Izole Gizli Kaydedilenler
+  // Izole Gizli Kaydedilenler & Izleme Ilerlemesi
   const [savedEntries, setSavedEntries] = useState<SecretSavedVodEntry[]>(() =>
     loadSecretSavedVods(),
+  );
+  const secretProgressMap = useMemo(
+    () => (isOpen && isUnlocked ? loadSecretVodProgressMap() : {}),
+    [isOpen, isUnlocked],
   );
 
   // Runtime cache senkron yardimcilari (oynaticiya gidip donuldugunde hicbir sey sifirlanmasin!)
@@ -535,6 +542,7 @@ export function SecretVodVaultModal({
       title: params.title,
       urls,
       poster: params.poster,
+      progressKey: buildSecretVodProgressKey(params.title),
     });
   };
 
@@ -1014,7 +1022,15 @@ export function SecretVodVaultModal({
                           }
                           className="rounded-xl bg-emerald-400 px-4 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-emerald-300"
                         >
-                          ▶ Panelde Hemen Izle
+                          {(() => {
+                            const pk = buildSecretVodProgressKey(
+                              spotlightMeta?.title || spotlightCandidate.name,
+                            );
+                            const pr = secretProgressMap[pk];
+                            return pr && pr.pos > 10
+                              ? `▶ Devam Et (${formatDurationClock(pr.pos)})`
+                              : '▶ Panelde Hemen Izle';
+                          })()}
                         </button>
 
                         {clientOs !== 'tv' && (

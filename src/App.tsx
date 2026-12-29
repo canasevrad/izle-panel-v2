@@ -94,15 +94,21 @@ import {
   isEphemeralSourceId,
 } from './utils/instantLinkHelpers';
 import {
+  buildIptvVodProgressKey,
   discoverCrossServerVodBackups,
   iptvRuntimeCache,
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
+  loadIptvVodProgressMap,
   pullAndStageExtensionIptvQueue,
   stageManualIptvPasteForHub,
-  loadSavedIptvServers,
+  updateIptvVodProgressSeconds,
 } from './utils/iptvHelpers';
-import { exportNightMemoryForCloudVault } from './utils/secretVodHelpers';
+import {
+  exportNightMemoryForCloudVault,
+  loadSecretVodProgressMap,
+  saveSecretVodProgressSeconds,
+} from './utils/secretVodHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
   areCinemaMetaListsEqual,
@@ -213,6 +219,9 @@ function AppWorkspace() {
   const iptvZapOsdTimerRef = useRef<number | null>(null);
   const [activeCinemaItemKey, setActiveCinemaItemKey] = useState('');
   const [cinemaResumeSec, setCinemaResumeSec] = useState(0);
+  const [iptvVodResumeSec, setIptvVodResumeSec] = useState<number>(0);
+  const activeIptvVodProgressKeyRef = useRef<string>('');
+  const activeIptvVodTitleRef = useRef<string>('');
   const [cinemaWatchlist, setCinemaWatchlist] = useState<CinemaWatchlistEntry[]>([]);
   const [cinemaProgressMap, setCinemaProgressMap] = useState<Record<string, CinemaWatchProgress>>(
     {},
@@ -1380,11 +1389,32 @@ function AppWorkspace() {
         },
       };
 
+      if (target.isVod) {
+        const pKey =
+          target.progressKey ||
+          buildIptvVodProgressKey({
+            rawTitle: target.vodCrossServerSearch?.rawTitle || target.title,
+            year: target.vodCrossServerSearch?.year,
+            tmdbId: target.vodCrossServerSearch?.tmdbId,
+          });
+        activeIptvVodProgressKeyRef.current = pKey;
+        activeIptvVodTitleRef.current = target.title;
+        const savedEntry = pKey.startsWith('secret_vod::')
+          ? loadSecretVodProgressMap()[pKey]
+          : loadIptvVodProgressMap()[pKey];
+        setIptvVodResumeSec(savedEntry && savedEntry.pos > 5 ? savedEntry.pos : 0);
+      } else {
+        activeIptvVodProgressKeyRef.current = '';
+        activeIptvVodTitleRef.current = '';
+        setIptvVodResumeSec(0);
+      }
+
       setLastIptvLaunch({
         title: target.title,
         urls: target.urls,
         variantLabels: target.variantLabels,
         favoriteKey: target.favoriteKey,
+        progressKey: target.progressKey,
         isVod: target.isVod,
         poster: target.poster,
         vodCrossServerSearch: target.vodCrossServerSearch,
@@ -2407,6 +2437,26 @@ function AppWorkspace() {
         prevIptvSiblingIdxRef.current = -1;
       }
 
+      if (request.isVod) {
+        const pKey =
+          request.progressKey ||
+          buildIptvVodProgressKey({
+            rawTitle: request.vodCrossServerSearch?.rawTitle || request.title,
+            year: request.vodCrossServerSearch?.year,
+            tmdbId: request.vodCrossServerSearch?.tmdbId,
+          });
+        activeIptvVodProgressKeyRef.current = pKey;
+        activeIptvVodTitleRef.current = request.title;
+        const savedEntry = pKey.startsWith('secret_vod::')
+          ? loadSecretVodProgressMap()[pKey]
+          : loadIptvVodProgressMap()[pKey];
+        setIptvVodResumeSec(savedEntry && savedEntry.pos > 5 ? savedEntry.pos : 0);
+      } else {
+        activeIptvVodProgressKeyRef.current = '';
+        activeIptvVodTitleRef.current = '';
+        setIptvVodResumeSec(0);
+      }
+
       setLastIptvLaunch(request);
       const virtualId = `${IPTV_VIRTUAL_SOURCE_PREFIX}${Date.now()}`;
       const computedLabels =
@@ -2678,11 +2728,13 @@ function AppWorkspace() {
             setLocalIptvVaultUpdatedAt(nowTs);
             if (storageMode === 'cloud') {
               const nightMem = exportNightMemoryForCloudVault();
+              const curVodProg = loadIptvVodProgressMap();
               const vaultJson = serializeIptvCloudVault({
                 servers: savedPool,
                 hunterSources: loadIptvHunterSources(),
                 favorites: nextFavList,
                 ...(nightMem.length > 0 ? { nightMemory: nightMem } : {}),
+                ...(Object.keys(curVodProg).length > 0 ? { vodProgress: curVodProg } : {}),
                 updatedAt: nowTs,
               });
               void handlePersistIptvCloudVault(vaultJson);
@@ -3276,6 +3328,22 @@ function AppWorkspace() {
       positionSec: number;
       durationSec: number;
     }) => {
+      if (isIptvVirtualSourceId(report.sourceId)) {
+        const iptvProgKey = activeIptvVodProgressKeyRef.current;
+        if (!iptvProgKey) return;
+        if (iptvProgKey.startsWith('secret_vod::')) {
+          saveSecretVodProgressSeconds(iptvProgKey, report.positionSec, report.durationSec);
+        } else {
+          updateIptvVodProgressSeconds(
+            iptvProgKey,
+            report.positionSec,
+            report.durationSec,
+            activeIptvVodTitleRef.current,
+          );
+        }
+        return;
+      }
+
       if (!activeCinemaItemKey) return;
       const updated = updateCinemaPlaybackSeconds(
         favoriteScope,
@@ -4130,7 +4198,9 @@ function AppWorkspace() {
           }
           onReturnToCinemaCatalog={handleOpenCinemaShowcase}
           onReturnToIptvCatalog={handleOpenIptvHub}
-          initialResumePositionSec={isCinemaTheaterActive ? cinemaResumeSec : 0}
+          initialResumePositionSec={
+            isCinemaTheaterActive ? cinemaResumeSec : isIptvTheaterActive ? iptvVodResumeSec : 0
+          }
           onCinemaProgressUpdate={handleCinemaProgressUpdate}
           activeSource={activeSource}
           activeVariantIndex={safeActiveVariantIndex}

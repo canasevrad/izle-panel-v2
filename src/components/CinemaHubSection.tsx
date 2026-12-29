@@ -214,6 +214,7 @@ export function CinemaHubSection({
         year: src.cinemaMeta?.year,
         kind: mType,
         tmdbId: src.cinemaMeta?.tmdbId,
+        poster: src.cinemaMeta?.poster,
         plot: src.cinemaMeta?.overview,
       });
     }

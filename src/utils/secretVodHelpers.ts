@@ -17,7 +17,8 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v2';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v3';
+const SECRET_NIGHT_PROGRESS_KEY = 'stream-hub-night-filter-prog-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
 const DEFAULT_FALLBACK_TMDB_API_KEY = '1686a512f225cfc665c2ffbb6009dec8';
@@ -76,6 +77,7 @@ export type VodNightBatchCandidate = {
   year?: string;
   kind: 'vod' | 'series';
   tmdbId?: string;
+  poster?: string;
   group?: string;
   plot?: string;
 };
@@ -567,7 +569,7 @@ function persistNightMemoryToLocalStorage(): void {
         if (posA !== posB) return posB - posA;
         return b.updatedAt - a.updatedAt;
       })
-      .slice(0, 20000);
+      .slice(0, 30000);
 
     const jsonText = JSON.stringify(allRecords);
     const bytes = new TextEncoder().encode(jsonText);
@@ -707,7 +709,7 @@ export function exportNightMemoryForCloudVault(): CompactCloudNightBadgeEntry[] 
       (r): r is StoredVodNightMemoryRecord & { tier: NeIzlesemNightTier } => r.tier !== 'clean',
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 2500);
+    .slice(0, 3500);
 
   return positive.map((r) => ({
     k: r.kind === 'series' ? 's' : 'v',
@@ -818,7 +820,7 @@ export async function fetchVodNightBadgesBatchClient(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         tmdbKey: customTmdb,
-        items: candidates.slice(0, 32),
+        items: candidates.slice(0, 48),
       }),
     });
     const data = (await res.json()) as {
@@ -1269,4 +1271,72 @@ export async function findPlayableIptvStreamsForSecretMovie(
   );
 
   return matches.slice(0, 12);
+}
+
+// Izole Gizli Gece Modu VOD Izleme Ilerlemesi (Normal VOD gecmisine sizmadan kaldigi yerden devam ettirir!)
+export type SecretVodProgressEntry = {
+  pos: number;
+  dur: number;
+  ts: number;
+};
+
+export function buildSecretVodProgressKey(rawTitle: string): string {
+  const ext = extractVodTitleAliasesAndYear(rawTitle);
+  const norm = ext.normAliases[0] || foldVodTitleAscii(rawTitle).replace(/[^a-z0-9]+/g, '');
+  return `secret_vod::${norm.slice(0, 64)}:${ext.year}`;
+}
+
+export function loadSecretVodProgressMap(): Record<string, SecretVodProgressEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const encoded = localStorage.getItem(SECRET_NIGHT_PROGRESS_KEY);
+    if (!encoded) return {};
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    return parsed && typeof parsed === 'object'
+      ? (parsed as Record<string, SecretVodProgressEntry>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveSecretVodProgressSeconds(
+  progressKey: string,
+  positionSec: number,
+  durationSec: number,
+): void {
+  if (typeof window === 'undefined' || !progressKey.startsWith('secret_vod::')) return;
+  if (!Number.isFinite(positionSec) || !Number.isFinite(durationSec) || durationSec < 30) return;
+
+  try {
+    const cur = loadSecretVodProgressMap();
+    const ratio = positionSec / durationSec;
+    if (ratio >= 0.95) {
+      delete cur[progressKey];
+    } else if (positionSec >= 8) {
+      cur[progressKey] = {
+        pos: Math.floor(positionSec),
+        dur: Math.floor(durationSec),
+        ts: Date.now(),
+      };
+    }
+
+    const trimmedEntries = Object.entries(cur)
+      .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+      .slice(0, 400);
+    const jsonText = JSON.stringify(Object.fromEntries(trimmedEntries));
+    const bytes = new TextEncoder().encode(jsonText);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    localStorage.setItem(SECRET_NIGHT_PROGRESS_KEY, btoa(binary));
+  } catch {
+    // Ignore storage errors
+  }
 }

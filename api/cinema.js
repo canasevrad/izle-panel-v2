@@ -723,64 +723,129 @@ function cleanVodRawTitleForLookup(rawTitle) {
 const nightBadgeEvalCache = new Map();
 const NIGHT_BADGE_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
+// %100 Yetiskin / Erotik Odakli Platformlar ve Yapim Studyolari (TMDB production_companies / networks)
+// Not: Vivamax (VMX), Pelikula Indiopendent, AQ Prime vb. yapimlarda TMDB ozeti masum ("hafizasini kaybeden kiz")
+// ve keywords bos olsa bile icerik dogrudan +18 erotik sinemadir!
+const DEDICATED_EROTIC_STUDIOS_RE =
+  /\b(Vivamax|VMX|Pelikula\s*Indiopendent|AQ\s*Prime|TBON|3:16\s*Media\s*Network|LDG\s*Productions|Marc\s*Dorcel|Dorcel|Playboy|Penthouse|Wicked\s*Pictures|Vivid\s*Entertainment|Erika\s*Lust|Private\s*Media|Vixen|Tushy|Blacked|Deeper|Brazzers|Digital\s*Playground|Naughty\s*America|Reality\s*Kings|Okura\s*Pictures|Kokuei|SOD\s*Create|Soft\s*On\s*Demand|Prestige\s*Japan|Moodyz|IdeaPocket|S1\s*No\.?\s*1|Alice\s*Japan|MRG\s*Entertainment|Mainline\s*Releasing|Torchlight\s*Pictures|Blue\s*Underground|Cult\s*Epics|Younger\s*Film|Piki\s*Pictures|Breeze\s*Pictures)\b/i;
+
+// Filipinler (tl) modern Viva Films / Aliud yapimlari (2021+ Vivamax orijinalleri bazen sadece Viva Films yazar)
+const VIVA_GROUP_COMPANY_RE = /\b(Viva\s*Films|Viva\s*Communications|Aliud\s*Entertainment)\b/i;
+
 const CULT_EROTIC_AUTEURS_RE =
-  /\b(Tinto\s*Brass|Zalman\s*King|Just\s*Jaeckin|Radley\s*Metzger|Russ\s*Meyer|Joe\s*D'Amato|Jesus\s*Franco|Jesús\s*Franco|Jean\s*Rollin|Walerian\s*Borowczyk|Catherine\s*Breillat|Gaspar\s*Noe|Gaspar\s*Noé|Abdellatif\s*Kechiche|Adrian\s*Lyne|Barbet\s*Schroeder|Bigas\s*Luna|Julio\s*Medem|Dae-woo\s*Kim|Park\s*Chan-wook|Lars\s*von\s*Trier)\b/i;
+  /\b(Tinto\s*Brass|Zalman\s*King|Just\s*Jaeckin|Radley\s*Metzger|Russ\s*Meyer|Joe\s*D'Amato|Jesus\s*Franco|Jesús\s*Franco|Jean\s*Rollin|Walerian\s*Borowczyk|Catherine\s*Breillat|Gaspar\s*Noe|Gaspar\s*Noé|Abdellatif\s*Kechiche|Adrian\s*Lyne|Barbet\s*Schroeder|Bigas\s*Luna|Julio\s*Medem|Dae-woo\s*Kim|Roman\s*Perez|Roman\s*S\.?\s*Perez|Bobby\s*Bonifacio|Sigrid\s*Polon|GB\s*Sampedro|Rodante\s*Pajemna|Christopher\s*Novabos|Albert\s*Langitan|Jose\s*Abdel\s*Langitan|Freidric\s*Macapagal|Easy\s*Ferrer|Topel\s*Lee|Mac\s*Alejandre|Lawrence\s*Fajardo|Yam\s*Laranas|Jeffrey\s*Hidalgo|Perry\s*Escano|Perry\s*Escaño)\b/i;
+
+// TMDB'de yapim sirketi bos birakilmis Vivamax / VMX filmlerini basrol kadrosundan yakalayan imza oyuncular:
+const VIVAMAX_SIGNATURE_CAST_RE =
+  /\b(AJ\s*Raval|Angeli\s*Khang|Christine\s*Bermas|Azi\s*Acosta|Robb\s*Guinto|Ayanna\s*Misola|Rica\s*Gonzales|Sahara\s*Bernales|Shiena\s*Yu|Denise\s*Esteban|Aiko\s*Garcia|Yen\s*Durano|Apple\s*Dy|Micaella\s*Raz|Sunshine\s*Guimary|Cindy\s*Miranda|Cara\s*Gonzales|Salome\s*Salvi|Vern\s*Kaye|Jenn\s*Rosa|Alessandra\s*Cruz|Dyessa\s*Garcia|Christy\s*Imperial|Skye\s*Gonzaga|Mariane\s*Saint|Aliyah\s*Raymundo|Chloe\s*Jenna|Franki\s*Russell|Ava\s*Mendez|Ataska|Heart\s*Ryan|Zsara\s*Tiblani|Candy\s*Veloso|Quinn\s*Carrillo|Jela\s*Cuenca|ela\s*Cuenca|Cloe\s*Barreto|Stephanie\s*Raz|cess\s*Garcia|Armina\s*Alegre|Ali\s*Asistio)\b/i;
 
 const HEAVY_EROTIC_KW_RE =
-  /\b(eroticism|erotic|erotica|erotic\s*thriller|erotic\s*drama|erotic\s*movie|erotic\s*romance|pink\s*film|roman\s*porno|softcore|hardcore|pornography|porn|porno|pornstar|porn\s*actor|porn\s*actress|adult\s*film|sex\s*film|bdsm|sadomasochism|masochism|sadism|dominatrix|dominant\s*submissive|bondage|fetish|fetishism|foot\s*fetish|sex\s*addiction|sex\s*addict|nymphomania|nymphomaniac|orgy|swinger|swingers|wife\s*swapping|cuckold|sexploitation|explicit\s*sex|graphic\s*sex|unsimulated\s*sex|sexual\s*obsession|sex\s*club|sex\s*party|sex\s*game|sex\s*toy|sex\s*slave|red\s*light\s*district|kama\s*sutra|tantra)\b/i;
+  /\b(eroticism|erotic|erotica|erotic\s*thriller|erotic\s*drama|erotic\s*movie|erotic\s*romance|pink\s*film|roman\s*porno|vivamax|softcore|hardcore|pornography|porn|porno|pornstar|porn\s*actor|porn\s*actress|adult\s*film|sex\s*film|bdsm|sadomasochism|masochism|sadism|dominatrix|dominant\s*submissive|bondage|fetish|fetishism|foot\s*fetish|sex\s*addiction|sex\s*addict|nymphomania|nymphomaniac|orgy|swinger|swingers|wife\s*swapping|cuckold|sexploitation|explicit\s*sex|graphic\s*sex|unsimulated\s*sex|sexual\s*obsession|sex\s*club|sex\s*party|sex\s*game|sex\s*toy|sex\s*slave|red\s*light\s*district|kama\s*sutra|tantra)\b/i;
 
 const EXPLICIT_SCENE_KW_RE =
-  /\b(nudity|female\s*nudity|male\s*nudity|full\s*frontal\s*nudity|frontal\s*nudity|bare\s*breasts|topless|naked|sex\s*scene|sex|lovemaking|making\s*love|casual\s*sex|one\s*night\s*stand|threesome|menage\s*a\s*trois|ménage\s*à\s*trois|foursome|group\s*sex|sexual\s*awakening|sexual\s*desire|sexual\s*fantasy|sexual\s*attraction|sexual\s*relationship|sexuality|hypersexuality|lust|carnal|prostitute|prostitution|call\s*girl|hooker|escort|courtesan|concubine|brothel|whorehouse|gigolo|male\s*prostitute|stripper|strip\s*club|striptease|lap\s*dance|exotic\s*dancer|voyeur|voyeurism|peeping\s*tom|exhibitionism|adultery|infidelity|unfaithful|cheating\s*wife|cheating\s*husband|extramarital\s*affair|extra-marital\s*affair|illicit\s*affair|incest|taboo\s*sex|polyamory|open\s*marriage|open\s*relationship|friends\s*with\s*benefits|sugar\s*daddy|sugar\s*baby|mistress|seductress|cougar|older\s*woman\s*younger\s*man|older\s*man\s*younger\s*woman|forbidden\s*sex|virginity|losing\s*virginity|masturbation|orgasm|aphrodisiac)\b/i;
+  /\b(nudity|female\s*nudity|male\s*nudity|full\s*frontal\s*nudity|frontal\s*nudity|bare\s*breasts|topless|naked|sex\s*scene|sex|lovemaking|making\s*love|casual\s*sex|one\s*night\s*stand|threesome|menage\s*a\s*trois|ménage\s*à\s*trois|foursome|group\s*sex|sexual\s*awakening|sexual\s*desire|sexual\s*fantasy|sexual\s*attraction|sexual\s*relationship|sexuality|hypersexuality|lust|carnal|prostitute|prostitution|call\s*girl|hooker|escort|courtesan|concubine|brothel|whorehouse|gigolo|male\s*prostitute|stripper|strip\s*club|striptease|lap\s*dance|exotic\s*dancer|voyeur|voyeurism|peeping\s*tom|exhibitionism|adultery|infidelity|unfaithful|cheating\s*wife|cheating\s*husband|extramarital\s*affair|extra-marital\s*affair|illicit\s*affair|incest|taboo\s*sex|polyamory|open\s*marriage|open\s*relationship|friends\s*with\s*benefits|sugar\s*daddy|sugar\s*baby|mistress|seductress|cougar|older\s*woman\s*younger\s*man|older\s*man\s*younger\s*woman|forbidden\s*sex|virginity|losing\s*virginity|masturbation|orgasm|aphrodisiac|camgirl|cam\s*girl|onlyfans)\b/i;
 
 const SEDUCTIVE_KW_RE =
   /\b(seduction|seduce|seducer|sensuality|sensual|passion|passionate|temptation|forbidden\s*love|forbidden\s*desire|affair|love\s*affair|secret\s*affair|romantic\s*affair|love\s*triangle|femme\s*fatale|intimacy|intimate|sexual\s*tension|sexual\s*chemistry|provocative|desire|object\s*of\s*desire|honeymoon|lingerie|cabaret|burlesque|geisha|harem|casanova|don\s*juan|womanizer|playboy)\b/i;
 
 const HEAVY_PLOT_RE =
-  /\b(erotik|erotizm|nimfoman|bdsm|sadomazo|fetiş|fetis|cinsel\s*saplant|seks\s*bağımlı|seks\s*kulüb|seks\s*oyun|grup\s*seks|pornograf|porno\s*yıldız|erotic|eroticism|erotica|nymphomaniac|sadomasoch|dominatrix|bondage|swinger|orgy|sex\s*club|sex\s*addict|sex\s*game|sex\s*slave|unsimulated|softcore|carnal\s*obsession)\b/i;
+  /\b(erotik|erotizm|nimfoman|bdsm|sadomazo|fetiş|fetis|cinsel\s*saplant|seks\s*bağımlı|seks\s*çılgın|seks\s*kulüb|seks\s*oyun|grup\s*seks|pornograf|porno\s*yıldız|vivamax|erotic|eroticism|erotica|nymphomaniac|nympho|sex[\s-]*crazed|sex[\s-]*obsessed|sadomasoch|dominatrix|bondage|swinger|wife[\s-]*swapping|cuckold|orgy|sex\s*club|sex\s*addict|sex\s*game|sex\s*slave|sex\s*video|sex\s*tape|unsimulated|softcore|carnal\s*obsession)\b/i;
 
 const EXPLICIT_PLOT_RE =
-  /\b(çıplak|ciplak|seviş|sevisme|cinsel\s*ilişki|cinsel\s*iliski|cinsel\s*arzu|cinsel\s*fantezi|cinsel\s*uyanış|cinsellik|seks\s*sahne|ateşli\s*gece|tek\s*gecelik|yasak\s*ilişki|yasak\s*aşk|evlilik\s*dışı|sadakatsizlik|ihanet\s*ve\s*tutku|metres|fahişe|eskort|telekız|genelev|randevuevi|striptiz|striptizci|jigolo|röntgenci|şehvet|sehvet|tensel\s*arzu|tensel\s*haz|bedensel\s*haz|nudity|naked|topless|sex\s*scene|sexual\s*desire|sexual\s*awakening|sexual\s*fantasy|sexual\s*affair|sexual\s*obsession|sexual\s*encounter|explicit\s*passion|prostitut|call\s*girl|courtesan|escort|brothel|stripper|striptease|gigolo|adultery|infidelity|extramarital|illicit\s*affair|forbidden\s*affair|threesome|menage\s*a\s*trois|voyeur|lustful|carnal\s*desire|one-night\s*stand|one\s*night\s*stand)\b/i;
+  /\b(çıplak|ciplak|seviş|sevisme|cinsel\s*ilişki|cinsel\s*iliski|cinsel\s*arzu|cinsel\s*istek|cinsel\s*fantezi|cinsel\s*uyanış|cinsel\s*çekim|cinsellik|seks\s*sahne|seks\s*yap|ateşli\s*gece|tek\s*gecelik|yasak\s*ilişki|yasak\s*aşk|evlilik\s*dışı|sadakatsizlik|aldatma|ihanet\s*ve\s*tutku|metres|fahişe|eskort|telekız|genelev|randevuevi|striptiz|striptizci|jigolo|röntgenci|şehvet|sehvet|tensel\s*arzu|tensel\s*haz|bedensel\s*haz|mahrem\s*ilişki|bekaret|nudity|naked|topless|sex\s*scene|have\s*sex|having\s*sex|sexual\s*desire|sexual\s*awakening|sexual\s*fantasy|sexual\s*affair|sexual\s*obsession|sexual\s*encounter|sexual\s*attraction|sexually\s*attracted|intimate\s*relations|carnal|lust|lustful|temptations?\s*of\s*the\s*flesh|explicit\s*passion|prostitut|call\s*girl|courtesan|escort|brothel|stripper|striptease|gigolo|masseuse|massage\s*parlor|cam\s*girl|camgirl|onlyfans|sugar\s*daddy|sugar\s*baby|adultery|adulterous|infidelity|extramarital|illicit\s*affair|forbidden\s*affair|threesome|menage\s*a\s*trois|voyeur|voyeuristic|one-night\s*stand|one\s*night\s*stand)\b/i;
 
 const SEDUCTIVE_PLOT_RE =
-  /\b(baştan\s*çıkar|bastan\s*cikar|cazibe|tutkulu\s*bir\s*ilişki|tutkulu\s*bir\s*aşk|tutku\s*ve\s*arzu|ihtiras|yasak\s*arzu|yasak\s*tutku|ateşli\s*bir|gizli\s*ilişki|gizli\s*aşk|kaçamak|kacamak|seduce|seduction|seductive|sensual|sensuality|steamy|provocative|forbidden\s*passion|forbidden\s*desire|forbidden\s*romance|passionate\s*affair|love\s*affair|secret\s*lover|sexual\s*tension|temptation|intimate\s*relationship|desire\s*and\s*passion)\b/i;
+  /\b(baştan\s*çıkar|bastan\s*cikar|cazibe|tutkulu\s*bir\s*ilişki|tutkulu\s*bir\s*aşk|tutku\s*ve\s*arzu|ihtiras|yasak\s*arzu|yasak\s*tutku|ateşli\s*bir|gizli\s*ilişki|gizli\s*aşk|kaçamak|kacamak|arzular|seduce|seduced|seduces|seducing|seduction|seductive|sensual|sensuality|steamy|sultry|provocative|alluring|forbidden\s*passion|forbidden\s*desire|forbidden\s*romance|passionate\s*affair|love\s*affair|secret\s*lover|sexual\s*tension|temptation|intimate\s*relationship|desire\s*and\s*passion|between\s*lust\s*and\s*love)\b/i;
+
+const VIOLENCE_CRIME_EXCLUSION_RE =
+  /\b(serial\s*killer|murder|homicide|cartel|mafia|gangster|terrorist|zombie|vampire|holocaust|genocide|battlefield|military|soldier|superhero|cinayet|seri\s*katil|mafya|kartel|terör|zombi|savaş\s*cephesi)\b/i;
 
 const EXPLICIT_FOLDER_OR_TITLE_RE =
-  /\b(adult|adults|xxx|18\+|\+18|erotik|erotic|erotica|nsfw|porn|porno|onlyfans|playboy|penthouse|brazzers|dorcel|private|vixen|tushy|blacked|wicked|vivid|bangbros|emmanuelle|kama\s*sutra|caligula|nymphomaniac)\b/i;
+  /\b(adult|adults|xxx|18\+|\+18|erotik|erotic|erotica|nsfw|porn|porno|vivamax|onlyfans|playboy|penthouse|brazzers|dorcel|private|vixen|tushy|blacked|wicked|vivid|bangbros|emmanuelle|kama\s*sutra|caligula|nymphomaniac)\b/i;
+
+function extractPosterFilenameHint(rawPosterUrl) {
+  const s = String(rawPosterUrl || '').trim();
+  if (!s) return '';
+  const clean = s.split('?')[0];
+  const m = clean.match(/\/([A-Za-z0-9_-]{8,}\.(?:jpg|jpeg|png|webp))$/i);
+  return m ? m[1].toLowerCase() : '';
+}
 
 function extractNormalizedCertFromTmdb(detail, isSeries) {
   let certTier = '';
   let ageRating = '';
+  let hasStrict18Cert = false;
 
   if (detail?.adult) {
-    return { certTier: 'nc17', ageRating: '+18' };
+    return { certTier: 'nc17', ageRating: '+18', hasStrict18Cert: true };
   }
 
   const applyCertCode = (country, rawCode) => {
-    const code = String(rawCode || '').trim().toUpperCase();
+    const rawTrimmed = String(rawCode || '').trim();
+    const code = rawTrimmed.toUpperCase();
     if (!code) return;
-    if (code === 'NC-17' || code === 'X' || code === 'XXX' || code === 'R18') {
+
+    // Korece Hangul +19 / Kisitli sertifikalar (TMDB KR kayitlarinda cok yaygindir!)
+    if (
+      rawTrimmed.includes('청소년') ||
+      rawTrimmed.includes('제한상영') ||
+      rawTrimmed.includes('18세') ||
+      rawTrimmed.includes('19세')
+    ) {
+      hasStrict18Cert = true;
+      if (certTier !== 'nc17') {
+        certTier = '18';
+        ageRating = '19+ (+18)';
+      }
+      return;
+    }
+
+    if (
+      code === 'NC-17' ||
+      code === 'X' ||
+      code === 'XXX' ||
+      code === 'X18+' ||
+      code === 'R18'
+    ) {
+      hasStrict18Cert = true;
       certTier = 'nc17';
       ageRating = 'NC-17 (+18)';
       return;
     }
+
+    // Filipinler R-18 ve Japonya/Avustralya R18+ dogrudan kati +18 sinifidir!
+    if (code === 'R-18' || code === 'R18+') {
+      hasStrict18Cert = true;
+      certTier = 'nc17';
+      ageRating = 'R-18 (+18)';
+      return;
+    }
+
     if (
       code === 'TV-MA' ||
       code === '18' ||
       code === '18+' ||
       code === '+18' ||
-      code === 'R18+' ||
-      code === 'R-18' ||
       code === 'FSK 18' ||
       code === 'VM18' ||
+      code === 'V.M. 18' ||
       code === 'INTERDIT AUX MOINS DE 18 ANS' ||
-      code === '19'
+      code === '19' ||
+      code === '19+' ||
+      code === 'M18' ||
+      code === 'CAT III' ||
+      code === 'III'
     ) {
+      if (code !== 'TV-MA') {
+        hasStrict18Cert = true;
+      }
       if (certTier !== 'nc17') {
         certTier = isSeries && code === 'TV-MA' ? 'tvma' : '18';
         ageRating = code === 'TV-MA' ? 'TV-MA (+18)' : '+18';
       }
       return;
     }
+
     if (code === 'R' && (country === 'US' || !certTier)) {
       if (!certTier || certTier === '16') {
         certTier = 'r';
@@ -788,9 +853,11 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
       }
       return;
     }
+
     if (
       code === '16' ||
       code === '16+' ||
+      code === 'R-16' ||
       code === '15' ||
       code === '15+' ||
       code === 'FSK 16' ||
@@ -805,11 +872,12 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
     }
   };
 
+  const priorityCountries = ['PH', 'KR', 'JP', 'TR', 'US', 'GB', 'FR', 'IT', 'ES', 'DE', 'AU', 'BR', 'HK', 'SG'];
+
   if (isSeries) {
     const list = Array.isArray(detail?.content_ratings?.results)
       ? detail.content_ratings.results
       : [];
-    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'IT', 'ES', 'KR', 'JP', 'AU', 'BR'];
     for (const cc of priorityCountries) {
       const hit = list.find((r) => String(r?.iso_3166_1 || '').toUpperCase() === cc);
       if (hit?.rating) applyCertCode(cc, hit.rating);
@@ -821,7 +889,6 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
     const list = Array.isArray(detail?.release_dates?.results)
       ? detail.release_dates.results
       : [];
-    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'IT', 'ES', 'KR', 'JP', 'AU', 'BR'];
     for (const cc of priorityCountries) {
       const hit = list.find((r) => String(r?.iso_3166_1 || '').toUpperCase() === cc);
       if (Array.isArray(hit?.release_dates)) {
@@ -840,26 +907,44 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
     }
   }
 
-  return { certTier, ageRating };
+  return { certTier, ageRating, hasStrict18Cert };
 }
 
 function computeNeIzlesemTierFromSignals({
   isAdultFlag,
   certTier,
   ageRating,
+  hasStrict18Cert,
   keywordNames,
   genreIds,
   plotText,
   directorText,
+  castText,
+  companyNamesText,
+  originalLanguage,
+  releaseYear,
   hasUncutHint,
   hasCinemetaEroticGenre,
 }) {
   const kwJoined = (keywordNames || []).join(' | ');
   const plot = String(plotText || '');
+  const companies = String(companyNamesText || '');
+  const origLang = String(originalLanguage || '').toLowerCase();
+  const relYearNum = Number.parseInt(String(releaseYear || '0'), 10) || 0;
+
+  const matchedEroticStudio = companies.match(DEDICATED_EROTIC_STUDIOS_RE)?.[1] || '';
   const isEroticAuteur = CULT_EROTIC_AUTEURS_RE.test(String(directorText || ''));
+  const vivamaxCastMatches = String(castText || '').match(new RegExp(VIVAMAX_SIGNATURE_CAST_RE.source, 'gi')) || [];
+  const isFilipinoVivamaxEcosystem =
+    Boolean(matchedEroticStudio) ||
+    (origLang === 'tl' &&
+      (vivamaxCastMatches.length >= 1 ||
+        isEroticAuteur ||
+        (VIVA_GROUP_COMPANY_RE.test(companies) && relYearNum >= 2021 && (hasStrict18Cert || certTier === '16' || !certTier))));
 
   const isFamilyKidsOrAnim =
     !isAdultFlag &&
+    !matchedEroticStudio &&
     Array.isArray(genreIds) &&
     (genreIds.includes(10751) || genreIds.includes(10762) || genreIds.includes(16));
   if (isFamilyKidsOrAnim) {
@@ -876,6 +961,11 @@ function computeNeIzlesemTierFromSignals({
 
   const shieldTags = [];
   if (ageRating) shieldTags.push(ageRating);
+  if (matchedEroticStudio) {
+    shieldTags.push(`${matchedEroticStudio} (+18)`);
+  } else if (isFilipinoVivamaxEcosystem) {
+    shieldTags.push('Vivamax / VMX (+18)');
+  }
   if (hasUncutHint) shieldTags.push('Sansursuz / Uncut');
   if (
     /\b(nudity|bare\s*breasts|topless|frontal|naked)\b/i.test(kwJoined) ||
@@ -887,7 +977,7 @@ function computeNeIzlesemTierFromSignals({
     /\b(sex\s*scene|explicit\s*sex|graphic\s*sex|lovemaking|casual\s*sex|one\s*night\s*stand|threesome|orgy)\b/i.test(
       kwJoined,
     ) ||
-    /\b(seviş|cinsel\s*ilişki|sex\s*scene|sexual\s*encounter|threesome|one-night\s*stand)\b/i.test(
+    /\b(seviş|cinsel\s*ilişki|have\s*sex|having\s*sex|sex\s*scene|sexual\s*encounter|intimate\s*relations|threesome|one-night\s*stand)\b/i.test(
       plot,
     )
   ) {
@@ -903,15 +993,15 @@ function computeNeIzlesemTierFromSignals({
     /\b(affair|adultery|infidelity|unfaithful|forbidden\s*love|love\s*triangle|mistress)\b/i.test(
       kwJoined,
     ) ||
-    /\b(yasak\s*aşk|yasak\s*ilişki|sadakatsizlik|metres|adultery|infidelity|extramarital|illicit\s*affair)\b/i.test(
+    /\b(yasak\s*aşk|yasak\s*ilişki|sadakatsizlik|aldatma|metres|adultery|infidelity|extramarital|illicit\s*affair)\b/i.test(
       plot,
     )
   ) {
     shieldTags.push('Yasak Iliski');
   }
   if (
-    /\b(stripper|striptease|brothel|prostitut|escort|courtesan|gigolo)\b/i.test(kwJoined) ||
-    /\b(striptiz|eskort|fahişe|genelev|jigolo|stripper|prostitut|escort|brothel|courtesan)\b/i.test(
+    /\b(stripper|striptease|brothel|prostitut|escort|courtesan|gigolo|camgirl|onlyfans)\b/i.test(kwJoined) ||
+    /\b(striptiz|eskort|fahişe|genelev|jigolo|stripper|prostitut|escort|brothel|courtesan|masseuse|camgirl|onlyfans)\b/i.test(
       plot,
     )
   ) {
@@ -921,7 +1011,8 @@ function computeNeIzlesemTierFromSignals({
     /\b(seduction|sensual|passion|femme\s*fatale|sexual\s*tension|temptation|lust)\b/i.test(
       kwJoined,
     ) ||
-    hasSeductivePlot
+    hasSeductivePlot ||
+    /\b(lust|şehvet|sehvet)\b/i.test(plot)
   ) {
     shieldTags.push('Bastan Cikarma & Tutku');
   }
@@ -936,13 +1027,32 @@ function computeNeIzlesemTierFromSignals({
     genreIds.includes(53) ||
     genreIds.includes(9648);
   const hasRomance = Array.isArray(genreIds) && genreIds.includes(10749);
+  const hasActionHorrorCrimeWarSciFi =
+    Array.isArray(genreIds) &&
+    (genreIds.includes(28) ||
+      genreIds.includes(27) ||
+      genreIds.includes(80) ||
+      genreIds.includes(10752) ||
+      genreIds.includes(878) ||
+      genreIds.includes(99));
   const hasPureWarDoc =
     Array.isArray(genreIds) &&
     (genreIds.includes(10752) || genreIds.includes(99)) &&
     !hasRomance;
 
+  // Saf Dram veya Romantik olup siddet/suc/korku/savas icermedigi halde KATI +18 (R-18, R18+, NC-17, 청소년관람불가, VM18)
+  // yas siniri alan filmler (orn. Kore 19+ erotik dramlari, Filipinler R-18, Avrupa VM18 dramlari):
+  const isStrict18NonViolentDramaOrRomance =
+    hasStrict18Cert &&
+    hasRomanceDramaThriller &&
+    !hasActionHorrorCrimeWarSciFi &&
+    !VIOLENCE_CRIME_EXCLUSION_RE.test(`${kwJoined} ${plot}`);
+
+  // 1. Kademe 3: 🔞 Yogun Erotizm
   if (
     isAdultFlag ||
+    Boolean(matchedEroticStudio) ||
+    isFilipinoVivamaxEcosystem ||
     certTier === 'nc17' ||
     hasCinemetaEroticGenre ||
     heavyKwHits.length >= 1 ||
@@ -950,20 +1060,22 @@ function computeNeIzlesemTierFromSignals({
     (isEroticAuteur && (sceneKwHits.length >= 1 || hasExplicitPlot || hasRomanceDramaThriller)) ||
     (sceneKwHits.length >= 3 && (isMatureCert || hasUncutHint))
   ) {
-    if (!shieldTags.includes('Yogun Erotizm')) {
+    if (!shieldTags.some((t) => t.includes('Erotizm') || t.includes('Vivamax') || t.includes('(+18)'))) {
       shieldTags.splice(ageRating ? 1 : 0, 0, 'Yogun Erotizm');
     }
     return {
       tier: 'intense',
       badge: '🔞 Yogun Erotizm',
       ageRating: ageRating || '+18',
-      shieldTags: shieldTags.slice(0, 5),
+      shieldTags: Array.from(new Set(shieldTags)).slice(0, 5),
     };
   }
 
+  // 2. Kademe 2: 💋 Acik Sahne
   if (
     sceneKwHits.length >= 1 ||
     (hasExplicitPlot && !hasPureWarDoc) ||
+    isStrict18NonViolentDramaOrRomance ||
     (hasUncutHint && (hasSeductivePlot || seductiveKwHits.length >= 1 || hasRomanceDramaThriller)) ||
     (seductiveKwHits.length >= 2 && (isMatureCert || certTier === '16'))
   ) {
@@ -973,11 +1085,12 @@ function computeNeIzlesemTierFromSignals({
     return {
       tier: 'explicit_scene',
       badge: '💋 Acik Sahne',
-      ageRating: ageRating || (isMatureCert ? '+18' : '16+'),
-      shieldTags: shieldTags.slice(0, 5),
+      ageRating: ageRating || (isMatureCert || hasStrict18Cert ? '+18' : '16+'),
+      shieldTags: Array.from(new Set(shieldTags)).slice(0, 5),
     };
   }
 
+  // 3. Kademe 1: 🔥 Cazibeli
   if (
     (seductiveKwHits.length >= 1 && (Boolean(certTier) || hasRomanceDramaThriller)) ||
     (hasSeductivePlot && hasRomanceDramaThriller && !hasPureWarDoc) ||
@@ -990,46 +1103,64 @@ function computeNeIzlesemTierFromSignals({
       tier: 'seductive',
       badge: '🔥 Cazibeli',
       ageRating: ageRating || '',
-      shieldTags: shieldTags.slice(0, 5),
+      shieldTags: Array.from(new Set(shieldTags)).slice(0, 5),
     };
   }
 
   return null;
 }
 
-function pickBestTmdbSearchHit(sList, queryText, targetYear) {
+function pickBestTmdbSearchHit(sList, queryText, targetYear, posterFilenameHint) {
   if (!Array.isArray(sList) || sList.length === 0) return null;
   const qNorm = normalizeTitleKey(queryText);
 
   let bestItem = sList[0];
   let bestScore = -1000;
 
-  for (let idx = 0; idx < Math.min(sList.length, 8); idx += 1) {
+  for (let idx = 0; idx < Math.min(sList.length, 12); idx += 1) {
     const it = sList[idx];
     if (!it?.id) continue;
-    let score = 50 - idx * 4;
+    let score = 48 - idx * 3;
+
+    // 1. Eger IPTV sunucusundaki afis URL'si TMDB poster hash'i iceriyorsa (+700 puan = %100 kesin eslesme!)
+    // Orn. "Room Service" aramasinda 1938 Marx Brothers komedisi yerine 2024 Vivamax filmini hatasiz bulur!
+    const candPoster = String(it.poster_path || '').toLowerCase();
+    const candBackdrop = String(it.backdrop_path || '').toLowerCase();
+    if (
+      posterFilenameHint &&
+      (candPoster.endsWith(posterFilenameHint) || candBackdrop.endsWith(posterFilenameHint))
+    ) {
+      score += 700;
+    }
 
     const tNorm = normalizeTitleKey(it.title || it.name || '');
     const origNorm = normalizeTitleKey(it.original_title || it.original_name || '');
     const hitYear = String(it.release_date || it.first_air_date || '').slice(0, 4);
+    const hitYearNum = Number.parseInt(hitYear, 10) || 0;
 
-    if (qNorm && (tNorm === qNorm || origNorm === qNorm)) {
-      score += 120;
+    const isExactTitle = Boolean(qNorm && (tNorm === qNorm || origNorm === qNorm));
+    if (isExactTitle) {
+      score += 125;
     } else if (
       qNorm &&
       ((tNorm && tNorm.includes(qNorm)) || (origNorm && origNorm.includes(qNorm)))
     ) {
-      score += 45;
+      score += 40;
     }
 
     if (targetYear && hitYear) {
-      const diff = Math.abs(Number(targetYear) - Number(hitYear));
-      if (diff === 0) score += 110;
-      else if (diff === 1) score += 65;
-      else score -= 95;
+      const diff = Math.abs(Number(targetYear) - hitYearNum);
+      if (diff === 0) score += 130;
+      else if (diff === 1) score += 70;
+      else score -= 110;
+    } else if (!targetYear && isExactTitle && hitYearNum > 0) {
+      // IPTV sunucusu yil yazmadiysa modern VOD yapimlarina (2018-2026) oncelik ver, 1930-1970 filmlerini geri it:
+      if (hitYearNum >= 2020) score += 55;
+      else if (hitYearNum >= 2012) score += 32;
+      else if (hitYearNum < 1980) score -= 55;
     }
 
-    if (it.adult) score += 35;
+    if (it.adult) score += 40;
 
     if (score > bestScore) {
       bestScore = score;
@@ -1045,6 +1176,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   const kind = candidate?.kind === 'series' ? 'series' : 'vod';
   const groupName = String(candidate?.group || '').trim();
   const inlinePlot = String(candidate?.plot || '').trim();
+  const posterHint = extractPosterFilenameHint(candidate?.poster || '');
   const parsed = cleanVodRawTitleForLookup(rawTitle);
   const year = String(candidate?.year || parsed.extractedYear || '').slice(0, 4);
   const rawTmdbId = String(candidate?.tmdbId || '').trim();
@@ -1078,7 +1210,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     return null;
   }
 
-  const cacheKey = `v2|${kind}|${rawTmdbId}|${normalizeTitleKey(parsed.cleanTitle)}|${year}`;
+  const cacheKey = `v3|${kind}|${rawTmdbId}|${posterHint}|${normalizeTitleKey(parsed.cleanTitle)}|${year}`;
   const cached = nightBadgeEvalCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
@@ -1114,7 +1246,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
         sData = await fetchJsonWithTimeout(enRetryUrl, 3600);
         sList = Array.isArray(sData?.results) ? sData.results : [];
       }
-      const picked = pickBestTmdbSearchHit(sList, q, year);
+      const picked = pickBestTmdbSearchHit(sList, q, year, posterHint);
       if (picked?.id) {
         resolvedId = String(picked.id);
         break;
@@ -1128,10 +1260,15 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
         isAdultFlag: false,
         certTier: '',
         ageRating: '',
+        hasStrict18Cert: false,
         keywordNames: [],
         genreIds: [],
         plotText: inlinePlot,
         directorText: '',
+        castText: '',
+        companyNamesText: '',
+        originalLanguage: '',
+        releaseYear: year,
         hasUncutHint: parsed.hasUncutHint,
         hasCinemetaEroticGenre: false,
       });
@@ -1179,6 +1316,15 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     : [];
   const certInfo = extractNormalizedCertFromTmdb(detail, tmdbType === 'tv');
 
+  // Yapim sirketleri (production_companies) ve TV aglari (networks): Vivamax, VMX, Marc Dorcel, AQ Prime vb.
+  const prodCompanies = Array.isArray(detail?.production_companies)
+    ? detail.production_companies.map((c) => String(c?.name || '').trim()).filter(Boolean)
+    : [];
+  const tvNetworks = Array.isArray(detail?.networks)
+    ? detail.networks.map((n) => String(n?.name || '').trim()).filter(Boolean)
+    : [];
+  const companyNamesText = [...prodCompanies, ...tvNetworks].join(' | ');
+
   const translationsArr = Array.isArray(detail?.translations?.translations)
     ? detail.translations.translations
     : [];
@@ -1192,7 +1338,15 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
 
   const crewList = Array.isArray(detail?.credits?.crew) ? detail.credits.crew : [];
   const directorNames = crewList
-    .filter((c) => c?.job === 'Director')
+    .filter((c) => c?.job === 'Director' || c?.job === 'Writer' || c?.job === 'Producer')
+    .slice(0, 8)
+    .map((c) => String(c?.name || '').trim())
+    .filter(Boolean)
+    .join(', ');
+
+  const castList = Array.isArray(detail?.credits?.cast) ? detail.credits.cast : [];
+  const topCastNames = castList
+    .slice(0, 8)
     .map((c) => String(c?.name || '').trim())
     .filter(Boolean)
     .join(', ');
@@ -1220,7 +1374,8 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     imdbIdFromTmdb &&
     /^tt\d+$/i.test(imdbIdFromTmdb) &&
     keywordNames.length === 0 &&
-    combinedPlotForSignals.length < 45
+    !DEDICATED_EROTIC_STUDIOS_RE.test(companyNamesText) &&
+    combinedPlotForSignals.length < 60
   ) {
     const cmType = kind === 'series' ? 'series' : 'movie';
     const cmData = await fetchJsonWithTimeout(
@@ -1254,10 +1409,15 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     isAdultFlag: Boolean(detail.adult),
     certTier: certInfo.certTier,
     ageRating: certInfo.ageRating,
+    hasStrict18Cert: certInfo.hasStrict18Cert,
     keywordNames,
     genreIds,
     plotText: `${combinedPlotForSignals} ${cmFallbackDescription}`,
     directorText: directorNames,
+    castText: topCastNames,
+    companyNamesText,
+    originalLanguage: String(detail.original_language || ''),
+    releaseYear: resolvedYear,
     hasUncutHint: parsed.hasUncutHint,
     hasCinemetaEroticGenre,
   });
@@ -1275,7 +1435,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
       year: resolvedYear,
       rating: resolvedRating,
     };
-    if (nightBadgeEvalCache.size > 6000) {
+    if (nightBadgeEvalCache.size > 10000) {
       const firstK = nightBadgeEvalCache.keys().next().value;
       if (firstK) nightBadgeEvalCache.delete(firstK);
     }
@@ -1993,10 +2153,10 @@ export default async function handler(req, res) {
       }
     }
 
-    const boundedItems = rawItems.slice(0, 32);
+    const boundedItems = rawItems.slice(0, 48);
     const badges = {};
     let cursor = 0;
-    const CONCURRENCY = 8;
+    const CONCURRENCY = 14;
 
     const runWorker = async () => {
       while (cursor < boundedItems.length) {

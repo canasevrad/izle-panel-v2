@@ -5077,6 +5077,13 @@ export type IptvCloudVaultNightEntry = {
   ts: number;
 };
 
+export type IptvVodWatchProgressEntry = {
+  pos: number;
+  dur: number;
+  ts: number;
+  title?: string;
+};
+
 export type IptvCloudVaultPayload = {
   version: 1;
   updatedAt: number;
@@ -5084,6 +5091,7 @@ export type IptvCloudVaultPayload = {
   hunterSources: IptvHunterSource[];
   favorites: IptvFavoriteItem[];
   nightMemory?: IptvCloudVaultNightEntry[];
+  vodProgress?: Record<string, IptvVodWatchProgressEntry>;
 };
 
 export function getLocalIptvVaultUpdatedAt(): number {
@@ -5409,6 +5417,7 @@ export function serializeIptvCloudVault(input: {
   hunterSources: IptvHunterSource[];
   favorites: IptvFavoriteItem[];
   nightMemory?: IptvCloudVaultNightEntry[];
+  vodProgress?: Record<string, IptvVodWatchProgressEntry>;
   updatedAt?: number;
 }): string {
   // Yerel .m3u dosyalarini (local-m3u) veritabanini sisirmemek icin bulut kasasina koyma;
@@ -5440,7 +5449,16 @@ export function serializeIptvCloudVault(input: {
     hunterSources: input.hunterSources.slice(0, MAX_IPTV_HUNTER_SOURCES_POOL),
     favorites: input.favorites.slice(0, MAX_IPTV_FAVORITES_POOL),
     ...(input.nightMemory && input.nightMemory.length > 0
-      ? { nightMemory: input.nightMemory.slice(0, 2500) }
+      ? { nightMemory: input.nightMemory.slice(0, 3500) }
+      : {}),
+    ...(input.vodProgress && Object.keys(input.vodProgress).length > 0
+      ? {
+          vodProgress: Object.fromEntries(
+            Object.entries(input.vodProgress)
+              .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+              .slice(0, 350),
+          ),
+        }
       : {}),
   };
 
@@ -5495,6 +5513,28 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
         )
       : [];
 
+    const vodProgress: Record<string, IptvVodWatchProgressEntry> = {};
+    if (parsed.vodProgress && typeof parsed.vodProgress === 'object') {
+      for (const [k, v] of Object.entries(parsed.vodProgress)) {
+        if (
+          k.startsWith('iptv_') &&
+          v &&
+          typeof v === 'object' &&
+          typeof v.pos === 'number' &&
+          typeof v.dur === 'number' &&
+          v.pos >= 5 &&
+          v.dur >= 30
+        ) {
+          vodProgress[k] = {
+            pos: Math.floor(v.pos),
+            dur: Math.floor(v.dur),
+            ts: typeof v.ts === 'number' ? v.ts : 1,
+            ...(typeof v.title === 'string' ? { title: v.title } : {}),
+          };
+        }
+      }
+    }
+
     return {
       version: 1,
       updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : 1,
@@ -5502,6 +5542,7 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
       hunterSources,
       favorites,
       ...(nightMemory.length > 0 ? { nightMemory } : {}),
+      ...(Object.keys(vodProgress).length > 0 ? { vodProgress } : {}),
     };
   } catch {
     return null;
@@ -5810,5 +5851,127 @@ export async function discoverCrossServerVodBackups(params: {
     backupUrls,
     backupLabels,
     matchedServerCount: distinctServersAdded,
+  };
+}
+
+// -------------------------------------------------------------------------
+// Evrensel IPTV VOD & Dizi Bolumu "Kaldigi Yerden Devam Et" Motoru
+// Sunucudan bagimsiz film/dizi kimligi ile saniyeyi kaydeder; baska sunucudan
+// acsaniz bile ayni saniyeden devam eder!
+// -------------------------------------------------------------------------
+const IPTV_VOD_PROGRESS_STORAGE_KEY = 'stream-hub-iptv-vod-progress-v1';
+
+export function buildIptvVodProgressKey(params: {
+  rawTitle: string;
+  year?: string;
+  tmdbId?: string;
+  season?: number;
+  episode?: number;
+}): string {
+  const tmdb = (params.tmdbId || '').trim();
+  const parsed = cleanVodTitleAndTokensForMatch(params.rawTitle);
+  const yr = (params.year || parsed.extractedYear || '').slice(0, 4);
+  const coreNorm =
+    parsed.tokens.join('') ||
+    foldAsciiChannelText(params.rawTitle).replace(/[^a-z0-9]+/g, '');
+
+  if (
+    typeof params.season === 'number' &&
+    typeof params.episode === 'number' &&
+    params.episode > 0
+  ) {
+    const seTag = `s${String(params.season).padStart(2, '0')}e${String(params.episode).padStart(2, '0')}`;
+    return tmdb && /^\d+$/.test(tmdb) && tmdb !== '0'
+      ? `iptv_ep::tmdb:${tmdb}::${seTag}`
+      : `iptv_ep::${coreNorm.slice(0, 56)}::${seTag}`;
+  }
+
+  if (tmdb && /^\d+$/.test(tmdb) && tmdb !== '0') {
+    return `iptv_vod::tmdb:${tmdb}`;
+  }
+  return `iptv_vod::${coreNorm.slice(0, 56)}:${yr}`;
+}
+
+export function loadIptvVodProgressMap(): Record<string, IptvVodWatchProgressEntry> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(IPTV_VOD_PROGRESS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as Record<string, IptvVodWatchProgressEntry>;
+  } catch {
+    return {};
+  }
+}
+
+export function saveIptvVodProgressMap(
+  map: Record<string, IptvVodWatchProgressEntry>,
+): Record<string, IptvVodWatchProgressEntry> {
+  const trimmed = Object.fromEntries(
+    Object.entries(map)
+      .filter(([, v]) => v && typeof v.pos === 'number' && v.pos >= 5 && v.dur >= 30)
+      .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
+      .slice(0, 800),
+  );
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(IPTV_VOD_PROGRESS_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+  return trimmed;
+}
+
+export function updateIptvVodProgressSeconds(
+  progressKey: string,
+  positionSec: number,
+  durationSec: number,
+  title?: string,
+): Record<string, IptvVodWatchProgressEntry> {
+  const cur = loadIptvVodProgressMap();
+  if (!progressKey || !Number.isFinite(positionSec) || !Number.isFinite(durationSec) || durationSec < 30) {
+    return cur;
+  }
+
+  const next = { ...cur };
+  const ratio = positionSec / durationSec;
+
+  // Filmin veya bolumun %95'i bittiyse tamamlandi sayip kaydi temizle ki bir dahaki acilista bastan baslasin
+  if (ratio >= 0.95) {
+    delete next[progressKey];
+  } else if (positionSec >= 8) {
+    next[progressKey] = {
+      pos: Math.floor(positionSec),
+      dur: Math.floor(durationSec),
+      ts: Date.now(),
+      ...(title ? { title: title.slice(0, 90) } : {}),
+    };
+  }
+
+  return saveIptvVodProgressMap(next);
+}
+
+export function mergeCloudIptvVodProgress(
+  cloudMap?: Record<string, IptvVodWatchProgressEntry>,
+): { merged: Record<string, IptvVodWatchProgressEntry>; changed: boolean } {
+  const local = loadIptvVodProgressMap();
+  if (!cloudMap || Object.keys(cloudMap).length === 0) {
+    return { merged: local, changed: false };
+  }
+  let changed = false;
+  const next = { ...local };
+  for (const [k, cloudEntry] of Object.entries(cloudMap)) {
+    if (!k.startsWith('iptv_') || !cloudEntry) continue;
+    const loc = next[k];
+    if (!loc || (cloudEntry.ts || 0) > (loc.ts || 0)) {
+      next[k] = cloudEntry;
+      changed = true;
+    }
+  }
+  return {
+    merged: changed ? saveIptvVodProgressMap(next) : local,
+    changed,
   };
 }

@@ -9,7 +9,7 @@ import {
   useState,
 } from 'react';
 import type { StorageMode } from '../types/stream';
-import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
+import { formatDurationClock, getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import {
   detectClientOsPlatform,
   launchStreamInExternalPlayer,
@@ -20,6 +20,7 @@ import {
   buildAllPlayableUrlsForFavorite,
   buildFavoriteCanonicalIdentityKey,
   buildIptvServerKey,
+  buildIptvVodProgressKey,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
   consumeStagedExtensionIptvBatch,
@@ -53,8 +54,10 @@ import {
   loadIptvFavorites,
   loadIptvHunterSources,
   loadIptvUiSession,
+  loadIptvVodProgressMap,
   loadSavedIptvServers,
   MAX_IPTV_SERVERS_POOL,
+  mergeCloudIptvVodProgress,
   organizeIptvServerPool,
   parseBulkHunterTargetsInput,
   parseIptvCloudVault,
@@ -133,6 +136,7 @@ export type IptvSiblingQueueEntry = {
   urls: string[];
   variantLabels?: string[];
   favoriteKey?: string;
+  progressKey?: string;
   isVod: boolean;
   poster?: string;
   vodCrossServerSearch?: IptvVodCrossServerSearchHint;
@@ -143,6 +147,7 @@ export type IptvPlaybackLaunchRequest = {
   urls: string[];
   variantLabels?: string[];
   favoriteKey?: string;
+  progressKey?: string;
   isVod: boolean;
   poster?: string;
   vodCrossServerSearch?: IptvVodCrossServerSearchHint;
@@ -490,6 +495,7 @@ export function IptvHubSection({
   const [lastPlayedItemId, setLastPlayedItemId] = useState<string>(
     iptvRuntimeCache.lastPlayedItemId,
   );
+  const [vodProgressMap, setVodProgressMap] = useState(() => loadIptvVodProgressMap());
   const [catalogRefreshNonce, setCatalogRefreshNonce] = useState(0);
 
   const [folders, setFolders] = useState<IptvCategoryFolder[]>(snap.initialFolders);
@@ -654,11 +660,13 @@ export function IptvHubSection({
       cloudPushTimerRef.current = window.setTimeout(() => {
         cloudPushTimerRef.current = null;
         const nightMem = exportNightMemoryForCloudVault();
+        const curVodProg = loadIptvVodProgressMap();
         const serialized = serializeIptvCloudVault({
           servers: sList,
           hunterSources: hList,
           favorites: fList,
           ...(nightMem.length > 0 ? { nightMemory: nightMem } : {}),
+          ...(Object.keys(curVodProg).length > 0 ? { vodProgress: curVodProg } : {}),
           updatedAt: ts,
         });
         void persistCloudVaultRef.current?.(serialized).then((ok) => {
@@ -729,6 +737,12 @@ export function IptvHubSection({
       const mergedNight = mergeCloudNightMemoryEntries(incomingVault.nightMemory);
       if (mergedNight) {
         setNightBadgeVersion((v) => v + 1);
+      }
+    }
+    if (incomingVault.vodProgress) {
+      const progRes = mergeCloudIptvVodProgress(incomingVault.vodProgress);
+      if (progRes.changed) {
+        setVodProgressMap(progRes.merged);
       }
     }
 
@@ -1001,6 +1015,7 @@ export function IptvHubSection({
   useLayoutEffect(() => {
     if (wasHiddenRef.current && !isHidden) {
       freezeScrollCaptureUntilRef.current = Date.now() + 500;
+      setVodProgressMap(loadIptvVodProgressMap());
       if (poolScrollRef.current && iptvRuntimeCache.poolScrollTop > 0) {
         poolScrollRef.current.scrollTop = iptvRuntimeCache.poolScrollTop;
       }
@@ -2751,7 +2766,7 @@ export function IptvHubSection({
 
     const sorted = sortIptvItemsPreservingBatches(working, prioritizeTrFolders);
     const capped =
-      q || onlyShowFavItems || onlyShowNightBadgedVods ? sorted.slice(0, 2500) : sorted;
+      q || onlyShowFavItems || onlyShowNightBadgedVods ? sorted.slice(0, 8000) : sorted;
 
     if (!prioritizeFavItems || onlyShowFavItems || favoriteByLookupKeyMap.size === 0) {
       return capped;
@@ -2840,7 +2855,7 @@ export function IptvHubSection({
         if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
         return true;
       })
-      .slice(0, 2500);
+      .slice(0, 8000);
 
     if (!prioritizeFavItems || favoriteByLookupKeyMap.size === 0) {
       return filtered;
@@ -3072,7 +3087,7 @@ export function IptvHubSection({
       !selectedFolderId ||
       !contextKey ||
       !folderPagination?.hasMoreOnServer ||
-      items.length >= 2000
+      items.length >= 7500
     ) {
       return;
     }
@@ -3086,11 +3101,11 @@ export function IptvHubSection({
         srv.kind === 'portal'
           ? await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
               startPage: folderPagination.nextPortalPage ?? 9,
-              pages: 12,
+              pages: 16,
             })
           : await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
               offset: folderPagination.nextOffset,
-              limit: Math.max(600, 2000 - items.length),
+              limit: Math.max(1500, 7500 - items.length),
             });
       setIsLoadingMoreItems(false);
       if (cancelled || !res.ok) return;
@@ -3137,7 +3152,7 @@ export function IptvHubSection({
 
     const combinedScanQueue = [
       ...activeRenderedList,
-      ...fullFolderSource.slice(0, 2000),
+      ...fullFolderSource.slice(0, 7500),
     ];
 
     const pendingMap = new Map<string, VodNightBatchCandidate>();
@@ -3167,6 +3182,7 @@ export function IptvHubSection({
           year: item.year,
           kind: item.kind,
           tmdbId: item.tmdbId,
+          poster: item.poster,
           group: item.group,
           plot: item.plot,
         });
@@ -3182,43 +3198,60 @@ export function IptvHubSection({
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void (async () => {
-        const CHUNK_SIZE = 28;
-        let completedCount = 0;
+        const CHUNK_SIZE = 44;
+        const chunks: VodNightBatchCandidate[][] = [];
+        for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
+          chunks.push(pendingList.slice(i, i + CHUNK_SIZE));
+        }
+
+        let completedItems = 0;
         let learnedPositiveTotal = 0;
+        let chunkCursor = 0;
         setNightScanProgress({ done: 0, total: pendingList.length });
 
-        for (let i = 0; i < pendingList.length; i += CHUNK_SIZE) {
-          if (cancelled || !secretVodRuntimeCache.isUnlocked || isHiddenRef.current) break;
-          const chunk = pendingList
-            .slice(i, i + CHUNK_SIZE)
-            .filter(
-              (c) =>
-                !secretVodRuntimeCache.nightBadgesByKey.has(c.lookupKey) &&
-                !inFlightNightKeysRef.current.has(c.lookupKey),
-            );
-          completedCount = Math.min(pendingList.length, i + CHUNK_SIZE);
-          if (chunk.length === 0) {
-            if (!cancelled) {
-              setNightScanProgress({ done: completedCount, total: pendingList.length });
-            }
-            continue;
-          }
-
-          for (const c of chunk) {
-            inFlightNightKeysRef.current.add(c.lookupKey);
-          }
-          try {
-            const batchRes = await fetchVodNightBadgesBatchClient(chunk);
-            learnedPositiveTotal += batchRes.learnedPositiveCount;
-          } finally {
+        const processOneChunk = async (rawChunk: VodNightBatchCandidate[]) => {
+          const chunk = rawChunk.filter(
+            (c) =>
+              !secretVodRuntimeCache.nightBadgesByKey.has(c.lookupKey) &&
+              !inFlightNightKeysRef.current.has(c.lookupKey),
+          );
+          if (chunk.length > 0) {
             for (const c of chunk) {
-              inFlightNightKeysRef.current.delete(c.lookupKey);
+              inFlightNightKeysRef.current.add(c.lookupKey);
+            }
+            try {
+              const batchRes = await fetchVodNightBadgesBatchClient(chunk);
+              learnedPositiveTotal += batchRes.learnedPositiveCount;
+            } finally {
+              for (const c of chunk) {
+                inFlightNightKeysRef.current.delete(c.lookupKey);
+              }
             }
           }
+          completedItems = Math.min(pendingList.length, completedItems + rawChunk.length);
           if (!cancelled && secretVodRuntimeCache.isUnlocked) {
             setNightBadgeVersion((v) => v + 1);
-            setNightScanProgress({ done: completedCount, total: pendingList.length });
+            setNightScanProgress({ done: completedItems, total: pendingList.length });
           }
+        };
+
+        // 1. Ilk paketi (ekranda gorunen kartlar) hemen tek basina coz ki posterler ~1 sn'de etiketlensin!
+        if (chunks.length > 0 && !cancelled && secretVodRuntimeCache.isUnlocked && !isHiddenRef.current) {
+          chunkCursor = 1;
+          await processOneChunk(chunks[0]);
+        }
+
+        // 2. 5000+ filmlik buyuk kategorilerin geri kalanini 2 paralel isciyle hizla erit:
+        const runParallelWorker = async () => {
+          while (!cancelled && secretVodRuntimeCache.isUnlocked && !isHiddenRef.current && chunkCursor < chunks.length) {
+            const idx = chunkCursor;
+            chunkCursor += 1;
+            await processOneChunk(chunks[idx]);
+          }
+        };
+
+        if (chunkCursor < chunks.length) {
+          await Promise.all([runParallelWorker(), runParallelWorker()]);
         }
 
         if (!cancelled) {
@@ -3228,7 +3261,7 @@ export function IptvHubSection({
           }
         }
       })();
-    }, 80);
+    }, 60);
 
     return () => {
       cancelled = true;
@@ -3309,6 +3342,13 @@ export function IptvHubSection({
           itemId: `${seriesCard.id}::ep:${ep.id}`,
           title: buildEpTitle(ep),
           urls: prepareIptvStreamUrlsForPlayer(ep.streamUrl),
+          progressKey: buildIptvVodProgressKey({
+            rawTitle: seriesCard.name,
+            year: seriesCard.year,
+            tmdbId: seriesCard.tmdbId,
+            season: ep.season,
+            episode: ep.episode,
+          }),
           isVod: true,
           poster,
         }))
@@ -3321,6 +3361,13 @@ export function IptvHubSection({
       onLaunchIptvPlayback({
         title: buildEpTitle(targetEp),
         urls,
+        progressKey: buildIptvVodProgressKey({
+          rawTitle: seriesCard.name,
+          year: seriesCard.year,
+          tmdbId: seriesCard.tmdbId,
+          season: targetEp.season,
+          episode: targetEp.episode,
+        }),
         isVod: true,
         poster,
         siblingQueue: siblingQueue.length > 0 ? siblingQueue : undefined,
@@ -3431,6 +3478,15 @@ export function IptvHubSection({
                   ? `${cand.name} (${cand.serverName})`
                   : cand.name,
               urls: prepareIptvStreamUrlsForPlayer(cand.streamUrl, cand.fallbackTsUrl),
+              ...(cand.kind === 'vod'
+                ? {
+                    progressKey: buildIptvVodProgressKey({
+                      rawTitle: cand.name,
+                      year: cand.year || candAliases?.year,
+                      tmdbId: cand.tmdbId || candAliases?.tmdbId,
+                    }),
+                  }
+                : {}),
               isVod: cand.kind === 'vod',
               poster: cand.poster || undefined,
               ...(cand.kind === 'vod'
@@ -3472,6 +3528,15 @@ export function IptvHubSection({
         urls: playableUrls,
         ...(playableVariantLabels ? { variantLabels: playableVariantLabels } : {}),
         ...(matchedFavForPlay ? { favoriteKey: matchedFavForPlay.favKey } : {}),
+        ...(item.kind === 'vod'
+          ? {
+              progressKey: buildIptvVodProgressKey({
+                rawTitle: item.name,
+                year: item.year || itemKnownAliases?.year,
+                tmdbId: item.tmdbId || itemKnownAliases?.tmdbId,
+              }),
+            }
+          : {}),
         isVod: item.kind === 'vod',
         poster: item.poster || undefined,
         ...(item.kind === 'vod'
@@ -5182,17 +5247,49 @@ export function IptvHubSection({
                             )}
                           </div>
 
-                          {isLastPlayed ? (
-                            <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
-                              ▶ Son Acilan
-                            </span>
-                          ) : (
-                            item.rating && (
-                              <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                                ★ {item.rating}
-                              </span>
-                            )
-                          )}
+                          {(() => {
+                            const vodProg =
+                              item.kind === 'vod'
+                                ? vodProgressMap[
+                                    buildIptvVodProgressKey({
+                                      rawTitle: item.name,
+                                      year: item.year,
+                                      tmdbId: item.tmdbId,
+                                    })
+                                  ]
+                                : undefined;
+                            const pct =
+                              vodProg && vodProg.dur > 0
+                                ? Math.min(98, Math.max(4, Math.round((vodProg.pos / vodProg.dur) * 100)))
+                                : 0;
+                            return (
+                              <>
+                                {vodProg && vodProg.pos >= 8 ? (
+                                  <span className="absolute bottom-2.5 left-2 rounded border border-cyan-400/75 bg-zinc-950/95 px-1.5 py-0.5 text-[10px] font-extrabold text-cyan-200">
+                                    ▶ {formatDurationClock(vodProg.pos)}
+                                  </span>
+                                ) : isLastPlayed ? (
+                                  <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                                    ▶ Son Acilan
+                                  </span>
+                                ) : (
+                                  item.rating && (
+                                    <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                                      ★ {item.rating}
+                                    </span>
+                                  )
+                                )}
+                                {pct > 0 && (
+                                  <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-950/90">
+                                    <div
+                                      className="h-full bg-cyan-400"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
 
                           {canCastToTv && item.kind !== 'series' && (
                             <button
@@ -5754,17 +5851,49 @@ export function IptvHubSection({
                             )}
                           </div>
 
-                          {isLastPlayed ? (
-                            <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
-                              ▶ Son Acilan
-                            </span>
-                          ) : (
-                            item.rating && (
-                              <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
-                                ★ {item.rating}
-                              </span>
-                            )
-                          )}
+                          {(() => {
+                            const vodProg =
+                              item.kind === 'vod'
+                                ? vodProgressMap[
+                                    buildIptvVodProgressKey({
+                                      rawTitle: item.name,
+                                      year: item.year,
+                                      tmdbId: item.tmdbId,
+                                    })
+                                  ]
+                                : undefined;
+                            const pct =
+                              vodProg && vodProg.dur > 0
+                                ? Math.min(98, Math.max(4, Math.round((vodProg.pos / vodProg.dur) * 100)))
+                                : 0;
+                            return (
+                              <>
+                                {vodProg && vodProg.pos >= 8 ? (
+                                  <span className="absolute bottom-2.5 left-2 rounded border border-cyan-400/75 bg-zinc-950/95 px-1.5 py-0.5 text-[10px] font-extrabold text-cyan-200">
+                                    ▶ {formatDurationClock(vodProg.pos)}
+                                  </span>
+                                ) : isLastPlayed ? (
+                                  <span className="absolute bottom-2 left-2 rounded border border-cyan-400/60 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-cyan-200">
+                                    ▶ Son Acilan
+                                  </span>
+                                ) : (
+                                  item.rating && (
+                                    <span className="absolute bottom-2 left-2 rounded border border-amber-400/40 bg-zinc-950/90 px-1.5 py-0.5 text-[10px] font-bold text-amber-300">
+                                      ★ {item.rating}
+                                    </span>
+                                  )
+                                )}
+                                {pct > 0 && (
+                                  <div className="absolute inset-x-0 bottom-0 h-1 bg-zinc-950/90">
+                                    <div
+                                      className="h-full bg-cyan-400"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
 
                           {canCastToTv && item.kind === 'vod' && (
                             <button
@@ -5916,7 +6045,21 @@ export function IptvHubSection({
                             }}
                             className="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-bold text-zinc-950 hover:bg-emerald-300"
                           >
-                            ▶ Izle
+                            {(() => {
+                              const epProg =
+                                vodProgressMap[
+                                  buildIptvVodProgressKey({
+                                    rawTitle: activeSeriesCard.name,
+                                    year: activeSeriesCard.year,
+                                    tmdbId: activeSeriesCard.tmdbId,
+                                    season: ep.season,
+                                    episode: ep.episode,
+                                  })
+                                ];
+                              return epProg && epProg.pos >= 8
+                                ? `▶ Devam (${formatDurationClock(epProg.pos)})`
+                                : '▶ Izle';
+                            })()}
                           </button>
                           {canCastToTv && (
                             <button
@@ -6071,11 +6214,12 @@ export function IptvHubSection({
         onUnlockSuccess={() => setIsSecretSessionUnlocked(true)}
         onCloseKeepUnlocked={() => setIsSecretModalOpen(false)}
         onLockAndClose={handleLockSecretSessionCompletely}
-        onPlaySecretStream={({ title, urls, poster }) => {
+        onPlaySecretStream={({ title, urls, poster, progressKey }) => {
           snapshotScrollAndItemBeforePlay(iptvRuntimeCache.lastPlayedItemId);
           onLaunchIptvPlayback({
             title,
             urls,
+            progressKey,
             isVod: true,
             poster,
             vodCrossServerSearch: {
