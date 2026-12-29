@@ -1022,6 +1022,20 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   const certInfo = extractNormalizedCertFromTmdb(detail, tmdbType === 'tv');
   const rawOverview = String(detail.overview || inlinePlot || '').trim();
 
+  const resolvedTitle = String(
+    detail.title || detail.name || parsed.cleanTitle || rawTitle,
+  ).trim();
+  const resolvedOriginalTitle = String(
+    detail.original_title || detail.original_name || '',
+  ).trim();
+  const resolvedYear = String(
+    detail.release_date || detail.first_air_date || year || '',
+  ).slice(0, 4);
+  const resolvedRating =
+    typeof detail.vote_average === 'number' && detail.vote_average > 0
+      ? detail.vote_average.toFixed(1)
+      : '';
+
   const tierEval = computeNeIzlesemTierFromSignals({
     isAdultFlag: Boolean(detail.adult),
     certTier: certInfo.certTier,
@@ -1032,15 +1046,27 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   });
 
   if (!tierEval) {
-    if (nightBadgeEvalCache.size > 3500) {
+    const cleanValue = {
+      tier: 'clean',
+      badge: '',
+      ageRating: certInfo.ageRating || '',
+      shieldTags: [],
+      overviewTr: '',
+      title: resolvedTitle,
+      originalTitle: resolvedOriginalTitle,
+      tmdbId: String(resolvedId),
+      year: resolvedYear,
+      rating: resolvedRating,
+    };
+    if (nightBadgeEvalCache.size > 4000) {
       const firstK = nightBadgeEvalCache.keys().next().value;
       if (firstK) nightBadgeEvalCache.delete(firstK);
     }
     nightBadgeEvalCache.set(cacheKey, {
-      value: null,
+      value: cleanValue,
       expiresAt: Date.now() + NIGHT_BADGE_CACHE_TTL_MS,
     });
-    return null;
+    return cleanValue;
   }
 
   let overviewTr = rawOverview;
@@ -1058,17 +1084,6 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     overviewTr = await translateSynopsisToTurkish(overviewTr);
   }
 
-  const resolvedTitle = String(
-    detail.title || detail.name || parsed.cleanTitle || rawTitle,
-  ).trim();
-  const resolvedYear = String(
-    detail.release_date || detail.first_air_date || year || '',
-  ).slice(0, 4);
-  const resolvedRating =
-    typeof detail.vote_average === 'number' && detail.vote_average > 0
-      ? detail.vote_average.toFixed(1)
-      : '';
-
   const finalValue = {
     tier: tierEval.tier,
     badge: tierEval.badge,
@@ -1078,6 +1093,8 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
       overviewTr ||
       `${tierEval.badge} etiketli yapim (${tierEval.shieldTags.join(' • ')}).`,
     title: resolvedTitle,
+    originalTitle: resolvedOriginalTitle,
+    tmdbId: String(resolvedId),
     year: resolvedYear,
     rating: resolvedRating,
   };
@@ -1767,10 +1784,10 @@ export default async function handler(req, res) {
       }
     }
 
-    const boundedItems = rawItems.slice(0, 16);
+    const boundedItems = rawItems.slice(0, 32);
     const badges = {};
     let cursor = 0;
-    const CONCURRENCY = 4;
+    const CONCURRENCY = 8;
 
     const runWorker = async () => {
       while (cursor < boundedItems.length) {
@@ -1796,6 +1813,91 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       badges,
+    });
+  }
+
+  if (action === 'vod_aliases') {
+    const rawTitle = String(
+      (Array.isArray(req.query?.title) ? req.query.title[0] : req.query?.title) || '',
+    ).trim();
+    const rawYear = String(
+      (Array.isArray(req.query?.year) ? req.query.year[0] : req.query?.year) || '',
+    ).trim();
+    const rawTmdbId = String(
+      (Array.isArray(req.query?.tmdbId) ? req.query.tmdbId[0] : req.query?.tmdbId) || '',
+    ).trim();
+
+    const parsed = cleanVodRawTitleForLookup(rawTitle);
+    const year = (rawYear || parsed.extractedYear || '').slice(0, 4);
+    const aliases = new Set(parsed.altQueries.filter(Boolean));
+    let resolvedTmdbId = /^\d+$/.test(rawTmdbId) && rawTmdbId !== '0' ? rawTmdbId : '';
+    let resolvedYear = year;
+    let titleTr = parsed.cleanTitle || rawTitle;
+    let originalTitle = '';
+
+    if (effectiveTmdbKey && (resolvedTmdbId || parsed.cleanTitle)) {
+      if (!resolvedTmdbId) {
+        for (const q of parsed.altQueries) {
+          const yParam = year ? `&year=${encodeURIComponent(year)}` : '';
+          const sUrl = `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+            effectiveTmdbKey,
+          )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}${yParam}`;
+          let sData = await fetchJsonWithTimeout(sUrl, 2800);
+          let sList = Array.isArray(sData?.results) ? sData.results : [];
+          if (sList.length === 0 && yParam) {
+            const retryUrl = `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+              effectiveTmdbKey,
+            )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`;
+            sData = await fetchJsonWithTimeout(retryUrl, 2800);
+            sList = Array.isArray(sData?.results) ? sData.results : [];
+          }
+          if (sList[0]?.id) {
+            resolvedTmdbId = String(sList[0].id);
+            if (sList[0].title) {
+              titleTr = String(sList[0].title).trim();
+              aliases.add(titleTr);
+            }
+            if (sList[0].original_title) {
+              originalTitle = String(sList[0].original_title).trim();
+              aliases.add(originalTitle);
+            }
+            if (!resolvedYear && sList[0].release_date) {
+              resolvedYear = String(sList[0].release_date).slice(0, 4);
+            }
+            break;
+          }
+        }
+      } else {
+        const det = await fetchJsonWithTimeout(
+          `https://api.themoviedb.org/3/movie/${encodeURIComponent(
+            resolvedTmdbId,
+          )}?api_key=${encodeURIComponent(effectiveTmdbKey)}&language=tr-TR`,
+          2800,
+        );
+        if (det) {
+          if (det.title) {
+            titleTr = String(det.title).trim();
+            aliases.add(titleTr);
+          }
+          if (det.original_title) {
+            originalTitle = String(det.original_title).trim();
+            aliases.add(originalTitle);
+          }
+          if (!resolvedYear && det.release_date) {
+            resolvedYear = String(det.release_date).slice(0, 4);
+          }
+        }
+      }
+    }
+
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    return res.status(200).json({
+      ok: true,
+      tmdbId: resolvedTmdbId,
+      titleTr,
+      originalTitle,
+      year: resolvedYear,
+      aliases: Array.from(aliases).filter((a) => a && a.length >= 2),
     });
   }
 

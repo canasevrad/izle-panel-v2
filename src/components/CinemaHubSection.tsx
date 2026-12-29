@@ -17,6 +17,7 @@ import {
   buildVodNightLookupKey,
   fetchVodNightBadgesBatchClient,
   getNightBadgeVisualClasses,
+  lookupVodNightMemoryStatus,
   secretVodRuntimeCache,
   type VodNightBatchCandidate,
 } from '../utils/secretVodHelpers';
@@ -194,13 +195,19 @@ export function CinemaHubSection({
     const pending: VodNightBatchCandidate[] = [];
     for (const src of customCinemaSources.slice(0, 28)) {
       const mType = src.cinemaMeta?.mediaType === 'series' ? 'series' : 'vod';
+      const memStatus = lookupVodNightMemoryStatus({
+        kind: mType,
+        name: src.name,
+        year: src.cinemaMeta?.year,
+        tmdbId: src.cinemaMeta?.tmdbId,
+      });
+      if (memStatus !== undefined) continue;
       const lKey = buildVodNightLookupKey({
         kind: mType,
         name: src.name,
         year: src.cinemaMeta?.year,
         tmdbId: src.cinemaMeta?.tmdbId,
       });
-      if (secretVodRuntimeCache.nightBadgesByKey.has(lKey)) continue;
       pending.push({
         lookupKey: lKey,
         title: src.name,
@@ -783,14 +790,12 @@ export function CinemaHubSection({
                   const primaryTag = meta?.variantLabels?.[0] ?? '';
                   const cinNightBadge =
                     isAdmin && secretVodRuntimeCache.isUnlocked && cinemaNightTick >= 0
-                      ? secretVodRuntimeCache.nightBadgesByKey.get(
-                          buildVodNightLookupKey({
-                            kind: meta?.mediaType === 'series' ? 'series' : 'vod',
-                            name: source.name,
-                            year: meta?.year,
-                            tmdbId: meta?.tmdbId,
-                          }),
-                        ) ?? null
+                      ? lookupVodNightMemoryStatus({
+                          kind: meta?.mediaType === 'series' ? 'series' : 'vod',
+                          name: source.name,
+                          year: meta?.year,
+                          tmdbId: meta?.tmdbId,
+                        }) ?? null
                       : null;
 
                   return (

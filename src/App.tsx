@@ -94,12 +94,15 @@ import {
   isEphemeralSourceId,
 } from './utils/instantLinkHelpers';
 import {
+  discoverCrossServerVodBackups,
   iptvRuntimeCache,
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
   pullAndStageExtensionIptvQueue,
   stageManualIptvPasteForHub,
+  loadSavedIptvServers,
 } from './utils/iptvHelpers';
+import { exportNightMemoryForCloudVault } from './utils/secretVodHelpers';
 import { loadLastWatchedState, saveLastWatchedState } from './utils/tvEnvironment';
 import {
   areCinemaMetaListsEqual,
@@ -283,6 +286,8 @@ function AppWorkspace() {
   const lastDragPreviewAtRef = useRef(0);
   const committedSourceIdRef = useRef('');
   const previousWatchedSourceIdRef = useRef('');
+  const crossVodHarvestAbortRef = useRef<AbortController | null>(null);
+  const isHarvestingCrossVodRef = useRef<boolean>(false);
 
   sourcesRef.current = sources;
   hasSourceAccessRef.current = hasSourceAccess;
@@ -1242,6 +1247,103 @@ function AppWorkspace() {
     }, 2400);
   }, []);
 
+  // Favoriye eklemeye gerek kalmadan tiklanan HER VOD film icin arka planda diger aktif sunuculari
+  // (hem Turkce hem TMDB Orijinal ismiyle) tarayip oynaticidaki Alternatif/Yedek listesine canli ekler!
+  const startCrossServerVodHarvest = useCallback(
+    (
+      virtualId: string,
+      baseRawUrls: string[],
+      baseCleanUrls: string[],
+      baseLabels: string[],
+      hint?: IptvVodCrossServerSearchHint,
+      fallbackTitle?: string,
+    ) => {
+      crossVodHarvestAbortRef.current?.abort();
+      crossVodHarvestAbortRef.current = null;
+      isHarvestingCrossVodRef.current = false;
+
+      const savedPool = loadSavedIptvServers();
+      if (savedPool.length <= 1) return;
+
+      const effectiveHint: IptvVodCrossServerSearchHint = hint ?? {
+        rawTitle: fallbackTitle || '',
+      };
+      if (!effectiveHint.rawTitle.trim()) return;
+
+      const abortCtrl = new AbortController();
+      crossVodHarvestAbortRef.current = abortCtrl;
+      isHarvestingCrossVodRef.current = true;
+
+      void (async () => {
+        try {
+          const res = await discoverCrossServerVodBackups({
+            rawTitle: effectiveHint.rawTitle,
+            year: effectiveHint.year,
+            tmdbId: effectiveHint.tmdbId,
+            knownAliases: effectiveHint.knownAliases,
+            primaryStreamUrls: baseRawUrls,
+            primaryServerId: effectiveHint.primaryServerId,
+            allServers: savedPool,
+            signal: abortCtrl.signal,
+          });
+
+          if (abortCtrl.signal.aborted || activeSourceIdRef.current !== virtualId) {
+            return;
+          }
+
+          isHarvestingCrossVodRef.current = false;
+
+          if (res.backupUrls.length === 0) {
+            return;
+          }
+
+          const freshBackupUrls = res.backupUrls.map((u) => withFreshStreamAttemptParams(u));
+          const firstNewIdx = baseCleanUrls.length;
+          const combinedCleanUrls = [...baseCleanUrls, ...freshBackupUrls];
+          const combinedLabels = [...baseLabels, ...res.backupLabels];
+
+          setIptvVirtualSource((prev) => {
+            if (!prev || prev.id !== virtualId) return prev;
+            return {
+              ...prev,
+              urls: combinedCleanUrls,
+              cinemaMeta: {
+                ...prev.cinemaMeta,
+                variantLabels: combinedLabels,
+              },
+            };
+          });
+
+          setLastIptvLaunch((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  urls: [...baseRawUrls, ...res.backupUrls],
+                  variantLabels: combinedLabels,
+                }
+              : prev,
+          );
+
+          // Eger ilk sunucu bu sirada zaten hata verdiyse bekletmeden bulunan ilk saglam sunucuya sicra!
+          if (playerStateRef.current === 'failed') {
+            triedVariantsInSourceRef.current.add(firstNewIdx);
+            setActiveVariantIndex(firstNewIdx);
+            showIptvZapBanner(
+              `🩺 Diger sunucudan yedek aciliyor (${res.matchedServerCount} sunucu eslesti)`,
+            );
+          } else {
+            showIptvZapBanner(
+              `📡 +${res.matchedServerCount} farkli sunucudan VOD yedegi baglandi (Y ile gecis)`,
+            );
+          }
+        } catch {
+          isHarvestingCrossVodRef.current = false;
+        }
+      })();
+    },
+    [showIptvZapBanner],
+  );
+
   const launchIptvQueueIndex = useCallback(
     (targetIdx: number): boolean => {
       const queue = iptvSiblingQueueRef.current;
@@ -1285,6 +1387,7 @@ function AppWorkspace() {
         favoriteKey: target.favoriteKey,
         isVod: target.isVod,
         poster: target.poster,
+        vodCrossServerSearch: target.vodCrossServerSearch,
         siblingQueue: queue,
         siblingIndex: targetIdx,
       });
@@ -1298,9 +1401,24 @@ function AppWorkspace() {
       setActiveSourceId(virtualId);
       setReloadNonce((prev) => prev + 1);
       showIptvZapBanner(`📡 ${targetIdx + 1}/${queue.length} • ${target.title}`);
+
+      if (target.isVod) {
+        startCrossServerVodHarvest(
+          virtualId,
+          target.urls,
+          cleanUrls,
+          computedLabels,
+          target.vodCrossServerSearch,
+          target.title,
+        );
+      } else {
+        crossVodHarvestAbortRef.current?.abort();
+        crossVodHarvestAbortRef.current = null;
+        isHarvestingCrossVodRef.current = false;
+      }
       return true;
     },
-    [showIptvZapBanner],
+    [showIptvZapBanner, startCrossServerVodHarvest],
   );
 
   const stepIptvQueueItem = useCallback(
@@ -2245,6 +2363,9 @@ function AppWorkspace() {
   }, []);
 
   const handleOpenIptvHub = useCallback(() => {
+    crossVodHarvestAbortRef.current?.abort();
+    crossVodHarvestAbortRef.current = null;
+    isHarvestingCrossVodRef.current = false;
     setIsOledStageMode(false);
     setIsCinemaPlaying(false);
     setIsIptvPlaying(false);
@@ -2320,8 +2441,23 @@ function AppWorkspace() {
       setReloadNonce((prev) => prev + 1);
       setWorkspaceMode('iptv');
       setIsIptvPlaying(true);
+
+      if (request.isVod) {
+        startCrossServerVodHarvest(
+          virtualId,
+          parsedUrls,
+          cleanUrls,
+          computedLabels,
+          request.vodCrossServerSearch,
+          request.title,
+        );
+      } else {
+        crossVodHarvestAbortRef.current?.abort();
+        crossVodHarvestAbortRef.current = null;
+        isHarvestingCrossVodRef.current = false;
+      }
     },
-    [isMultiView],
+    [isMultiView, startCrossServerVodHarvest],
   );
 
   const handlePersistIptvCloudVault = useCallback(
@@ -2541,10 +2677,12 @@ function AppWorkspace() {
             const nowTs = Date.now();
             setLocalIptvVaultUpdatedAt(nowTs);
             if (storageMode === 'cloud') {
+              const nightMem = exportNightMemoryForCloudVault();
               const vaultJson = serializeIptvCloudVault({
                 servers: savedPool,
                 hunterSources: loadIptvHunterSources(),
                 favorites: nextFavList,
+                ...(nightMem.length > 0 ? { nightMemory: nightMem } : {}),
                 updatedAt: nowTs,
               });
               void handlePersistIptvCloudVault(vaultJson);
@@ -3580,37 +3718,42 @@ function AppWorkspace() {
     );
   }
 
-  if (canViewContent && isAdmin && workspaceMode === 'iptv' && !isIptvPlaying) {
-    return (
-      <IptvHubSection
-        isTvMode={isTvMode}
-        onToggleTvMode={toggleTvMode}
-        storageMode={storageMode}
-        cloudVaultRaw={iptvVaultSource?.iptvVaultRaw}
-        onPersistCloudVault={handlePersistIptvCloudVault}
-        hasActiveIptvSession={Boolean(lastIptvLaunch)}
-        canCastToTv={canCastToTv}
-        onCastIptvStreamToTv={({ urls, title }) => {
-          castInstantUrlsToTv({
-            urls,
-            title,
-            playerMode: 'video',
-            variantIndex: 0,
-          });
-        }}
-        onLaunchIptvPlayback={handleLaunchIptvPlayback}
-        onPromoteFavoriteToLiveTv={handlePromoteIptvFavoriteToLiveTv}
-        onResumeActivePlayer={
-          lastIptvLaunch ? () => handleLaunchIptvPlayback(lastIptvLaunch) : undefined
-        }
-        onSwitchToLiveTv={handleSwitchToLiveTv}
-        onSwitchToCinema={handleOpenCinemaShowcase}
-      />
-    );
-  }
+  const isIptvWorkspaceActive = canViewContent && isAdmin && workspaceMode === 'iptv';
+  const showMainPlayerShell = !isIptvWorkspaceActive || isIptvPlaying;
 
   return (
-    <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
+    <>
+      {isIptvWorkspaceActive && (
+        <div className={isIptvPlaying ? 'hidden' : 'block'}>
+          <IptvHubSection
+            isHidden={isIptvPlaying}
+            isTvMode={isTvMode}
+            onToggleTvMode={toggleTvMode}
+            storageMode={storageMode}
+            cloudVaultRaw={iptvVaultSource?.iptvVaultRaw}
+            onPersistCloudVault={handlePersistIptvCloudVault}
+            hasActiveIptvSession={Boolean(lastIptvLaunch)}
+            canCastToTv={canCastToTv}
+            onCastIptvStreamToTv={({ urls, title }) => {
+              castInstantUrlsToTv({
+                urls,
+                title,
+                playerMode: 'video',
+                variantIndex: 0,
+              });
+            }}
+            onLaunchIptvPlayback={handleLaunchIptvPlayback}
+            onPromoteFavoriteToLiveTv={handlePromoteIptvFavoriteToLiveTv}
+            onResumeActivePlayer={
+              lastIptvLaunch ? () => handleLaunchIptvPlayback(lastIptvLaunch) : undefined
+            }
+            onSwitchToLiveTv={handleSwitchToLiveTv}
+            onSwitchToCinema={handleOpenCinemaShowcase}
+          />
+        </div>
+      )}
+      {showMainPlayerShell && (
+        <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
       {!isDetachedTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
@@ -4073,7 +4216,9 @@ function AppWorkspace() {
           iframeRef={iframeRef}
         />
       </main>
-    </div>
+        </div>
+      )}
+    </>
   );
 }
 

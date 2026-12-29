@@ -17,6 +17,7 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
 const DEFAULT_FALLBACK_TMDB_API_KEY = '1686a512f225cfc665c2ffbb6009dec8';
@@ -32,8 +33,41 @@ export type VodNightBadgeInfo = {
   shieldTags: string[];
   overviewTr: string;
   title: string;
+  originalTitle?: string;
+  tmdbId?: string;
   year: string;
   rating: string;
+};
+
+export type StoredVodNightMemoryRecord = {
+  id: string;
+  kind: 'vod' | 'series';
+  tier: NeIzlesemNightTier | 'clean';
+  badge: string;
+  ageRating: string;
+  shieldTags: string[];
+  overviewTr: string;
+  title: string;
+  originalTitle?: string;
+  tmdbId?: string;
+  year: string;
+  rating: string;
+  aliasNorms: string[];
+  updatedAt: number;
+};
+
+export type CompactCloudNightBadgeEntry = {
+  k: 'v' | 's';
+  tr: NeIzlesemNightTier;
+  ti: string;
+  ot?: string;
+  tm?: string;
+  yr?: string;
+  ar?: string;
+  ra?: string;
+  st?: string[];
+  ov?: string;
+  ts: number;
 };
 
 export type VodNightBatchCandidate = {
@@ -389,7 +423,84 @@ export function lockSecretVodRuntimeSession(): void {
   secretVodRuntimeCache.selectedDiscoverMovie = null;
   secretVodRuntimeCache.matchedDiscoverStreams = [];
   secretVodRuntimeCache.seenRandomUids.clear();
-  secretVodRuntimeCache.nightBadgesByKey.clear();
+}
+
+function foldVodTitleAscii(raw: string): string {
+  return String(raw || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+}
+
+export function extractVodTitleAliasesAndYear(rawName: string, explicitYear?: string): {
+  cleanTitle: string;
+  year: string;
+  normAliases: string[];
+  rawAliases: string[];
+} {
+  let s = String(rawName || '').trim();
+  if (!s) return { cleanTitle: '', year: explicitYear || '', normAliases: [], rawAliases: [] };
+
+  const yrMatch = s.match(/(?:\(|\[|\b)(19\d{2}|20\d{2})(?:\)|\]|\b)/);
+  const year = (explicitYear || (yrMatch ? yrMatch[1] : '') || '').slice(0, 4);
+
+  s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(
+    /^(?:(?:TR|EN|DE|FR|US|UK|VIP|VOD|FILM|DIZI|NETFLIX|DISNEY|EXXEN|BLUTV|GAIN|MUBI|AMAZON|APPLE|HBO|TOD|TABII)\s*[:|\-•┃\]>]+\s*)+/i,
+    '',
+  );
+  s = s.replace(
+    /\[(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^\]]*\]/gi,
+    ' ',
+  );
+  s = s.replace(
+    /\((?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^)]*\)/gi,
+    ' ',
+  );
+  if (year) {
+    s = s.replace(new RegExp(`[\\[(]?\\b${year}\\b[\\])]?`, 'g'), ' ');
+  }
+  s = s.replace(
+    /\b(?:4K|UHD|2160p|1080p|FHD|720p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI)\b/gi,
+    ' ',
+  );
+  s = s.replace(/[\s|•]+$/g, '').replace(/\s+/g, ' ').trim();
+
+  const cleanTitle = s || String(rawName || '').trim();
+  const rawAliases: string[] = [cleanTitle];
+
+  if (/\s+[-–/]\s+/.test(cleanTitle)) {
+    const parts = cleanTitle
+      .split(/\s+[-–/]\s+/)
+      .map((p) => p.trim())
+      .filter((p) => p.length >= 2);
+    if (parts.length === 2) {
+      rawAliases.push(parts[0], parts[1]);
+    }
+  }
+
+  const normSet = new Set<string>();
+  for (const cand of rawAliases) {
+    const folded = foldVodTitleAscii(cand).replace(/[^a-z0-9]+/g, '');
+    if (folded.length >= 2) {
+      normSet.add(folded);
+    }
+  }
+
+  return {
+    cleanTitle,
+    year,
+    normAliases: Array.from(normSet),
+    rawAliases: Array.from(new Set(rawAliases.filter((a) => a.length >= 2))),
+  };
 }
 
 export function buildVodNightLookupKey(params: {
@@ -402,13 +513,270 @@ export function buildVodNightLookupKey(params: {
   if (/^\d+$/.test(tmdb) && tmdb !== '0') {
     return `${params.kind}:tmdb:${tmdb}`;
   }
-  const cleanName = String(params.name || '')
-    .toLowerCase()
-    .replace(/\b(?:4k|uhd|fhd|hd|1080p|720p|hevc|dual|multi|dublaj|altyazili|altyazi|tr)\b/gi, '')
-    .replace(/[^a-z0-9ğüşıöç]/gi, '')
-    .slice(0, 48);
-  const yr = String(params.year || '').slice(0, 4);
-  return `${params.kind}:t:${cleanName}:${yr}`;
+  const extracted = extractVodTitleAliasesAndYear(params.name, params.year);
+  const primaryNorm =
+    extracted.normAliases[0] || foldVodTitleAscii(params.name).replace(/[^a-z0-9]+/g, '');
+  return `${params.kind}:t:${primaryNorm.slice(0, 56)}:${extracted.year}`;
+}
+
+function tierToBadgeText(tier: NeIzlesemNightTier): string {
+  if (tier === 'intense') return '🔞 Yogun Erotizm';
+  if (tier === 'explicit_scene') return '💋 Acik Sahne';
+  return '🔥 Cazibeli';
+}
+
+let nightMemoryLoadedOnce = false;
+const nightMemoryRecordsById = new Map<string, StoredVodNightMemoryRecord>();
+const nightMemoryIndexByToken = new Map<string, StoredVodNightMemoryRecord>();
+
+function indexSingleNightRecordInRam(rec: StoredVodNightMemoryRecord): void {
+  nightMemoryRecordsById.set(rec.id, rec);
+  const k = rec.kind;
+
+  if (rec.tmdbId && /^\d+$/.test(rec.tmdbId) && rec.tmdbId !== '0') {
+    nightMemoryIndexByToken.set(`${k}:tmdb:${rec.tmdbId}`, rec);
+  }
+
+  const allTitleVariants = [rec.title, rec.originalTitle || ''].filter(Boolean);
+  const norms = new Set<string>(rec.aliasNorms || []);
+  for (const t of allTitleVariants) {
+    const ext = extractVodTitleAliasesAndYear(t, rec.year);
+    for (const n of ext.normAliases) norms.add(n);
+  }
+
+  for (const n of norms) {
+    if (n.length < 2) continue;
+    if (rec.year) {
+      nightMemoryIndexByToken.set(`${k}:ny:${n}:${rec.year}`, rec);
+    }
+    const bareKey = `${k}:n:${n}`;
+    const existingBare = nightMemoryIndexByToken.get(bareKey);
+    if (!existingBare || rec.tier !== 'clean' || existingBare.tier === 'clean') {
+      nightMemoryIndexByToken.set(bareKey, rec);
+    }
+  }
+}
+
+function persistNightMemoryToLocalStorage(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const allRecords = Array.from(nightMemoryRecordsById.values())
+      .sort((a, b) => {
+        const posA = a.tier !== 'clean' ? 1 : 0;
+        const posB = b.tier !== 'clean' ? 1 : 0;
+        if (posA !== posB) return posB - posA;
+        return b.updatedAt - a.updatedAt;
+      })
+      .slice(0, 2800);
+
+    const jsonText = JSON.stringify(allRecords);
+    const bytes = new TextEncoder().encode(jsonText);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    localStorage.setItem(SECRET_NIGHT_BADGE_MEMORY_KEY, btoa(binary));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function ensureNightBadgeMemoryHydrated(): void {
+  if (nightMemoryLoadedOnce || typeof window === 'undefined') return;
+  nightMemoryLoadedOnce = true;
+  try {
+    const encoded = localStorage.getItem(SECRET_NIGHT_BADGE_MEMORY_KEY);
+    if (!encoded) return;
+    const binary = atob(encoded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+    if (!Array.isArray(parsed)) return;
+    for (const raw of parsed) {
+      if (
+        raw &&
+        typeof raw === 'object' &&
+        typeof (raw as StoredVodNightMemoryRecord).id === 'string'
+      ) {
+        indexSingleNightRecordInRam(raw as StoredVodNightMemoryRecord);
+      }
+    }
+  } catch {
+    // Ignore corrupted cache
+  }
+}
+
+export function lookupVodNightMemoryStatus(params: {
+  kind: 'vod' | 'series';
+  name: string;
+  year?: string;
+  tmdbId?: string;
+}): VodNightBadgeInfo | null | undefined {
+  ensureNightBadgeMemoryHydrated();
+
+  const k = params.kind;
+  const tmdb = (params.tmdbId || '').trim();
+  let matched: StoredVodNightMemoryRecord | undefined;
+
+  if (/^\d+$/.test(tmdb) && tmdb !== '0') {
+    matched = nightMemoryIndexByToken.get(`${k}:tmdb:${tmdb}`);
+  }
+
+  const ext = extractVodTitleAliasesAndYear(params.name, params.year);
+  if (!matched && ext.year) {
+    for (const n of ext.normAliases) {
+      matched = nightMemoryIndexByToken.get(`${k}:ny:${n}:${ext.year}`);
+      if (matched) break;
+    }
+  }
+
+  if (!matched) {
+    for (const n of ext.normAliases) {
+      const cand = nightMemoryIndexByToken.get(`${k}:n:${n}`);
+      if (cand) {
+        if (ext.year && cand.year && ext.year !== cand.year) {
+          continue;
+        }
+        matched = cand;
+        break;
+      }
+    }
+  }
+
+  if (!matched) {
+    const lKey = buildVodNightLookupKey(params);
+    if (secretVodRuntimeCache.nightBadgesByKey.has(lKey)) {
+      return secretVodRuntimeCache.nightBadgesByKey.get(lKey) ?? null;
+    }
+    return undefined;
+  }
+
+  if (matched.tier === 'clean') {
+    return null;
+  }
+
+  return {
+    tier: matched.tier,
+    badge: matched.badge || tierToBadgeText(matched.tier),
+    ageRating: matched.ageRating,
+    shieldTags: matched.shieldTags,
+    overviewTr: matched.overviewTr,
+    title: matched.title,
+    originalTitle: matched.originalTitle,
+    tmdbId: matched.tmdbId,
+    year: matched.year,
+    rating: matched.rating,
+  };
+}
+
+export function lookupKnownVodBilingualAliases(params: {
+  name: string;
+  year?: string;
+  tmdbId?: string;
+}): { titleTr: string; originalTitle: string; year: string; tmdbId: string } | null {
+  ensureNightBadgeMemoryHydrated();
+  const tmdb = (params.tmdbId || '').trim();
+  let rec: StoredVodNightMemoryRecord | undefined;
+  if (/^\d+$/.test(tmdb) && tmdb !== '0') {
+    rec = nightMemoryIndexByToken.get(`vod:tmdb:${tmdb}`);
+  }
+  const ext = extractVodTitleAliasesAndYear(params.name, params.year);
+  if (!rec) {
+    for (const n of ext.normAliases) {
+      rec =
+        (ext.year ? nightMemoryIndexByToken.get(`vod:ny:${n}:${ext.year}`) : undefined) ??
+        nightMemoryIndexByToken.get(`vod:n:${n}`);
+      if (rec) break;
+    }
+  }
+  if (!rec) return null;
+  return {
+    titleTr: rec.title || ext.cleanTitle,
+    originalTitle: rec.originalTitle || '',
+    year: rec.year || ext.year,
+    tmdbId: rec.tmdbId || tmdb,
+  };
+}
+
+export function exportNightMemoryForCloudVault(): CompactCloudNightBadgeEntry[] {
+  ensureNightBadgeMemoryHydrated();
+  const positive = Array.from(nightMemoryRecordsById.values())
+    .filter(
+      (r): r is StoredVodNightMemoryRecord & { tier: NeIzlesemNightTier } => r.tier !== 'clean',
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 750);
+
+  return positive.map((r) => ({
+    k: r.kind === 'series' ? 's' : 'v',
+    tr: r.tier,
+    ti: r.title,
+    ...(r.originalTitle && r.originalTitle !== r.title ? { ot: r.originalTitle } : {}),
+    ...(r.tmdbId ? { tm: r.tmdbId } : {}),
+    ...(r.year ? { yr: r.year } : {}),
+    ...(r.ageRating ? { ar: r.ageRating } : {}),
+    ...(r.rating ? { ra: r.rating } : {}),
+    ...(r.shieldTags && r.shieldTags.length > 0 ? { st: r.shieldTags.slice(0, 5) } : {}),
+    ...(r.overviewTr ? { ov: r.overviewTr.slice(0, 320) } : {}),
+    ts: r.updatedAt,
+  }));
+}
+
+export function mergeCloudNightMemoryEntries(
+  entries: ReadonlyArray<CompactCloudNightBadgeEntry> | undefined,
+): boolean {
+  if (!entries || entries.length === 0) return false;
+  ensureNightBadgeMemoryHydrated();
+  let addedOrUpdated = 0;
+
+  for (const c of entries) {
+    if (!c || !c.ti || (c.tr !== 'intense' && c.tr !== 'explicit_scene' && c.tr !== 'seductive')) {
+      continue;
+    }
+    const kind: 'vod' | 'series' = c.k === 's' ? 'series' : 'vod';
+    const recId = c.tm
+      ? `${kind}:tmdb:${c.tm}`
+      : `${kind}:norm:${foldVodTitleAscii(c.ti).replace(/[^a-z0-9]+/g, '')}:${c.yr || ''}`;
+    const existing = nightMemoryRecordsById.get(recId);
+    if (existing && existing.updatedAt >= (c.ts || 0) && existing.tier !== 'clean') {
+      continue;
+    }
+
+    const aliasSet = new Set<string>();
+    for (const rawT of [c.ti, c.ot || '']) {
+      if (!rawT) continue;
+      for (const n of extractVodTitleAliasesAndYear(rawT, c.yr).normAliases) {
+        aliasSet.add(n);
+      }
+    }
+
+    const rec: StoredVodNightMemoryRecord = {
+      id: recId,
+      kind,
+      tier: c.tr,
+      badge: tierToBadgeText(c.tr),
+      ageRating: c.ar || '',
+      shieldTags: Array.isArray(c.st) ? c.st : [],
+      overviewTr: c.ov || '',
+      title: c.ti,
+      ...(c.ot ? { originalTitle: c.ot } : {}),
+      ...(c.tm ? { tmdbId: c.tm } : {}),
+      year: c.yr || '',
+      rating: c.ra || '',
+      aliasNorms: Array.from(aliasSet),
+      updatedAt: typeof c.ts === 'number' && c.ts > 0 ? c.ts : Date.now(),
+    };
+    indexSingleNightRecordInRam(rec);
+    addedOrUpdated += 1;
+  }
+
+  if (addedOrUpdated > 0) {
+    persistNightMemoryToLocalStorage();
+    return true;
+  }
+  return false;
 }
 
 export function getNightBadgeVisualClasses(tier: NeIzlesemNightTier): string {
@@ -421,10 +789,27 @@ export function getNightBadgeVisualClasses(tier: NeIzlesemNightTier): string {
   return 'border-amber-400/80 bg-amber-950/95 text-amber-100 hover:border-amber-300 hover:bg-amber-900/95';
 }
 
+type RawServerBadgeEvalResponse = {
+  tier: NeIzlesemNightTier | 'clean';
+  badge: string;
+  ageRating: string;
+  shieldTags: string[];
+  overviewTr: string;
+  title: string;
+  originalTitle?: string;
+  tmdbId?: string;
+  year: string;
+  rating: string;
+} | null;
+
 export async function fetchVodNightBadgesBatchClient(
   candidates: VodNightBatchCandidate[],
-): Promise<Record<string, VodNightBadgeInfo | null>> {
-  if (candidates.length === 0) return {};
+): Promise<{
+  badges: Record<string, VodNightBadgeInfo | null>;
+  learnedPositiveCount: number;
+}> {
+  if (candidates.length === 0) return { badges: {}, learnedPositiveCount: 0 };
+  ensureNightBadgeMemoryHydrated();
   const customTmdb = getSavedCustomTmdbApiKey();
 
   try {
@@ -433,23 +818,92 @@ export async function fetchVodNightBadgesBatchClient(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         tmdbKey: customTmdb,
-        items: candidates.slice(0, 16),
+        items: candidates.slice(0, 32),
       }),
     });
     const data = (await res.json()) as {
       ok?: boolean;
-      badges?: Record<string, VodNightBadgeInfo | null>;
+      badges?: Record<string, RawServerBadgeEvalResponse>;
     };
-    const out = data?.ok && data.badges && typeof data.badges === 'object' ? data.badges : {};
+    const rawMap = data?.ok && data.badges && typeof data.badges === 'object' ? data.badges : {};
+    const out: Record<string, VodNightBadgeInfo | null> = {};
+    let learnedAny = false;
+    let learnedPositiveCount = 0;
+
     for (const c of candidates) {
-      const val = Object.prototype.hasOwnProperty.call(out, c.lookupKey)
-        ? out[c.lookupKey] ?? null
+      const rawVal = Object.prototype.hasOwnProperty.call(rawMap, c.lookupKey)
+        ? rawMap[c.lookupKey] ?? null
         : null;
-      secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, val);
+
+      if (!rawVal) {
+        secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
+        out[c.lookupKey] = null;
+        continue;
+      }
+
+      const aliasSet = new Set<string>();
+      for (const t of [c.title, rawVal.title, rawVal.originalTitle || '']) {
+        if (!t) continue;
+        for (const n of extractVodTitleAliasesAndYear(t, rawVal.year || c.year).normAliases) {
+          aliasSet.add(n);
+        }
+      }
+
+      const recId = rawVal.tmdbId
+        ? `${c.kind}:tmdb:${rawVal.tmdbId}`
+        : `${c.kind}:norm:${
+            Array.from(aliasSet)[0] || foldVodTitleAscii(c.title).replace(/[^a-z0-9]+/g, '')
+          }:${rawVal.year || c.year || ''}`;
+
+      const storedRec: StoredVodNightMemoryRecord = {
+        id: recId,
+        kind: c.kind,
+        tier: rawVal.tier,
+        badge: rawVal.tier === 'clean' ? '' : rawVal.badge || tierToBadgeText(rawVal.tier),
+        ageRating: rawVal.ageRating || '',
+        shieldTags: Array.isArray(rawVal.shieldTags) ? rawVal.shieldTags : [],
+        overviewTr: rawVal.overviewTr || '',
+        title: rawVal.title || c.title,
+        ...(rawVal.originalTitle ? { originalTitle: rawVal.originalTitle } : {}),
+        ...(rawVal.tmdbId ? { tmdbId: rawVal.tmdbId } : {}),
+        year: rawVal.year || c.year || '',
+        rating: rawVal.rating || '',
+        aliasNorms: Array.from(aliasSet),
+        updatedAt: Date.now(),
+      };
+
+      indexSingleNightRecordInRam(storedRec);
+      learnedAny = true;
+
+      if (rawVal.tier === 'clean') {
+        secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, null);
+        out[c.lookupKey] = null;
+      } else {
+        learnedPositiveCount += 1;
+        const info: VodNightBadgeInfo = {
+          tier: rawVal.tier,
+          badge: storedRec.badge,
+          ageRating: storedRec.ageRating,
+          shieldTags: storedRec.shieldTags,
+          overviewTr: storedRec.overviewTr,
+          title: storedRec.title,
+          originalTitle: storedRec.originalTitle,
+          tmdbId: storedRec.tmdbId,
+          year: storedRec.year,
+          rating: storedRec.rating,
+        };
+        secretVodRuntimeCache.nightBadgesByKey.set(c.lookupKey, info);
+        out[c.lookupKey] = info;
+      }
     }
-    return out;
+
+    if (learnedAny) {
+      persistNightMemoryToLocalStorage();
+    }
+
+    return { badges: out, learnedPositiveCount };
   } catch {
-    return {};
+    return { badges: {}, learnedPositiveCount: 0 };
   }
 }
 
