@@ -5440,7 +5440,7 @@ export function serializeIptvCloudVault(input: {
     hunterSources: input.hunterSources.slice(0, MAX_IPTV_HUNTER_SOURCES_POOL),
     favorites: input.favorites.slice(0, MAX_IPTV_FAVORITES_POOL),
     ...(input.nightMemory && input.nightMemory.length > 0
-      ? { nightMemory: input.nightMemory.slice(0, 750) }
+      ? { nightMemory: input.nightMemory.slice(0, 2500) }
       : {}),
   };
 

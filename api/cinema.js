@@ -643,7 +643,23 @@ async function translateSynopsisToTurkish(rawText) {
 
 function cleanVodRawTitleForLookup(rawTitle) {
   let s = String(rawTitle || '').trim();
-  if (!s) return { cleanTitle: '', altQueries: [], extractedYear: '', studio: '', quality: '' };
+  if (!s) {
+    return {
+      cleanTitle: '',
+      altQueries: [],
+      extractedYear: '',
+      studio: '',
+      quality: '',
+      hasUncutHint: false,
+    };
+  }
+
+  const hasUncutHint = /\b(sansursuz|sansürsüz|uncut|unrated|explicit|erotik|erotic|18\+|\+18)\b/i.test(
+    s,
+  );
+  if (!s.includes(' ') && (s.match(/\./g) || []).length >= 2) {
+    s = s.replace(/\./g, ' ');
+  }
 
   const yearMatch = s.match(/(?:\(|\[|\b)(19\d{2}|20\d{2})(?:\)|\]|\b)/);
   const extractedYear = yearMatch ? yearMatch[1] : '';
@@ -653,76 +669,83 @@ function cleanVodRawTitleForLookup(rawTitle) {
   const quality = qualMatch ? qualMatch[1].toUpperCase() : '';
 
   s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(/^\d{1,3}\s*[.\-:|]\s+(?=[A-Za-zÇĞİÖŞÜçğıöşü])/, '');
   s = s.replace(
-    /^(?:(?:TR|EN|DE|FR|US|UK|VIP|VOD|FILM|DIZI|NETFLIX|DISNEY|EXXEN|BLUTV|GAIN|MUBI|ADULT|XXX|18\+|\+18|EROTIK|EROTIC)\s*[:|\-•┃\]>]+\s*)+/i,
+    /^(?:(?:TR|EN|DE|FR|IT|ES|JP|KR|US|UK|VIP|VOD|FILM|FİLM|SINEMA|SİNEMA|DIZI|DİZİ|NETFLIX|DISNEY\+?|EXXEN|BLUTV|GAIN|MUBI|AMAZON|PRIME|APPLE|HBO|MAX|TOD|TABII|YERLI|YABANCI|ADULT|XXX|18\+|\+18|EROTIK|EROTIC)\s*[:|\-•┃\]>]+\s*)+/i,
     '',
   );
+
   s = s.replace(
-    /\[(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^\]]*\]/gi,
+    /\[[^\]]*(?:4k|uhd|fhd|hd|sd|hevc|1080p|720p|tr|turkce|türkçe|dual|multi|altyaz|dublaj|orijinal|uncut|unrated|sansursuz|sansürsüz|extended|18\+|\+18|xxx|vip)[^\]]*\]/gi,
     ' ',
   );
   s = s.replace(
-    /\((?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|DUAL|MULTI|ALTYAZI|ALTYAZILI|DUBLAJ|18\+|\+18|XXX)[^)]*\)/gi,
+    /\([^)]*(?:4k|uhd|fhd|hd|sd|hevc|1080p|720p|tr|turkce|türkçe|dual|multi|altyaz|dublaj|orijinal|uncut|unrated|sansursuz|sansürsüz|extended|18\+|\+18|xxx|vip)[^)]*\)/gi,
     ' ',
   );
+
   if (extractedYear) {
     s = s.replace(new RegExp(`[\\[(]?\\b${extractedYear}\\b[\\])]?`, 'g'), ' ');
   }
   s = s.replace(
-    /\b(?:4K|UHD|2160p|1080p|FHD|720p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI)\b/gi,
+    /\b(?:4K|UHD|2160p|1080p|FHD|720p|480p|HD|SD|HEVC|H\.?265|H\.?264|x264|x265|WEB-DL|WEBRip|BluRay|BRRip|HDRip|DVDRip|DUAL|MULTI|TR\s*DUBLAJ|TURKCE\s*DUBLAJ|TÜRKÇE\s*DUBLAJ|TR\s*ALTYAZILI|TURKCE\s*ALTYAZILI|TÜRKÇE\s*ALTYAZILI|ALTYAZILI|DUBLAJ|ALTYAZI|SANSURSUZ|SANSÜRSÜZ|UNCUT|UNRATED)\b/gi,
     ' ',
   );
-  s = s.replace(/[\s|•]+$/g, '').replace(/\s+/g, ' ').trim();
+  s = s.replace(/[\s|•\-–:]+$/g, '').replace(/\s+/g, ' ').trim();
 
   const cleanTitle = s || String(rawTitle || '').trim();
   const altQueries = [cleanTitle];
-  if (/\s+[-–/]\s+/.test(cleanTitle)) {
+
+  if (/\s+(?:[-–/|]|\|)\s+/.test(cleanTitle) || cleanTitle.includes('|')) {
     const parts = cleanTitle
-      .split(/\s+[-–/]\s+/)
+      .split(/\s*[-–/|┃]\s*/)
       .map((p) => p.trim())
       .filter((p) => p.length >= 2);
-    if (parts.length === 2) {
-      altQueries.push(parts[1], parts[0]);
+    if (parts.length >= 2) {
+      altQueries.push(parts[parts.length - 1], parts[0]);
     }
+  }
+  const parenOrig = cleanTitle.match(/^(.+?)\s*\(([A-Za-z0-9'\s:,.!-]{3,45})\)$/);
+  if (parenOrig) {
+    altQueries.push(parenOrig[2].trim(), parenOrig[1].trim());
   }
 
   return {
     cleanTitle,
-    altQueries: Array.from(new Set(altQueries.filter(Boolean))),
+    altQueries: Array.from(new Set(altQueries.filter((q) => q && q.length >= 2))),
     extractedYear,
     studio,
     quality,
+    hasUncutHint,
   };
 }
 
-// -------------------------------------------------------------------------
-// Ne Izlesem Gizli Gece Modu Kademeli Etiketleme Motoru
-// Resmi yas sinirlari (NC-17, TV-MA, +18, R, 16+) x TMDB icerik etiketleri
-// -> 🔥 Cazibeli | 💋 Acik Sahne | 🔞 Yogun Erotizm
-// -------------------------------------------------------------------------
 const nightBadgeEvalCache = new Map();
 const NIGHT_BADGE_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
+const CULT_EROTIC_AUTEURS_RE =
+  /\b(Tinto\s*Brass|Zalman\s*King|Just\s*Jaeckin|Radley\s*Metzger|Russ\s*Meyer|Joe\s*D'Amato|Jesus\s*Franco|Jesús\s*Franco|Jean\s*Rollin|Walerian\s*Borowczyk|Catherine\s*Breillat|Gaspar\s*Noe|Gaspar\s*Noé|Abdellatif\s*Kechiche|Adrian\s*Lyne|Barbet\s*Schroeder|Bigas\s*Luna|Julio\s*Medem|Dae-woo\s*Kim|Park\s*Chan-wook|Lars\s*von\s*Trier)\b/i;
+
 const HEAVY_EROTIC_KW_RE =
-  /\b(eroticism|erotic|erotica|erotic\s*thriller|erotic\s*drama|erotic\s*movie|softcore|pornography|porn|porno|bdsm|sadomasochism|masochism|dominatrix|bondage|fetish|fetishism|sex\s*addiction|nymphomania|nymphomaniac|orgy|swinger|swingers|sexploitation|explicit\s*sex|graphic\s*sex|unsimulated\s*sex|sexual\s*obsession|sex\s*club|red\s*light\s*district)\b/i;
+  /\b(eroticism|erotic|erotica|erotic\s*thriller|erotic\s*drama|erotic\s*movie|erotic\s*romance|pink\s*film|roman\s*porno|softcore|hardcore|pornography|porn|porno|pornstar|porn\s*actor|porn\s*actress|adult\s*film|sex\s*film|bdsm|sadomasochism|masochism|sadism|dominatrix|dominant\s*submissive|bondage|fetish|fetishism|foot\s*fetish|sex\s*addiction|sex\s*addict|nymphomania|nymphomaniac|orgy|swinger|swingers|wife\s*swapping|cuckold|sexploitation|explicit\s*sex|graphic\s*sex|unsimulated\s*sex|sexual\s*obsession|sex\s*club|sex\s*party|sex\s*game|sex\s*toy|sex\s*slave|red\s*light\s*district|kama\s*sutra|tantra)\b/i;
 
 const EXPLICIT_SCENE_KW_RE =
-  /\b(nudity|female\s*nudity|male\s*nudity|full\s*frontal\s*nudity|frontal\s*nudity|bare\s*breasts|topless|sex\s*scene|lovemaking|making\s*love|casual\s*sex|one\s*night\s*stand|threesome|menage\s*a\s*trois|ménage\s*à\s*trois|sexual\s*awakening|sexuality|lust|prostitute|prostitution|escort|courtesan|brothel|gigolo|stripper|strip\s*club|striptease|lap\s*dance|voyeur|voyeurism|peeping\s*tom|adultery|infidelity|unfaithful|extramarital\s*affair|extra-marital\s*affair|incest|polyamory|open\s*relationship|friends\s*with\s*benefits|sugar\s*daddy|mistress|seductress)\b/i;
+  /\b(nudity|female\s*nudity|male\s*nudity|full\s*frontal\s*nudity|frontal\s*nudity|bare\s*breasts|topless|naked|sex\s*scene|sex|lovemaking|making\s*love|casual\s*sex|one\s*night\s*stand|threesome|menage\s*a\s*trois|ménage\s*à\s*trois|foursome|group\s*sex|sexual\s*awakening|sexual\s*desire|sexual\s*fantasy|sexual\s*attraction|sexual\s*relationship|sexuality|hypersexuality|lust|carnal|prostitute|prostitution|call\s*girl|hooker|escort|courtesan|concubine|brothel|whorehouse|gigolo|male\s*prostitute|stripper|strip\s*club|striptease|lap\s*dance|exotic\s*dancer|voyeur|voyeurism|peeping\s*tom|exhibitionism|adultery|infidelity|unfaithful|cheating\s*wife|cheating\s*husband|extramarital\s*affair|extra-marital\s*affair|illicit\s*affair|incest|taboo\s*sex|polyamory|open\s*marriage|open\s*relationship|friends\s*with\s*benefits|sugar\s*daddy|sugar\s*baby|mistress|seductress|cougar|older\s*woman\s*younger\s*man|older\s*man\s*younger\s*woman|forbidden\s*sex|virginity|losing\s*virginity|masturbation|orgasm|aphrodisiac)\b/i;
 
 const SEDUCTIVE_KW_RE =
-  /\b(seduction|seduce|sensuality|sensual|passion|passionate|temptation|forbidden\s*love|affair|love\s*affair|secret\s*affair|love\s*triangle|femme\s*fatale|intimacy|sexual\s*tension|provocative|desire|honeymoon|lingerie|cabaret|burlesque)\b/i;
+  /\b(seduction|seduce|seducer|sensuality|sensual|passion|passionate|temptation|forbidden\s*love|forbidden\s*desire|affair|love\s*affair|secret\s*affair|romantic\s*affair|love\s*triangle|femme\s*fatale|intimacy|intimate|sexual\s*tension|sexual\s*chemistry|provocative|desire|object\s*of\s*desire|honeymoon|lingerie|cabaret|burlesque|geisha|harem|casanova|don\s*juan|womanizer|playboy)\b/i;
 
 const HEAVY_PLOT_RE =
-  /\b(erotik|erotizm|nimfoman|bdsm|sadomazo|fetiş|fetis|cinsel\s*saplant|pornograf|erotic|eroticism|nymphomaniac|sadomasoch)\b/i;
+  /\b(erotik|erotizm|nimfoman|bdsm|sadomazo|fetiş|fetis|cinsel\s*saplant|seks\s*bağımlı|seks\s*kulüb|seks\s*oyun|grup\s*seks|pornograf|porno\s*yıldız|erotic|eroticism|erotica|nymphomaniac|sadomasoch|dominatrix|bondage|swinger|orgy|sex\s*club|sex\s*addict|sex\s*game|sex\s*slave|unsimulated|softcore|carnal\s*obsession)\b/i;
 
 const EXPLICIT_PLOT_RE =
-  /\b(çıplak|ciplak|seviş|sevisme|cinsel\s*ilişki|cinsel\s*iliski|cinsellik|yasak\s*ilişki|yasak\s*aşk|sadakatsizlik|fahişe|eskort|genelev|striptiz|tek\s*gecelik|nudity|sex\s*scene|prostitut|brothel|stripper|adultery|infidelity|extramarital)\b/i;
+  /\b(çıplak|ciplak|seviş|sevisme|cinsel\s*ilişki|cinsel\s*iliski|cinsel\s*arzu|cinsel\s*fantezi|cinsel\s*uyanış|cinsellik|seks\s*sahne|ateşli\s*gece|tek\s*gecelik|yasak\s*ilişki|yasak\s*aşk|evlilik\s*dışı|sadakatsizlik|ihanet\s*ve\s*tutku|metres|fahişe|eskort|telekız|genelev|randevuevi|striptiz|striptizci|jigolo|röntgenci|şehvet|sehvet|tensel\s*arzu|tensel\s*haz|bedensel\s*haz|nudity|naked|topless|sex\s*scene|sexual\s*desire|sexual\s*awakening|sexual\s*fantasy|sexual\s*affair|sexual\s*obsession|sexual\s*encounter|explicit\s*passion|prostitut|call\s*girl|courtesan|escort|brothel|stripper|striptease|gigolo|adultery|infidelity|extramarital|illicit\s*affair|forbidden\s*affair|threesome|menage\s*a\s*trois|voyeur|lustful|carnal\s*desire|one-night\s*stand|one\s*night\s*stand)\b/i;
 
 const SEDUCTIVE_PLOT_RE =
-  /\b(baştan\s*çıkar|bastan\s*cikar|cazibe|tutkulu\s*bir|ihtiras|yasak\s*arzu|seduct|sensual|forbidden\s*passion|steamy)\b/i;
+  /\b(baştan\s*çıkar|bastan\s*cikar|cazibe|tutkulu\s*bir\s*ilişki|tutkulu\s*bir\s*aşk|tutku\s*ve\s*arzu|ihtiras|yasak\s*arzu|yasak\s*tutku|ateşli\s*bir|gizli\s*ilişki|gizli\s*aşk|kaçamak|kacamak|seduce|seduction|seductive|sensual|sensuality|steamy|provocative|forbidden\s*passion|forbidden\s*desire|forbidden\s*romance|passionate\s*affair|love\s*affair|secret\s*lover|sexual\s*tension|temptation|intimate\s*relationship|desire\s*and\s*passion)\b/i;
 
 const EXPLICIT_FOLDER_OR_TITLE_RE =
-  /\b(adult|adults|xxx|18\+|\+18|erotik|erotic|erotica|nsfw|porn|porno|onlyfans|playboy|penthouse|brazzers|dorcel|private|vixen|tushy|blacked|wicked|vivid|bangbros)\b/i;
+  /\b(adult|adults|xxx|18\+|\+18|erotik|erotic|erotica|nsfw|porn|porno|onlyfans|playboy|penthouse|brazzers|dorcel|private|vixen|tushy|blacked|wicked|vivid|bangbros|emmanuelle|kama\s*sutra|caligula|nymphomaniac)\b/i;
 
 function extractNormalizedCertFromTmdb(detail, isSeries) {
   let certTier = '';
@@ -735,7 +758,7 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
   const applyCertCode = (country, rawCode) => {
     const code = String(rawCode || '').trim().toUpperCase();
     if (!code) return;
-    if (code === 'NC-17' || code === 'X' || code === 'XXX') {
+    if (code === 'NC-17' || code === 'X' || code === 'XXX' || code === 'R18') {
       certTier = 'nc17';
       ageRating = 'NC-17 (+18)';
       return;
@@ -746,7 +769,11 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
       code === '18+' ||
       code === '+18' ||
       code === 'R18+' ||
-      code === 'FSK 18'
+      code === 'R-18' ||
+      code === 'FSK 18' ||
+      code === 'VM18' ||
+      code === 'INTERDIT AUX MOINS DE 18 ANS' ||
+      code === '19'
     ) {
       if (certTier !== 'nc17') {
         certTier = isSeries && code === 'TV-MA' ? 'tvma' : '18';
@@ -754,14 +781,23 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
       }
       return;
     }
-    if (country === 'US' && code === 'R') {
+    if (code === 'R' && (country === 'US' || !certTier)) {
       if (!certTier || certTier === '16') {
         certTier = 'r';
         ageRating = 'R (+18)';
       }
       return;
     }
-    if (code === '16' || code === '16+' || code === '15') {
+    if (
+      code === '16' ||
+      code === '16+' ||
+      code === '15' ||
+      code === '15+' ||
+      code === 'FSK 16' ||
+      code === 'VM14' ||
+      code === 'MA15+' ||
+      code === 'R15+'
+    ) {
       if (!certTier) {
         certTier = '16';
         ageRating = '16+';
@@ -773,20 +809,31 @@ function extractNormalizedCertFromTmdb(detail, isSeries) {
     const list = Array.isArray(detail?.content_ratings?.results)
       ? detail.content_ratings.results
       : [];
-    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'KR', 'ES'];
+    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'IT', 'ES', 'KR', 'JP', 'AU', 'BR'];
     for (const cc of priorityCountries) {
       const hit = list.find((r) => String(r?.iso_3166_1 || '').toUpperCase() === cc);
       if (hit?.rating) applyCertCode(cc, hit.rating);
+    }
+    for (const item of list) {
+      if (item?.rating) applyCertCode(String(item.iso_3166_1 || '').toUpperCase(), item.rating);
     }
   } else {
     const list = Array.isArray(detail?.release_dates?.results)
       ? detail.release_dates.results
       : [];
-    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'KR', 'ES'];
+    const priorityCountries = ['TR', 'US', 'GB', 'DE', 'FR', 'IT', 'ES', 'KR', 'JP', 'AU', 'BR'];
     for (const cc of priorityCountries) {
       const hit = list.find((r) => String(r?.iso_3166_1 || '').toUpperCase() === cc);
       if (Array.isArray(hit?.release_dates)) {
         for (const rd of hit.release_dates) {
+          if (rd?.certification) applyCertCode(cc, rd.certification);
+        }
+      }
+    }
+    for (const item of list) {
+      const cc = String(item?.iso_3166_1 || '').toUpperCase();
+      if (Array.isArray(item?.release_dates)) {
+        for (const rd of item.release_dates) {
           if (rd?.certification) applyCertCode(cc, rd.certification);
         }
       }
@@ -803,15 +850,19 @@ function computeNeIzlesemTierFromSignals({
   keywordNames,
   genreIds,
   plotText,
+  directorText,
+  hasUncutHint,
+  hasCinemetaEroticGenre,
 }) {
   const kwJoined = (keywordNames || []).join(' | ');
   const plot = String(plotText || '');
+  const isEroticAuteur = CULT_EROTIC_AUTEURS_RE.test(String(directorText || ''));
 
-  const isFamilyOrKids =
+  const isFamilyKidsOrAnim =
     !isAdultFlag &&
     Array.isArray(genreIds) &&
-    (genreIds.includes(10751) || genreIds.includes(10762));
-  if (isFamilyOrKids) {
+    (genreIds.includes(10751) || genreIds.includes(10762) || genreIds.includes(16));
+  if (isFamilyKidsOrAnim) {
     return null;
   }
 
@@ -825,31 +876,51 @@ function computeNeIzlesemTierFromSignals({
 
   const shieldTags = [];
   if (ageRating) shieldTags.push(ageRating);
-  if (/\b(nudity|bare\s*breasts|topless|frontal)\b/i.test(kwJoined) || /\b(çıplak|ciplak)\b/i.test(plot)) {
+  if (hasUncutHint) shieldTags.push('Sansursuz / Uncut');
+  if (
+    /\b(nudity|bare\s*breasts|topless|frontal|naked)\b/i.test(kwJoined) ||
+    /\b(çıplak|ciplak|nudity|naked|topless)\b/i.test(plot)
+  ) {
     shieldTags.push('Ciplaklik');
   }
   if (
     /\b(sex\s*scene|explicit\s*sex|graphic\s*sex|lovemaking|casual\s*sex|one\s*night\s*stand|threesome|orgy)\b/i.test(
       kwJoined,
     ) ||
-    /\b(seviş|cinsel\s*ilişki)\b/i.test(plot)
+    /\b(seviş|cinsel\s*ilişki|sex\s*scene|sexual\s*encounter|threesome|one-night\s*stand)\b/i.test(
+      plot,
+    )
   ) {
     shieldTags.push('Acik Cinsellik');
   }
-  if (/\b(bdsm|bondage|fetish|dominatrix|sadomasoch)\b/i.test(kwJoined) || /\b(bdsm|fetiş)\b/i.test(plot)) {
+  if (
+    /\b(bdsm|bondage|fetish|dominatrix|sadomasoch)\b/i.test(kwJoined) ||
+    /\b(bdsm|fetiş|fetis|dominatrix|bondage|sadomasoch)\b/i.test(plot)
+  ) {
     shieldTags.push('BDSM / Fetis');
   }
   if (
-    /\b(affair|adultery|infidelity|unfaithful|forbidden\s*love|love\s*triangle)\b/i.test(kwJoined) ||
-    /\b(yasak\s*aşk|yasak\s*ilişki|sadakatsizlik)\b/i.test(plot)
+    /\b(affair|adultery|infidelity|unfaithful|forbidden\s*love|love\s*triangle|mistress)\b/i.test(
+      kwJoined,
+    ) ||
+    /\b(yasak\s*aşk|yasak\s*ilişki|sadakatsizlik|metres|adultery|infidelity|extramarital|illicit\s*affair)\b/i.test(
+      plot,
+    )
   ) {
     shieldTags.push('Yasak Iliski');
   }
-  if (/\b(stripper|striptease|brothel|prostitut|escort|courtesan)\b/i.test(kwJoined)) {
+  if (
+    /\b(stripper|striptease|brothel|prostitut|escort|courtesan|gigolo)\b/i.test(kwJoined) ||
+    /\b(striptiz|eskort|fahişe|genelev|jigolo|stripper|prostitut|escort|brothel|courtesan)\b/i.test(
+      plot,
+    )
+  ) {
     shieldTags.push('Gece Hayati / Striptiz');
   }
   if (
-    /\b(seduction|sensual|passion|femme\s*fatale|sexual\s*tension|temptation)\b/i.test(kwJoined) ||
+    /\b(seduction|sensual|passion|femme\s*fatale|sexual\s*tension|temptation|lust)\b/i.test(
+      kwJoined,
+    ) ||
     hasSeductivePlot
   ) {
     shieldTags.push('Bastan Cikarma & Tutku');
@@ -858,19 +929,26 @@ function computeNeIzlesemTierFromSignals({
   const isMatureCert =
     certTier === 'nc17' || certTier === '18' || certTier === 'tvma' || certTier === 'r';
   const hasRomanceDramaThriller =
-    Array.isArray(genreIds) &&
-    (genreIds.includes(10749) || genreIds.includes(18) || genreIds.includes(53));
+    !Array.isArray(genreIds) ||
+    genreIds.length === 0 ||
+    genreIds.includes(10749) ||
+    genreIds.includes(18) ||
+    genreIds.includes(53) ||
+    genreIds.includes(9648);
   const hasRomance = Array.isArray(genreIds) && genreIds.includes(10749);
-  const hasPureActionWarHorror =
+  const hasPureWarDoc =
     Array.isArray(genreIds) &&
-    (genreIds.includes(27) || genreIds.includes(10752) || genreIds.includes(16));
+    (genreIds.includes(10752) || genreIds.includes(99)) &&
+    !hasRomance;
 
   if (
     isAdultFlag ||
     certTier === 'nc17' ||
+    hasCinemetaEroticGenre ||
     heavyKwHits.length >= 1 ||
-    (sceneKwHits.length >= 3 && isMatureCert) ||
-    (hasHeavyPlot && (isMatureCert || sceneKwHits.length >= 1))
+    hasHeavyPlot ||
+    (isEroticAuteur && (sceneKwHits.length >= 1 || hasExplicitPlot || hasRomanceDramaThriller)) ||
+    (sceneKwHits.length >= 3 && (isMatureCert || hasUncutHint))
   ) {
     if (!shieldTags.includes('Yogun Erotizm')) {
       shieldTags.splice(ageRating ? 1 : 0, 0, 'Yogun Erotizm');
@@ -885,8 +963,9 @@ function computeNeIzlesemTierFromSignals({
 
   if (
     sceneKwHits.length >= 1 ||
-    (hasExplicitPlot && (isMatureCert || certTier === '16')) ||
-    (seductiveKwHits.length >= 2 && (certTier === '18' || certTier === 'tvma'))
+    (hasExplicitPlot && !hasPureWarDoc) ||
+    (hasUncutHint && (hasSeductivePlot || seductiveKwHits.length >= 1 || hasRomanceDramaThriller)) ||
+    (seductiveKwHits.length >= 2 && (isMatureCert || certTier === '16'))
   ) {
     if (shieldTags.length <= (ageRating ? 1 : 0)) {
       shieldTags.push('Acik Sahne');
@@ -901,8 +980,8 @@ function computeNeIzlesemTierFromSignals({
 
   if (
     (seductiveKwHits.length >= 1 && (Boolean(certTier) || hasRomanceDramaThriller)) ||
-    (hasSeductivePlot && hasRomanceDramaThriller) ||
-    (isMatureCert && hasRomance && !hasPureActionWarHorror)
+    (hasSeductivePlot && hasRomanceDramaThriller && !hasPureWarDoc) ||
+    (isMatureCert && hasRomance && !hasPureWarDoc)
   ) {
     if (shieldTags.length <= (ageRating ? 1 : 0)) {
       shieldTags.push('Romantik Cazibe');
@@ -916,6 +995,49 @@ function computeNeIzlesemTierFromSignals({
   }
 
   return null;
+}
+
+function pickBestTmdbSearchHit(sList, queryText, targetYear) {
+  if (!Array.isArray(sList) || sList.length === 0) return null;
+  const qNorm = normalizeTitleKey(queryText);
+
+  let bestItem = sList[0];
+  let bestScore = -1000;
+
+  for (let idx = 0; idx < Math.min(sList.length, 8); idx += 1) {
+    const it = sList[idx];
+    if (!it?.id) continue;
+    let score = 50 - idx * 4;
+
+    const tNorm = normalizeTitleKey(it.title || it.name || '');
+    const origNorm = normalizeTitleKey(it.original_title || it.original_name || '');
+    const hitYear = String(it.release_date || it.first_air_date || '').slice(0, 4);
+
+    if (qNorm && (tNorm === qNorm || origNorm === qNorm)) {
+      score += 120;
+    } else if (
+      qNorm &&
+      ((tNorm && tNorm.includes(qNorm)) || (origNorm && origNorm.includes(qNorm)))
+    ) {
+      score += 45;
+    }
+
+    if (targetYear && hitYear) {
+      const diff = Math.abs(Number(targetYear) - Number(hitYear));
+      if (diff === 0) score += 110;
+      else if (diff === 1) score += 65;
+      else score -= 95;
+    }
+
+    if (it.adult) score += 35;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestItem = it;
+    }
+  }
+
+  return bestItem;
 }
 
 async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
@@ -956,7 +1078,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     return null;
   }
 
-  const cacheKey = `${kind}|${rawTmdbId}|${normalizeTitleKey(parsed.cleanTitle)}|${year}`;
+  const cacheKey = `v2|${kind}|${rawTmdbId}|${normalizeTitleKey(parsed.cleanTitle)}|${year}`;
   const cached = nightBadgeEvalCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return cached.value;
@@ -985,14 +1107,48 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
         sData = await fetchJsonWithTimeout(retryUrl, 3600);
         sList = Array.isArray(sData?.results) ? sData.results : [];
       }
-      if (sList[0]?.id) {
-        resolvedId = String(sList[0].id);
+      if (sList.length === 0) {
+        const enRetryUrl = `https://api.themoviedb.org/3/search/${tmdbType}?api_key=${encodeURIComponent(
+          tmdbKey,
+        )}&language=en-US&include_adult=true&query=${encodeURIComponent(q)}`;
+        sData = await fetchJsonWithTimeout(enRetryUrl, 3600);
+        sList = Array.isArray(sData?.results) ? sData.results : [];
+      }
+      const picked = pickBestTmdbSearchHit(sList, q, year);
+      if (picked?.id) {
+        resolvedId = String(picked.id);
         break;
       }
     }
   }
 
   if (!resolvedId) {
+    if (inlinePlot) {
+      const inlineEval = computeNeIzlesemTierFromSignals({
+        isAdultFlag: false,
+        certTier: '',
+        ageRating: '',
+        keywordNames: [],
+        genreIds: [],
+        plotText: inlinePlot,
+        directorText: '',
+        hasUncutHint: parsed.hasUncutHint,
+        hasCinemetaEroticGenre: false,
+      });
+      if (inlineEval) {
+        const trInline = await translateSynopsisToTurkish(inlinePlot);
+        return {
+          tier: inlineEval.tier,
+          badge: inlineEval.badge,
+          ageRating: inlineEval.ageRating,
+          shieldTags: inlineEval.shieldTags,
+          overviewTr: trInline,
+          title: parsed.cleanTitle || rawTitle,
+          year,
+          rating: '',
+        };
+      }
+    }
     nightBadgeEvalCache.set(cacheKey, {
       value: null,
       expiresAt: Date.now() + NIGHT_BADGE_CACHE_TTL_MS,
@@ -1001,12 +1157,14 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   }
 
   const appendFields =
-    tmdbType === 'tv' ? 'keywords,content_ratings' : 'keywords,release_dates';
+    tmdbType === 'tv'
+      ? 'keywords,content_ratings,translations,external_ids,credits'
+      : 'keywords,release_dates,translations,external_ids,credits';
   const detUrl = `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
     resolvedId,
   )}?api_key=${encodeURIComponent(tmdbKey)}&language=tr-TR&append_to_response=${appendFields}`;
 
-  const detail = await fetchJsonWithTimeout(detUrl, 4200);
+  const detail = await fetchJsonWithTimeout(detUrl, 4500);
   if (!detail || typeof detail !== 'object') {
     return null;
   }
@@ -1020,13 +1178,69 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     ? detail.genres.map((g) => Number(g?.id)).filter((n) => Number.isFinite(n))
     : [];
   const certInfo = extractNormalizedCertFromTmdb(detail, tmdbType === 'tv');
-  const rawOverview = String(detail.overview || inlinePlot || '').trim();
+
+  const translationsArr = Array.isArray(detail?.translations?.translations)
+    ? detail.translations.translations
+    : [];
+  const trTrans = translationsArr.find((t) => String(t?.iso_639_1 || '').toLowerCase() === 'tr');
+  const enTrans = translationsArr.find((t) => String(t?.iso_639_1 || '').toLowerCase() === 'en');
+
+  const trOverviewRaw = String(detail.overview || trTrans?.data?.overview || '').trim();
+  const enOverviewRaw = String(enTrans?.data?.overview || '').trim();
+  const trTagline = String(detail.tagline || trTrans?.data?.tagline || '').trim();
+  const enTagline = String(enTrans?.data?.tagline || '').trim();
+
+  const crewList = Array.isArray(detail?.credits?.crew) ? detail.credits.crew : [];
+  const directorNames = crewList
+    .filter((c) => c?.job === 'Director')
+    .map((c) => String(c?.name || '').trim())
+    .filter(Boolean)
+    .join(', ');
+
+  const imdbIdFromTmdb = String(
+    detail?.imdb_id || detail?.external_ids?.imdb_id || '',
+  )
+    .trim()
+    .toLowerCase();
+
+  const combinedPlotForSignals = [
+    trOverviewRaw,
+    enOverviewRaw,
+    trTagline,
+    enTagline,
+    inlinePlot,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  let hasCinemetaEroticGenre = false;
+  let cmFallbackDescription = '';
+
+  if (
+    imdbIdFromTmdb &&
+    /^tt\d+$/i.test(imdbIdFromTmdb) &&
+    keywordNames.length === 0 &&
+    combinedPlotForSignals.length < 45
+  ) {
+    const cmType = kind === 'series' ? 'series' : 'movie';
+    const cmData = await fetchJsonWithTimeout(
+      `https://v3-cinemeta.strem.io/meta/${cmType}/${encodeURIComponent(imdbIdFromTmdb)}.json`,
+      2800,
+    );
+    const cmGenres = Array.isArray(cmData?.meta?.genres) ? cmData.meta.genres : [];
+    if (cmGenres.some((g) => /erotic|adult/i.test(String(g || '')))) {
+      hasCinemetaEroticGenre = true;
+    }
+    if (cmData?.meta?.description) {
+      cmFallbackDescription = String(cmData.meta.description).trim();
+    }
+  }
 
   const resolvedTitle = String(
-    detail.title || detail.name || parsed.cleanTitle || rawTitle,
+    detail.title || detail.name || trTrans?.data?.title || parsed.cleanTitle || rawTitle,
   ).trim();
   const resolvedOriginalTitle = String(
-    detail.original_title || detail.original_name || '',
+    detail.original_title || detail.original_name || enTrans?.data?.title || '',
   ).trim();
   const resolvedYear = String(
     detail.release_date || detail.first_air_date || year || '',
@@ -1042,7 +1256,10 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     ageRating: certInfo.ageRating,
     keywordNames,
     genreIds,
-    plotText: `${rawOverview} ${inlinePlot}`,
+    plotText: `${combinedPlotForSignals} ${cmFallbackDescription}`,
+    directorText: directorNames,
+    hasUncutHint: parsed.hasUncutHint,
+    hasCinemetaEroticGenre,
   });
 
   if (!tierEval) {
@@ -1058,7 +1275,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
       year: resolvedYear,
       rating: resolvedRating,
     };
-    if (nightBadgeEvalCache.size > 4000) {
+    if (nightBadgeEvalCache.size > 6000) {
       const firstK = nightBadgeEvalCache.keys().next().value;
       if (firstK) nightBadgeEvalCache.delete(firstK);
     }
@@ -1069,18 +1286,10 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     return cleanValue;
   }
 
-  let overviewTr = rawOverview;
-  if (!overviewTr) {
-    const enDet = await fetchJsonWithTimeout(
-      `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
-        resolvedId,
-      )}?api_key=${encodeURIComponent(tmdbKey)}&language=en-US`,
-      3400,
-    );
-    if (enDet?.overview) {
-      overviewTr = await translateSynopsisToTurkish(String(enDet.overview));
-    }
-  } else if (!looksAlreadyTurkishText(overviewTr)) {
+  let overviewTr = trOverviewRaw || inlinePlot;
+  if (!overviewTr && (enOverviewRaw || cmFallbackDescription)) {
+    overviewTr = await translateSynopsisToTurkish(enOverviewRaw || cmFallbackDescription);
+  } else if (overviewTr && !looksAlreadyTurkishText(overviewTr)) {
     overviewTr = await translateSynopsisToTurkish(overviewTr);
   }
 

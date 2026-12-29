@@ -17,7 +17,7 @@ import {
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v1';
+const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v2';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
 const DEFAULT_FALLBACK_TMDB_API_KEY = '1686a512f225cfc665c2ffbb6009dec8';
@@ -567,7 +567,7 @@ function persistNightMemoryToLocalStorage(): void {
         if (posA !== posB) return posB - posA;
         return b.updatedAt - a.updatedAt;
       })
-      .slice(0, 2800);
+      .slice(0, 20000);
 
     const jsonText = JSON.stringify(allRecords);
     const bytes = new TextEncoder().encode(jsonText);
@@ -707,7 +707,7 @@ export function exportNightMemoryForCloudVault(): CompactCloudNightBadgeEntry[] 
       (r): r is StoredVodNightMemoryRecord & { tier: NeIzlesemNightTier } => r.tier !== 'clean',
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 750);
+    .slice(0, 2500);
 
   return positive.map((r) => ({
     k: r.kind === 'series' ? 's' : 'v',

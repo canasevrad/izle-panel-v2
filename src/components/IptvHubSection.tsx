@@ -2751,7 +2751,7 @@ export function IptvHubSection({
 
     const sorted = sortIptvItemsPreservingBatches(working, prioritizeTrFolders);
     const capped =
-      q || onlyShowFavItems || onlyShowNightBadgedVods ? sorted.slice(0, 1500) : sorted;
+      q || onlyShowFavItems || onlyShowNightBadgedVods ? sorted.slice(0, 2500) : sorted;
 
     if (!prioritizeFavItems || onlyShowFavItems || favoriteByLookupKeyMap.size === 0) {
       return capped;
@@ -2840,7 +2840,7 @@ export function IptvHubSection({
         if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
         return true;
       })
-      .slice(0, 1500);
+      .slice(0, 2500);
 
     if (!prioritizeFavItems || favoriteByLookupKeyMap.size === 0) {
       return filtered;
@@ -3055,6 +3055,81 @@ export function IptvHubSection({
   }, [browseKind, isSecretSessionUnlocked, items, readNightBadgeForCatalogItem]);
 
   useEffect(() => {
+    if (
+      !isSecretSessionUnlocked ||
+      isHidden ||
+      isGlobalSearchActive ||
+      isLoadingItems ||
+      isLoadingMoreItems ||
+      (browseKind !== 'vod' && browseKind !== 'series')
+    ) {
+      return;
+    }
+    const srv = selectedServerRef.current;
+    if (
+      !srv ||
+      !isApiCatalogIptvServer(srv) ||
+      !selectedFolderId ||
+      !contextKey ||
+      !folderPagination?.hasMoreOnServer ||
+      items.length >= 2000
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    const itemCacheKey = `${contextKey}::${selectedFolderId}`;
+
+    void (async () => {
+      setIsLoadingMoreItems(true);
+      const res =
+        srv.kind === 'portal'
+          ? await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
+              startPage: folderPagination.nextPortalPage ?? 9,
+              pages: 12,
+            })
+          : await fetchXtreamCategoryItems(srv, browseKind, selectedFolderId, {
+              offset: folderPagination.nextOffset,
+              limit: Math.max(600, 2000 - items.length),
+            });
+      setIsLoadingMoreItems(false);
+      if (cancelled || !res.ok) return;
+
+      const currentMaxBatch = items.reduce((mx, it) => Math.max(mx, it.pageBatch ?? 0), 0);
+      const uniqueNew = deduplicateCatalogItems(items, res.items, currentMaxBatch + 1);
+      const mergedItems = uniqueNew.length > 0 ? [...items, ...uniqueNew] : items;
+      const nextMeta: IptvFolderPaginationMeta = {
+        totalAvailable:
+          uniqueNew.length > 0 && res.hasMore
+            ? Math.max(res.totalAvailable, mergedItems.length)
+            : mergedItems.length,
+        hasMoreOnServer: uniqueNew.length > 0 && res.hasMore,
+        nextOffset: res.nextOffset,
+        nextPortalPage: uniqueNew.length > 0 ? res.nextPortalPage : null,
+      };
+      iptvRuntimeCache.itemsByContextFolder.set(itemCacheKey, mergedItems);
+      iptvRuntimeCache.paginationByContextFolder.set(itemCacheKey, nextMeta);
+      setItems(mergedItems);
+      setFolderPagination(nextMeta);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    browseKind,
+    contextKey,
+    folderPagination,
+    isGlobalSearchActive,
+    isHidden,
+    isLoadingItems,
+    isLoadingMoreItems,
+    isSecretSessionUnlocked,
+    items,
+    selectedFolderId,
+  ]);
+
+  useEffect(() => {
     if (!isSecretSessionUnlocked || isHidden) return;
 
     const fullFolderSource = isGlobalSearchActive ? sortedGlobalResults : items;
@@ -3062,7 +3137,7 @@ export function IptvHubSection({
 
     const combinedScanQueue = [
       ...activeRenderedList,
-      ...fullFolderSource.slice(0, 420),
+      ...fullFolderSource.slice(0, 2000),
     ];
 
     const pendingMap = new Map<string, VodNightBatchCandidate>();
