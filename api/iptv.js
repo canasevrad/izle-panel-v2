@@ -3024,6 +3024,9 @@ export default async function handler(req, res) {
           .toLowerCase()
           .replace(/[^a-z0-9]/g, '') || 'mp4';
         const ratingVal = Number.parseFloat(String(raw?.rating || '0'));
+        const inlinePlot = String(raw?.plot || raw?.description || '').trim();
+        const inlineGenre = String(raw?.genre || raw?.category_name || '').trim();
+        const inlineTmdb = String(raw?.tmdb || raw?.tmdb_id || '').trim();
         return {
           id: `vod:${streamId}`,
           kind: 'vod',
@@ -3035,6 +3038,9 @@ export default async function handler(req, res) {
           streamUrl: `${cleanHost}/movie/${encodeURIComponent(username)}/${encodeURIComponent(
             password,
           )}/${streamId}.${ext}`,
+          ...(inlinePlot ? { plot: inlinePlot } : {}),
+          ...(inlineGenre ? { genre: inlineGenre } : {}),
+          ...(/^\d+$/.test(inlineTmdb) && inlineTmdb !== '0' ? { tmdbId: inlineTmdb } : {}),
         };
       })
       .filter(Boolean);
@@ -3198,6 +3204,62 @@ export default async function handler(req, res) {
       ok: true,
       totalMatched: scoredMatches.length,
       items,
+    });
+  }
+
+  // 4c. Xtream Tekil VOD Film Detayi (Konu / Oyuncular / Yonetmen / Sure / TMDB ID)
+  if (action === 'vod_info') {
+    const host = firstParam(req.query?.host);
+    const username = firstParam(req.query?.username);
+    const password = firstParam(req.query?.password);
+    const rawVodId = firstParam(req.query?.vodId).replace(/^vod:/i, '').trim();
+
+    if (!rawVodId) {
+      return res.status(200).json({ ok: false, error: 'vodId gerekli.' });
+    }
+
+    const apiRes = await fetchXtreamJson(
+      host,
+      username,
+      password,
+      `action=get_vod_info&vod_id=${encodeURIComponent(rawVodId)}`,
+      6500,
+    );
+
+    if (!apiRes.ok || !apiRes.data || typeof apiRes.data !== 'object') {
+      return res.status(200).json({
+        ok: false,
+        error: apiRes.error || 'VOD detayi alinamadi.',
+      });
+    }
+
+    const info = apiRes.data.info || {};
+    const movieData = apiRes.data.movie_data || {};
+    const rawTmdb = String(info.tmdb_id || movieData.tmdb_id || '').trim();
+    const rawRating = Number.parseFloat(String(info.rating || '0'));
+
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).json({
+      ok: true,
+      info: {
+        title: String(info.name || movieData.name || '').trim(),
+        originalTitle: String(info.o_name || '').trim(),
+        plot: String(info.plot || info.description || '').trim(),
+        cast: String(info.actors || info.cast || '').trim(),
+        director: String(info.director || '').trim(),
+        genre: String(info.genre || '').trim(),
+        duration: String(info.duration || '').trim(),
+        year: String(info.releasedate || info.release_date || '').slice(0, 4),
+        rating: rawRating > 0 ? rawRating.toFixed(1) : '',
+        country: String(info.country || '').trim(),
+        tmdbId: /^\d+$/.test(rawTmdb) && rawTmdb !== '0' ? rawTmdb : '',
+        poster: String(info.movie_image || info.cover_big || '').trim(),
+        backdrop: Array.isArray(info.backdrop_path)
+          ? String(info.backdrop_path[0] || '').trim()
+          : typeof info.backdrop_path === 'string'
+          ? info.backdrop_path.trim()
+          : '',
+      },
     });
   }
 
@@ -3816,6 +3878,9 @@ export default async function handler(req, res) {
         const ratingNum = Number.parseFloat(
           String(raw?.rating_imdb || raw?.rating_kinopoisk || '0'),
         );
+        const portalActors = String(raw?.actors || '').trim();
+        const portalDirector = String(raw?.director || '').trim();
+        const portalGenre = String(raw?.genres_str || '').trim();
         return {
           id: `pvod:${itemId}`,
           kind: 'vod',
@@ -3826,6 +3891,9 @@ export default async function handler(req, res) {
           ext: 'mp4',
           streamUrl: vodUrls.streamUrl,
           plot: String(raw?.description || '').trim(),
+          ...(portalGenre ? { genre: portalGenre } : {}),
+          ...(portalActors ? { cast: portalActors } : {}),
+          ...(portalDirector ? { director: portalDirector } : {}),
         };
       })
       .filter(Boolean);

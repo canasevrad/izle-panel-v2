@@ -91,7 +91,12 @@ import {
   type IptvServerEntry,
 } from '../utils/iptvHelpers';
 
+import {
+  isExplicitAdultCatalogItem,
+  isExplicitAdultFolderName,
+} from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
+import { SecretVodVaultModal } from './SecretVodVaultModal';
 
 const TV_PAGE_RENDER_BATCH = 60;
 const POOL_SIDEBAR_RENDER_BATCH = 120;
@@ -349,6 +354,9 @@ export function IptvHubSection({
     Boolean(snap.session.prioritizeFavItems),
   );
   const [onlyShowFavItems, setOnlyShowFavItems] = useState<boolean>(false);
+  // Gizli Gece Modu: Her zaman KAPALI ve KILITLI baslar; kilit durumu localStorage'a yazilmaz!
+  const [isSecretModalOpen, setIsSecretModalOpen] = useState<boolean>(false);
+  const [isSecretSessionUnlocked, setIsSecretSessionUnlocked] = useState<boolean>(false);
   const isBackgroundRebindingFavsRef = useRef<boolean>(false);
   const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
   const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
@@ -536,6 +544,23 @@ export function IptvHubSection({
     return subscribeChromeForumHunter((ready) => {
       setIsForumBridgeReady(ready);
     });
+  }, []);
+
+  useEffect(() => {
+    const handleSecretShortcut = (event: KeyboardEvent) => {
+      if (event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'l') {
+        event.preventDefault();
+        setIsSecretModalOpen((prev) => {
+          if (prev) {
+            setIsSecretSessionUnlocked(false);
+            return false;
+          }
+          return true;
+        });
+      }
+    };
+    window.addEventListener('keydown', handleSecretShortcut);
+    return () => window.removeEventListener('keydown', handleSecretShortcut);
   }, []);
 
   useEffect(() => {
@@ -2473,10 +2498,23 @@ export function IptvHubSection({
 
   const visibleFolders = useMemo(() => {
     const ordered = sortIptvFoldersWithTrPriority(folders, prioritizeTrFolders);
+    const safeOrdered = isSecretSessionUnlocked
+      ? ordered
+      : ordered.filter((f) => !isExplicitAdultFolderName(f.name));
     const q = normalizeSearchText(folderSearch);
-    if (!q) return ordered;
-    return ordered.filter((f) => normalizeSearchText(f.name).includes(q));
-  }, [folderSearch, folders, prioritizeTrFolders]);
+    if (!q) return safeOrdered;
+    return safeOrdered.filter((f) => normalizeSearchText(f.name).includes(q));
+  }, [folderSearch, folders, isSecretSessionUnlocked, prioritizeTrFolders]);
+
+  // Eger secili sunucunun ilk klasoru +18 klasoruyse ve Gizli Mod kapaliysa otomatik olarak ilk normal klasore gec:
+  useEffect(() => {
+    if (isSecretSessionUnlocked || !selectedFolderId || selectedFolderId === '__all__') return;
+    const currentFolder = folders.find((f) => f.id === selectedFolderId);
+    if (currentFolder && isExplicitAdultFolderName(currentFolder.name)) {
+      const firstSafe = visibleFolders[0];
+      setSelectedFolderIdState(firstSafe ? firstSafe.id : '');
+    }
+  }, [folders, isSecretSessionUnlocked, selectedFolderId, visibleFolders]);
 
   useEffect(() => {
     if (items.length === 0 || favoritesLatestRef.current.length === 0) return;
@@ -2526,7 +2564,10 @@ export function IptvHubSection({
       selectedServer &&
       !isApiCatalogIptvServer(selectedServer) &&
       rawM3uAllItems.length > 0;
-    const basePool = useFullM3uPool ? rawM3uAllItems : items;
+    const rawPool = useFullM3uPool ? rawM3uAllItems : items;
+    const basePool = isSecretSessionUnlocked
+      ? rawPool
+      : rawPool.filter((item) => !isExplicitAdultCatalogItem(item));
 
     let working = q
       ? basePool.filter((item) => normalizeSearchText(item.name).includes(q))
@@ -2556,6 +2597,7 @@ export function IptvHubSection({
   }, [
     favoriteByLookupKeyMap.size,
     findMatchingFavoriteForCatalogItem,
+    isSecretSessionUnlocked,
     itemSearch,
     items,
     onlyShowFavItems,
@@ -2618,6 +2660,7 @@ export function IptvHubSection({
   const visibleGlobalResults = useMemo(() => {
     const filtered = sortedGlobalResults
       .filter((it) => {
+        if (!isSecretSessionUnlocked && isExplicitAdultCatalogItem(it)) return false;
         if (globalKindFilter !== 'all' && it.kind !== globalKindFilter) return false;
         if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
         return true;
@@ -2643,6 +2686,7 @@ export function IptvHubSection({
     findMatchingFavoriteForCatalogItem,
     globalKindFilter,
     globalServerFilterId,
+    isSecretSessionUnlocked,
     prioritizeFavItems,
     sortedGlobalResults,
   ]);
@@ -3033,6 +3077,7 @@ export function IptvHubSection({
   // LG OLED55C34LA webOS Sihirli Kumanda (Yön Tuslari + OK + 461 Geri Tusu) Destegi
   useEffect(() => {
     function handleIptvTvKeys(event: KeyboardEvent) {
+      if (isSecretModalOpen) return;
       if (event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return;
 
       const target = event.target as HTMLElement | null;
@@ -3257,6 +3302,20 @@ export function IptvHubSection({
               title="LG OLED webOS TV kumanda (D-Pad + Geri Tusu + Saf Siyah) modunu ac/kapat"
             >
               📺 TV Modu: {isTvMode ? 'Acik' : 'Kapali'}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsSecretModalOpen(true)}
+              className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                isSecretSessionUnlocked
+                  ? 'border-rose-400/75 bg-rose-500/20 text-rose-100'
+                  : 'border-zinc-800/80 bg-black text-zinc-500 hover:border-zinc-700 hover:text-zinc-300'
+              }`}
+              title="Gece Filtresi (Kisayol: Ctrl+Shift+L)"
+              aria-label="Gece Filtresi"
+            >
+              {isSecretSessionUnlocked ? '🌙 Gizli Acik' : '🌙'}
             </button>
 
             {storageMode === 'cloud' && (
@@ -5352,6 +5411,27 @@ export function IptvHubSection({
           </div>
         </div>
       )}
+
+      <SecretVodVaultModal
+        isOpen={isSecretModalOpen}
+        isUnlocked={isSecretSessionUnlocked}
+        servers={servers}
+        canCastToTv={canCastToTv}
+        onUnlockSuccess={() => setIsSecretSessionUnlocked(true)}
+        onLockAndClose={() => {
+          setIsSecretSessionUnlocked(false);
+          setIsSecretModalOpen(false);
+        }}
+        onPlaySecretStream={({ title, urls, poster }) => {
+          onLaunchIptvPlayback({
+            title,
+            urls,
+            isVod: true,
+            poster,
+          });
+        }}
+        onCastSecretStreamToTv={onCastIptvStreamToTv}
+      />
     </div>
   );
 }

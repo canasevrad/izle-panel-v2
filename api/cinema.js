@@ -595,6 +595,522 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
   return result;
 }
 
+
+const TURKISH_CHAR_HINT_RE = /[ğüşıöçĞÜŞİÖÇ]|\b(bir|ve|ile|icin|olan|olarak|sonra|karsi|hayat|genc|kadin|adam|tutku|gizli|ask)\b/i;
+
+const ADULT_THEME_RULES = [
+  { re: /\b(erotic\s*thriller|thriller|gerilim|suspense|obsession|saplanti|stalker)\b/i, tag: 'Erotik Gerilim & Saplanti' },
+  { re: /\b(affair|infidelity|unfaithful|cheating|yasak\s*ask|ihanet|aldatma|married|wife|husband)\b/i, tag: 'Yasak Iliski & Sadakatsizlik' },
+  { re: /\b(romance|romantic|passion|love|sensual|tutku|romantik|duygusal)\b/i, tag: 'Tutkulu & Romantik' },
+  { re: /\b(bdsm|fetish|dominat|submiss|bondage|secretary|fifty\s*shades)\b/i, tag: 'BDSM / Guc Dinamigi' },
+  { re: /\b(comedy|parody|komedi)\b/i, tag: 'Yetiskin Komedi' },
+  { re: /\b(drama|dram|arthouse|festival)\b/i, tag: 'Yetiskin Dram' },
+  { re: /\b(vintage|classic|retro|70s|80s|90s|tinto\s*brass|emmanuelle|caligula)\b/i, tag: 'Kult / Klasik Erotik' },
+  { re: /\b(4k|uhd|2160p|1080p|fhd)\b/i, tag: 'Yuksek Cozunurluk' },
+];
+
+const KNOWN_ADULT_STUDIOS_RE =
+  /\b(Dorcel|Marc\s*Dorcel|Brazzers|Private|Playboy|Penthouse|Wicked|Vivid|Vixen|Tushy|Blacked|Deeper|Digital\s*Playground|Naughty\s*America|Reality\s*Kings|Evil\s*Angel|BangBros|Mofos|MetArt|Hegre|Erika\s*Lust|Harmony|Sweet\s*Sinner|New\s*Sensations|Pure\s*Taboo|Adult\s*Time)\b/i;
+
+function looksAlreadyTurkishText(text) {
+  const s = String(text || '').trim();
+  if (!s) return false;
+  return TURKISH_CHAR_HINT_RE.test(s);
+}
+
+async function translateSynopsisToTurkish(rawText) {
+  const clean = String(rawText || '').trim();
+  if (!clean || clean.length < 8 || looksAlreadyTurkishText(clean)) {
+    return clean;
+  }
+
+  const sliced = clean.slice(0, 1400);
+  const endpoint = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=tr&dt=t&q=${encodeURIComponent(
+    sliced,
+  )}`;
+  const data = await fetchJsonWithTimeout(endpoint, 3600);
+  if (Array.isArray(data) && Array.isArray(data[0])) {
+    const joined = data[0]
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .trim();
+    if (joined.length >= 8) {
+      return joined;
+    }
+  }
+  return clean;
+}
+
+function cleanVodRawTitleForLookup(rawTitle) {
+  let s = String(rawTitle || '').trim();
+  if (!s) return { cleanTitle: '', extractedYear: '', studio: '', quality: '' };
+
+  const yearMatch = s.match(/(?:\(|\[|\b)(19\d{2}|20\d{2})(?:\)|\]|\b)/);
+  const extractedYear = yearMatch ? yearMatch[1] : '';
+  const studioMatch = s.match(KNOWN_ADULT_STUDIOS_RE);
+  const studio = studioMatch ? studioMatch[1].trim() : '';
+  const qualMatch = s.match(/\b(4K|UHD|2160p|1080p|FHD|720p|HD|HEVC)\b/i);
+  const quality = qualMatch ? qualMatch[1].toUpperCase() : '';
+
+  s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
+  s = s.replace(
+    /^(?:(?:TR|EN|DE|FR|US|UK|VIP|VOD|ADULT|XXX|18\+|\+18|EROTIK|EROTIC)\s*[:|\-•┃\]>]+\s*)+/i,
+    '',
+  );
+  s = s.replace(/\[(?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|ALTYAZI|DUBLAJ|18\+|\+18|XXX)[^\]]*\]/gi, ' ');
+  s = s.replace(/\((?:4K|UHD|FHD|HD|SD|HEVC|1080P|720P|TR|ALTYAZI|DUBLAJ|18\+|\+18|XXX)[^)]*\)/gi, ' ');
+  if (extractedYear) {
+    s = s.replace(new RegExp(`[\\[(]?\\b${extractedYear}\\b[\\])]?`, 'g'), ' ');
+  }
+  s = s.replace(/\b(?:4K|UHD|2160p|1080p|FHD|720p|HD|SD|HEVC|x264|x265|WEB-DL|BluRay|BRRip)\b/gi, ' ');
+  s = s.replace(/\s+/g, ' ').trim();
+
+  return {
+    cleanTitle: s || String(rawTitle || '').trim(),
+    extractedYear,
+    studio,
+    quality,
+  };
+}
+
+function buildTurkishContentSummaryAndTags({
+  rawTitle,
+  cleanTitle,
+  groupName,
+  overviewTr,
+  genres,
+  cast,
+  director,
+  runtime,
+  studio,
+  quality,
+  isAdultFlag,
+}) {
+  const tags = [];
+  const combinedHay = `${rawTitle || ''} ${groupName || ''} ${overviewTr || ''} ${(genres || []).join(' ')}`;
+
+  if (isAdultFlag || /\b(xxx|18\+|\+18|adult|porn|brazzers|dorcel|private|vixen|tushy|blacked|wicked|penthouse)\b/i.test(combinedHay)) {
+    tags.push('🔞 +18 Yetiskin Yapim');
+  } else {
+    tags.push('🌙 +18 Erotik / Gece Sinemasi');
+  }
+
+  if (studio) {
+    tags.push(`🎬 Studyo: ${studio}`);
+  }
+
+  for (const rule of ADULT_THEME_RULES) {
+    if (rule.re.test(combinedHay) && tags.length < 5) {
+      tags.push(rule.tag);
+    }
+  }
+
+  if (quality && !tags.some((t) => t.includes('Cozunurluk'))) {
+    tags.push(`📺 ${quality}`);
+  }
+
+  let finalOverview = String(overviewTr || '').trim();
+  if (!finalOverview) {
+    // Veritabaninda sinopsis yoksa baslik, klasor, studyo ve oyuncu bilgisinden anlamli Turkce icerik aciklamasi uret:
+    const parts = [];
+    if (studio) {
+      parts.push(`${studio} yapimi yetiskin (+18) VOD icerigi.`);
+    } else if (groupName) {
+      parts.push(`"${groupName}" koleksiyonunda yer alan yetiskin (+18) VOD yapim.`);
+    } else {
+      parts.push(`"${cleanTitle || rawTitle}" baslikli yetiskin (+18) VOD yapim.`);
+    }
+
+    // Baslikta "Starring / - Oyuncu Adi - Konu" kalibi varsa ayristir:
+    const dashParts = String(cleanTitle || rawTitle || '')
+      .split(/\s+[-–:|]\s+/)
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (dashParts.length >= 2) {
+      parts.push(`Bolum / Sahne detayi: ${dashParts.slice(0, 3).join(' • ')}.`);
+    }
+    if (cast) {
+      parts.push(`Oyuncular: ${cast}.`);
+    }
+    if (director) {
+      parts.push(`Yonetmen: ${director}.`);
+    }
+    if (runtime) {
+      parts.push(`Sure: ${runtime}.`);
+    }
+    finalOverview = parts.join(' ');
+  }
+
+  return {
+    overviewTr: finalOverview,
+    contentTags: tags,
+  };
+}
+
+async function discoverSecretNightMovies({
+  tmdbKey,
+  flavor = 'all',
+  page = 1,
+  minRating = 0,
+  yearFrom = '',
+}) {
+  const safePage = Number.isFinite(page) && page >= 1 ? Math.min(50, Math.floor(page)) : 1;
+
+  if (tmdbKey) {
+    // TMDB Gizli Gece Modu: include_adult=true + erotik / +18 anahtar kelimeler & kesif
+    // TMDB erotic keyword IDs: 256466 (erotic), 190370 (erotic movie), 155477 (softcore), 9840 (romance), 445 (pornography), 10726 (sexuality)
+    let extraParams = '&include_adult=true&sort_by=popularity.desc';
+    if (flavor === 'erotic_cinema') {
+      extraParams =
+        '&include_adult=true&sort_by=vote_count.desc&vote_count.gte=25&with_keywords=256466|190370|10726|159551';
+    } else if (flavor === 'thriller_affair') {
+      extraParams =
+        '&include_adult=true&sort_by=popularity.desc&vote_count.gte=20&with_genres=53,10749|18&with_keywords=256466|10726|13084';
+    } else if (flavor === 'explicit_adult') {
+      extraParams = '&include_adult=true&sort_by=popularity.desc';
+    } else {
+      extraParams =
+        '&include_adult=true&sort_by=popularity.desc&with_keywords=256466|190370|155477|10726';
+    }
+
+    if (minRating > 0) {
+      extraParams += `&vote_average.gte=${encodeURIComponent(String(minRating))}`;
+    }
+    if (/^\d{4}$/.test(yearFrom)) {
+      extraParams += `&primary_release_date.gte=${yearFrom}-01-01`;
+    }
+
+    const trUrl = `https://api.themoviedb.org/3/discover/movie?api_key=${encodeURIComponent(
+      tmdbKey,
+    )}&language=tr-TR&page=${safePage}${extraParams}`;
+    const enUrl = `https://api.themoviedb.org/3/discover/movie?api_key=${encodeURIComponent(
+      tmdbKey,
+    )}&language=en-US&page=${safePage}${extraParams}`;
+
+    const [trData, enData] = await Promise.all([
+      fetchJsonWithTimeout(trUrl, 5000),
+      fetchJsonWithTimeout(enUrl, 5000),
+    ]);
+
+    const trResults = Array.isArray(trData?.results) ? trData.results : [];
+    const enResults = Array.isArray(enData?.results) ? enData.results : [];
+    const enById = new Map(enResults.map((it) => [String(it?.id), it]));
+
+    let rawList = trResults;
+    if (flavor === 'explicit_adult') {
+      const onlyAdult = trResults.filter((it) => Boolean(it?.adult));
+      if (onlyAdult.length >= 4) rawList = onlyAdult;
+    }
+
+    const mapped = await Promise.all(
+      rawList.slice(0, 18).map(async (item) => {
+        const enMatch = enById.get(String(item?.id));
+        const title = String(item?.title || enMatch?.title || item?.original_title || '').trim();
+        if (!title) return null;
+        const rawOverview = String(item?.overview || enMatch?.overview || '').trim();
+        const overviewTr = await translateSynopsisToTurkish(rawOverview);
+        const genres = Array.isArray(item?.genre_ids)
+          ? item.genre_ids.map((id) => TMDB_GENRE_ID_TR[id]).filter(Boolean)
+          : [];
+        const rating =
+          typeof item?.vote_average === 'number' && item.vote_average > 0
+            ? item.vote_average.toFixed(1)
+            : '';
+        const year = String(item?.release_date || '').slice(0, 4);
+        const profile = buildTurkishContentSummaryAndTags({
+          rawTitle: title,
+          cleanTitle: title,
+          groupName: '',
+          overviewTr,
+          genres,
+          cast: '',
+          director: '',
+          runtime: '',
+          studio: '',
+          quality: '',
+          isAdultFlag: Boolean(item?.adult),
+        });
+
+        return {
+          id: `tmdb:movie:${item.id}`,
+          tmdbId: String(item.id),
+          imdbId: '',
+          title,
+          originalTitle: String(item?.original_title || '').trim(),
+          year,
+          rating,
+          genres,
+          poster: item?.poster_path
+            ? `https://image.tmdb.org/t/p/w500${item.poster_path}`
+            : enMatch?.poster_path
+            ? `https://image.tmdb.org/t/p/w500${enMatch.poster_path}`
+            : '',
+          backdrop: item?.backdrop_path
+            ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}`
+            : '',
+          overview: profile.overviewTr,
+          contentTags: profile.contentTags,
+          isAdult: Boolean(item?.adult),
+        };
+      }),
+    );
+
+    const validItems = mapped.filter(Boolean);
+    if (validItems.length > 0) {
+      return {
+        items: validItems,
+        totalPages: Number(trData?.total_pages || 10),
+        via: 'tmdb-adult',
+      };
+    }
+  }
+
+  // TMDB API anahtari tanimli degilse bile calisan yedek Erotik / Gece Sinemasi kesif havuzu (Cinemeta Romance/Thriller + Kult Gece Sinemasi)
+  const fallbackQueries =
+    flavor === 'thriller_affair'
+      ? ['erotic', 'unfaithful', 'affair', 'instinct', 'obsession']
+      : ['erotic', 'sensual', 'nymphomaniac', 'emmanuelle', 'desire', 'seduction'];
+  const pickedQ = fallbackQueries[(safePage - 1) % fallbackQueries.length];
+  const cmItems = await searchCinemetaCatalog(pickedQ, 'movie');
+
+  const enrichedFallback = await Promise.all(
+    cmItems.slice(0, 14).map(async (it) => {
+      const overviewTr = await translateSynopsisToTurkish(it.overview || '');
+      const profile = buildTurkishContentSummaryAndTags({
+        rawTitle: it.title,
+        cleanTitle: it.title,
+        groupName: 'Gece Sinemasi',
+        overviewTr,
+        genres: it.genres,
+        cast: it.cast,
+        director: it.director,
+        runtime: it.runtime,
+        studio: '',
+        quality: '',
+        isAdultFlag: false,
+      });
+      return {
+        id: it.id,
+        tmdbId: it.tmdbId || '',
+        imdbId: it.imdbId || '',
+        title: it.title,
+        originalTitle: it.title,
+        year: it.year,
+        rating: it.rating,
+        genres: it.genres,
+        poster: it.poster,
+        backdrop: it.backdrop,
+        overview: profile.overviewTr,
+        contentTags: profile.contentTags,
+        cast: it.cast,
+        director: it.director,
+        runtime: it.runtime,
+        isAdult: false,
+      };
+    }),
+  );
+
+  return {
+    items: enrichedFallback,
+    totalPages: fallbackQueries.length,
+    via: 'cinemeta-fallback',
+  };
+}
+
+async function describeSecretVodMovie({
+  rawTitle,
+  year,
+  tmdbId,
+  imdbId,
+  rawPlot,
+  rawGenre,
+  rawCast,
+  rawDirector,
+  rawRuntime,
+  groupName,
+  tmdbKey,
+}) {
+  const parsedTitle = cleanVodRawTitleForLookup(rawTitle);
+  const lookupTitle = parsedTitle.cleanTitle;
+  const lookupYear = year || parsedTitle.extractedYear;
+
+  let resolvedTmdbId = tmdbId && /^\d+$/.test(String(tmdbId)) ? String(tmdbId) : '';
+  let resolvedImdbId = imdbId && /^tt\d+$/i.test(String(imdbId)) ? String(imdbId).toLowerCase() : '';
+  let matchedTitle = lookupTitle || rawTitle;
+  let matchedOriginalTitle = '';
+  let matchedYear = lookupYear;
+  let matchedRating = '';
+  let matchedRuntime = formatRuntimeTr(rawRuntime);
+  let matchedGenres = rawGenre
+    ? String(rawGenre)
+        .split(/[,/|]+/)
+        .map((g) => translateGenre(g.trim()))
+        .filter(Boolean)
+    : [];
+  let matchedPoster = '';
+  let matchedBackdrop = '';
+  let matchedCast = String(rawCast || '').trim();
+  let matchedDirector = String(rawDirector || '').trim();
+  let bestPlot = String(rawPlot || '').trim();
+  let isAdultFlag = false;
+
+  // 1. TMDB include_adult=true ile ara (once tmdbId varsa dogrudan, yoksa baslikla!)
+  if (tmdbKey) {
+    if (!resolvedTmdbId && lookupTitle) {
+      const searchUrl = `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+        tmdbKey,
+      )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(lookupTitle)}${
+        lookupYear ? `&year=${encodeURIComponent(lookupYear)}` : ''
+      }`;
+      let sData = await fetchJsonWithTimeout(searchUrl, 4200);
+      let sList = Array.isArray(sData?.results) ? sData.results : [];
+      if (sList.length === 0 && lookupYear) {
+        const retryNoYear = `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+          tmdbKey,
+        )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(lookupTitle)}`;
+        sData = await fetchJsonWithTimeout(retryNoYear, 4200);
+        sList = Array.isArray(sData?.results) ? sData.results : [];
+      }
+      if (sList[0]?.id) {
+        resolvedTmdbId = String(sList[0].id);
+        isAdultFlag = Boolean(sList[0].adult);
+      }
+    }
+
+    if (resolvedTmdbId) {
+      const [trDet, enDet] = await Promise.all([
+        fetchJsonWithTimeout(
+          `https://api.themoviedb.org/3/movie/${encodeURIComponent(
+            resolvedTmdbId,
+          )}?api_key=${encodeURIComponent(tmdbKey)}&language=tr-TR&append_to_response=external_ids,credits`,
+          4500,
+        ),
+        fetchJsonWithTimeout(
+          `https://api.themoviedb.org/3/movie/${encodeURIComponent(
+            resolvedTmdbId,
+          )}?api_key=${encodeURIComponent(tmdbKey)}&language=en-US`,
+          4500,
+        ),
+      ]);
+
+      const det = trDet || enDet;
+      if (det) {
+        isAdultFlag = Boolean(det.adult) || isAdultFlag;
+        resolvedImdbId = String(det?.external_ids?.imdb_id || resolvedImdbId || '').toLowerCase();
+        matchedTitle = String(det.title || matchedTitle).trim();
+        matchedOriginalTitle = String(det.original_title || '').trim();
+        matchedYear = String(det.release_date || matchedYear || '').slice(0, 4);
+        if (typeof det.vote_average === 'number' && det.vote_average > 0) {
+          matchedRating = det.vote_average.toFixed(1);
+        }
+        if (typeof det.runtime === 'number' && det.runtime > 0) {
+          matchedRuntime = formatRuntimeTr(det.runtime);
+        }
+        if (Array.isArray(det.genres) && det.genres.length > 0) {
+          matchedGenres = det.genres.map((g) => translateGenre(g?.name)).filter(Boolean);
+        }
+        if (det.poster_path) {
+          matchedPoster = `https://image.tmdb.org/t/p/w500${det.poster_path}`;
+        } else if (enDet?.poster_path) {
+          matchedPoster = `https://image.tmdb.org/t/p/w500${enDet.poster_path}`;
+        }
+        if (det.backdrop_path) {
+          matchedBackdrop = `https://image.tmdb.org/t/p/w1280${det.backdrop_path}`;
+        }
+        const trOv = String(trDet?.overview || '').trim();
+        const enOv = String(enDet?.overview || '').trim();
+        if (trOv) bestPlot = trOv;
+        else if (!bestPlot && enOv) bestPlot = enOv;
+
+        if (!matchedCast && Array.isArray(det?.credits?.cast)) {
+          matchedCast = det.credits.cast
+            .slice(0, 5)
+            .map((c) => c?.name)
+            .filter(Boolean)
+            .join(', ');
+        }
+        if (!matchedDirector && Array.isArray(det?.credits?.crew)) {
+          const dirs = det.credits.crew
+            .filter((c) => c?.job === 'Director')
+            .slice(0, 2)
+            .map((c) => c?.name)
+            .filter(Boolean);
+          if (dirs.length > 0) matchedDirector = dirs.join(', ');
+        }
+      }
+    }
+  }
+
+  // 2. TMDB'de bulunamadiysa veya ozet bos kaldiysa IMDb/Cinemeta uzerinden tamamla
+  if ((!bestPlot || !matchedRating) && lookupTitle) {
+    if (!resolvedImdbId) {
+      const imdbHits = await searchImdbSuggestions(lookupTitle, 'movie');
+      const matchedHit =
+        imdbHits.find((h) => !lookupYear || !h.year || h.year === lookupYear) || imdbHits[0];
+      if (matchedHit?.imdbId) {
+        resolvedImdbId = matchedHit.imdbId;
+        if (!matchedPoster && matchedHit.poster) matchedPoster = matchedHit.poster;
+        if (!matchedCast && matchedHit.cast) matchedCast = matchedHit.cast;
+      }
+    }
+
+    if (resolvedImdbId) {
+      const cmRes = await fetchJsonWithTimeout(
+        `https://v3-cinemeta.strem.io/meta/movie/${encodeURIComponent(resolvedImdbId)}.json`,
+        4200,
+      );
+      const m = cmRes?.meta;
+      if (m) {
+        if (!bestPlot && m.description) bestPlot = String(m.description).trim();
+        if (!matchedRating && m.imdbRating) matchedRating = String(m.imdbRating);
+        if (!matchedRuntime && m.runtime) matchedRuntime = formatRuntimeTr(m.runtime);
+        if (matchedGenres.length === 0 && Array.isArray(m.genres)) {
+          matchedGenres = m.genres.map(translateGenre).filter(Boolean);
+        }
+        if (!matchedCast && Array.isArray(m.cast)) matchedCast = m.cast.slice(0, 5).join(', ');
+        if (!matchedDirector && Array.isArray(m.director)) {
+          matchedDirector = m.director.slice(0, 2).join(', ');
+        }
+        if (!matchedPoster && m.poster) matchedPoster = String(m.poster).trim();
+      }
+    }
+  }
+
+  // 3. Ingilizce veya yabanci dildeki sinopsisi otomatik Turkceye cevir:
+  const overviewTr = await translateSynopsisToTurkish(bestPlot);
+  const profile = buildTurkishContentSummaryAndTags({
+    rawTitle,
+    cleanTitle: matchedTitle,
+    groupName,
+    overviewTr,
+    genres: matchedGenres,
+    cast: matchedCast,
+    director: matchedDirector,
+    runtime: matchedRuntime,
+    studio: parsedTitle.studio,
+    quality: parsedTitle.quality,
+    isAdultFlag,
+  });
+
+  return {
+    title: matchedTitle,
+    originalTitle: matchedOriginalTitle,
+    year: matchedYear,
+    rating: matchedRating,
+    runtime: matchedRuntime,
+    genres: matchedGenres,
+    poster: matchedPoster,
+    backdrop: matchedBackdrop,
+    cast: matchedCast,
+    director: matchedDirector,
+    studio: parsedTitle.studio,
+    overview: profile.overviewTr,
+    contentTags: profile.contentTags,
+    tmdbId: resolvedTmdbId,
+    imdbId: resolvedImdbId,
+  };
+}
+
 export default async function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
@@ -790,6 +1306,95 @@ export default async function handler(req, res) {
     (Array.isArray(req.query?.tmdbKey) ? req.query.tmdbKey[0] : req.query?.tmdbKey) || '',
   ).trim();
   const effectiveTmdbKey = userTmdbKey || String(process.env.TMDB_API_KEY || '').trim();
+
+  if (action === 'secret_discover') {
+    const flavor = String(
+      (Array.isArray(req.query?.flavor) ? req.query.flavor[0] : req.query?.flavor) || 'all',
+    ).trim();
+    const pageRaw = Number.parseInt(
+      String((Array.isArray(req.query?.page) ? req.query.page[0] : req.query?.page) || '1'),
+      10,
+    );
+    const minRatingRaw = Number.parseFloat(
+      String(
+        (Array.isArray(req.query?.minRating) ? req.query.minRating[0] : req.query?.minRating) || '0',
+      ),
+    );
+    const yearFrom = String(
+      (Array.isArray(req.query?.yearFrom) ? req.query.yearFrom[0] : req.query?.yearFrom) || '',
+    ).trim();
+
+    const feed = await discoverSecretNightMovies({
+      tmdbKey: effectiveTmdbKey,
+      flavor,
+      page: Number.isFinite(pageRaw) ? pageRaw : 1,
+      minRating: Number.isFinite(minRatingRaw) ? minRatingRaw : 0,
+      yearFrom,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      ...feed,
+    });
+  }
+
+  if (action === 'secret_describe') {
+    const rawTitle = String(
+      (Array.isArray(req.query?.title) ? req.query.title[0] : req.query?.title) || '',
+    ).trim();
+    const year = String(
+      (Array.isArray(req.query?.year) ? req.query.year[0] : req.query?.year) || '',
+    ).trim();
+    const tmdbId = String(
+      (Array.isArray(req.query?.tmdbId) ? req.query.tmdbId[0] : req.query?.tmdbId) || '',
+    ).trim();
+    const imdbId = String(
+      (Array.isArray(req.query?.imdbId) ? req.query.imdbId[0] : req.query?.imdbId) || '',
+    ).trim();
+    const rawPlot = String(
+      (Array.isArray(req.query?.plot) ? req.query.plot[0] : req.query?.plot) || '',
+    ).trim();
+    const rawGenre = String(
+      (Array.isArray(req.query?.genre) ? req.query.genre[0] : req.query?.genre) || '',
+    ).trim();
+    const rawCast = String(
+      (Array.isArray(req.query?.cast) ? req.query.cast[0] : req.query?.cast) || '',
+    ).trim();
+    const rawDirector = String(
+      (Array.isArray(req.query?.director) ? req.query.director[0] : req.query?.director) || '',
+    ).trim();
+    const rawRuntime = String(
+      (Array.isArray(req.query?.runtime) ? req.query.runtime[0] : req.query?.runtime) || '',
+    ).trim();
+    const groupName = String(
+      (Array.isArray(req.query?.group) ? req.query.group[0] : req.query?.group) || '',
+    ).trim();
+
+    if (!rawTitle && !tmdbId && !imdbId) {
+      return res.status(200).json({ ok: false, error: 'Baslik veya kimlik gerekli.' });
+    }
+
+    const described = await describeSecretVodMovie({
+      rawTitle,
+      year,
+      tmdbId,
+      imdbId,
+      rawPlot,
+      rawGenre,
+      rawCast,
+      rawDirector,
+      rawRuntime,
+      groupName,
+      tmdbKey: effectiveTmdbKey,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).json({
+      ok: true,
+      meta: described,
+    });
+  }
 
   if (action === 'meta') {
     const imdbId = String(

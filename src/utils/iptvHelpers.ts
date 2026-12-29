@@ -111,6 +111,9 @@ export type IptvCatalogItem = {
   group?: string;
   plot?: string;
   genre?: string;
+  cast?: string;
+  director?: string;
+  tmdbId?: string;
   serverId?: string;
   serverName?: string;
   pageBatch?: number;
