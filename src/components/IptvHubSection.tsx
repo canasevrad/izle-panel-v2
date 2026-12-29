@@ -11,14 +11,18 @@ import type { StorageMode } from '../types/stream';
 import { getPosterFallbackGradient } from '../utils/cinemaHelpers';
 import { normalizeSearchText } from '../utils/favorites';
 import {
+  absorbCatalogItemsIntoFavorites,
   buildAllPlayableUrlsForFavorite,
+  buildFavoriteCanonicalIdentityKey,
   buildIptvServerKey,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
   consumeStagedExtensionIptvBatch,
   deduplicateCatalogItems,
   discoverFreshIptvHunterSources,
+  doesFavoriteMatchCandidate,
   EVERGREEN_OPEN_MUSIC_M3U_URLS,
+  evictDeletedServersFromFavorites,
   exportFavoritesAsM3uContent,
   fetchRemoteRawM3uText,
   fetchXtreamCategories,
@@ -37,6 +41,7 @@ import {
   isApiCatalogIptvServer,
   isChromeForumHunterAvailable,
   isFakeSeparatorItemTitle,
+  isFavoritePrimaryOrphanedOrDead,
   isServerConfirmedLocked,
   isServerStreamVerifiedPlayable,
   isTurkishPriorityItem,
@@ -340,6 +345,11 @@ export function IptvHubSection({
   const [prioritizeTrFolders, setPrioritizeTrFoldersState] = useState<boolean>(
     snap.session.prioritizeTrFolders,
   );
+  const [prioritizeFavItems, setPrioritizeFavItemsState] = useState<boolean>(
+    Boolean(snap.session.prioritizeFavItems),
+  );
+  const [onlyShowFavItems, setOnlyShowFavItems] = useState<boolean>(false);
+  const isBackgroundRebindingFavsRef = useRef<boolean>(false);
   const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
   const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
   const [lastPlayedItemId, setLastPlayedItemId] = useState<string>(
@@ -445,21 +455,37 @@ export function IptvHubSection({
     [servers],
   );
 
-  const favoriteKeySet = useMemo(() => {
-    const keys = new Set<string>();
+  const favoriteByLookupKeyMap = useMemo(() => {
+    const map = new Map<string, IptvFavoriteItem>();
     for (const f of iptvFavorites) {
-      keys.add(f.favKey);
+      map.set(f.favKey, f);
+      const cKey = f.canonicalId || buildFavoriteCanonicalIdentityKey(f.kind, f.name);
+      if (cKey && !map.has(`canon:${cKey}`)) {
+        map.set(`canon:${cKey}`, f);
+      }
       if (f.streamUrl) {
-        keys.add(`${f.kind}:${f.streamUrl}`);
+        map.set(`${f.kind}:${f.streamUrl}`, f);
       }
       for (const b of f.backupStreams ?? []) {
-        if (b?.streamUrl) {
-          keys.add(`${f.kind}:${b.streamUrl}`);
+        if (b?.streamUrl && !map.has(`${f.kind}:${b.streamUrl}`)) {
+          map.set(`${f.kind}:${b.streamUrl}`, f);
         }
       }
     }
-    return keys;
+    return map;
   }, [iptvFavorites]);
+
+  const findMatchingFavoriteForCatalogItem = useCallback(
+    (item: IptvCatalogItem): IptvFavoriteItem | undefined => {
+      if (favoriteByLookupKeyMap.size === 0 || item.kind === 'series') return undefined;
+      const directKey = `${item.kind}:${item.streamUrl || item.id}`;
+      const byDirect = favoriteByLookupKeyMap.get(directKey);
+      if (byDirect) return byDirect;
+      const cKey = buildFavoriteCanonicalIdentityKey(item.kind, item.name);
+      return cKey ? favoriteByLookupKeyMap.get(`canon:${cKey}`) : undefined;
+    },
+    [favoriteByLookupKeyMap],
+  );
 
   const serversLatestRef = useRef(servers);
   serversLatestRef.current = servers;
@@ -934,19 +960,67 @@ export function IptvHubSection({
     saveIptvUiSession({ favFilterTab: tab });
   }, []);
 
+  const setPrioritizeFavItems = useCallback((updater: boolean | ((prev: boolean) => boolean)) => {
+    setPrioritizeFavItemsState((prev) => {
+      const next = typeof updater === 'function' ? updater(prev) : updater;
+      saveIptvUiSession({ prioritizeFavItems: next });
+      return next;
+    });
+  }, []);
+
+  const rebindNeedingFavoritesInBackground = useCallback(
+    async (candidateServersPool: IptvServerEntry[]) => {
+      if (isBackgroundRebindingFavsRef.current || candidateServersPool.length === 0) return;
+      const curFavs = favoritesLatestRef.current;
+      if (curFavs.length === 0) return;
+
+      const needing = curFavs
+        .filter(
+          (f) =>
+            isFavoritePrimaryOrphanedOrDead(f, candidateServersPool) ||
+            (f.backupStreams?.length ?? 0) < 2,
+        )
+        .slice(0, 12);
+
+      if (needing.length === 0) return;
+
+      isBackgroundRebindingFavsRef.current = true;
+      try {
+        const updatesByFavKey = new Map<string, IptvFavoriteItem>();
+        for (const fav of needing) {
+          const isOrphan = isFavoritePrimaryOrphanedOrDead(fav, candidateServersPool);
+          const res = await harvestAndHealSingleFavorite(fav, candidateServersPool, {
+            verifyPrimaryFirst: false,
+            forceReplacePrimary: isOrphan,
+            probeReplacementBytes: isOrphan,
+          });
+          if (res.changed || res.healedPrimary) {
+            updatesByFavKey.set(fav.favKey, res.updated);
+          }
+        }
+        if (updatesByFavKey.size > 0) {
+          persistAndSetFavorites((prev) =>
+            prev.map((item) => updatesByFavKey.get(item.favKey) ?? item),
+          );
+        }
+      } finally {
+        isBackgroundRebindingFavsRef.current = false;
+      }
+    },
+    [persistAndSetFavorites],
+  );
+
   const handleToggleFavoriteAndSync = useCallback(
     (item: Omit<IptvFavoriteItem, 'addedAt'>) => {
-      const existedBefore = favoritesLatestRef.current.some(
-        (f) => f.favKey === item.favKey || (item.streamUrl && f.streamUrl === item.streamUrl),
+      const existedBefore = favoritesLatestRef.current.some((f) =>
+        doesFavoriteMatchCandidate(f, item),
       );
       const nextFavs = toggleIptvFavoriteItem(item);
       setIptvFavorites(nextFavs);
       scheduleCloudVaultPush({ favorites: nextFavs });
 
-      // YENI v35: Canli / Muzik kanali favoriye eklendigi anda arka planda sessizce diger aktif
-      // sunuculardaki ve acik .m3u listelerindeki yedek kopyalarini toplayip fav.backupStreams'e kaydet!
-      if (!existedBefore && item.kind === 'live' && serversLatestRef.current.length > 1) {
-        const addedEntry = nextFavs.find((f) => f.favKey === item.favKey);
+      if (!existedBefore && serversLatestRef.current.length > 1) {
+        const addedEntry = nextFavs.find((f) => doesFavoriteMatchCandidate(f, item));
         if (addedEntry) {
           void (async () => {
             const res = await harvestAndHealSingleFavorite(addedEntry, serversLatestRef.current, {
@@ -1327,8 +1401,12 @@ export function IptvHubSection({
       if (chosenServerToSelect) {
         selectServerAndPersist(chosenServerToSelect, true);
       }
+
+      window.setTimeout(() => {
+        void rebindNeedingFavoritesInBackground(serversLatestRef.current);
+      }, 450);
     },
-    [persistAndSetServers, selectServerAndPersist],
+    [persistAndSetServers, rebindNeedingFavoritesInBackground, selectServerAndPersist],
   );
 
   // Eklenti Popup'indan ("🚀 Panele & LG TV'ye Gonder") veya "🗂️ Acik Sekmeleri Tara" butonundan
@@ -1976,17 +2054,45 @@ export function IptvHubSection({
   }
 
   function handleCleanDeadAndLockedServers() {
-    const remaining = servers.filter(
-      (s) =>
+    const remainingSet = new Set<string>();
+    const remaining: IptvServerEntry[] = [];
+    const deleted: IptvServerEntry[] = [];
+
+    for (const s of servers) {
+      const keep =
         s.pinned ||
         s.kind === 'local-m3u' ||
-        (s.health?.active !== false && !isServerConfirmedLocked(s.health)),
-    );
+        (s.health?.active !== false && !isServerConfirmedLocked(s.health));
+      if (keep) {
+        remaining.push(s);
+        remainingSet.add(s.id);
+      } else {
+        deleted.push(s);
+      }
+    }
+
     persistAndSetServers(() => remaining);
-    if (selectedServerId && !remaining.some((s) => s.id === selectedServerId)) {
+    if (selectedServerId && !remainingSet.has(selectedServerId)) {
       selectServerAndPersist(remaining[0] ?? null, true);
     }
-    setPoolStatusText('Kapali ve yayin-kilitli (🔒) sunucular havuzdan temizlendi.');
+
+    const evicted = evictDeletedServersFromFavorites(
+      favoritesLatestRef.current,
+      deleted,
+      remaining,
+    );
+    if (evicted.changed) {
+      persistAndSetFavorites(evicted.nextFavorites);
+      if (evicted.orphanedFavorites.length > 0 && remaining.length > 0) {
+        void rebindNeedingFavoritesInBackground(remaining);
+      }
+    }
+
+    setPoolStatusText(
+      evicted.changed
+        ? 'Kapali sunucular temizlendi; etkilenen favoriler aktif sunuculara devredildi.'
+        : 'Kapali ve yayin-kilitli (🔒) sunucular havuzdan temizlendi.',
+    );
   }
 
   function handleTogglePinServer(serverId: string) {
@@ -1996,10 +2102,28 @@ export function IptvHubSection({
   }
 
   function handleDeleteServer(serverId: string) {
+    const deletedTarget = servers.find((s) => s.id === serverId);
     const remaining = servers.filter((s) => s.id !== serverId);
     persistAndSetServers(() => remaining);
     if (selectedServerId === serverId) {
       selectServerAndPersist(remaining[0] ?? null, true);
+    }
+
+    if (deletedTarget) {
+      const evicted = evictDeletedServersFromFavorites(
+        favoritesLatestRef.current,
+        [deletedTarget],
+        remaining,
+      );
+      if (evicted.changed) {
+        persistAndSetFavorites(evicted.nextFavorites);
+        if (evicted.orphanedFavorites.length > 0 && remaining.length > 0) {
+          void rebindNeedingFavoritesInBackground(remaining);
+        }
+        setPoolStatusText(
+          'Sunucu silindi; favori kanallariniz silinmedi ve aktif sunuculara devredildi.',
+        );
+      }
     }
   }
 
@@ -2354,18 +2478,92 @@ export function IptvHubSection({
     return ordered.filter((f) => normalizeSearchText(f.name).includes(q));
   }, [folderSearch, folders, prioritizeTrFolders]);
 
-  const visibleItems = useMemo(() => {
-    const q = normalizeSearchText(itemSearch);
-    if (!q) {
-      return sortIptvItemsPreservingBatches(items, prioritizeTrFolders);
+  useEffect(() => {
+    if (items.length === 0 || favoritesLatestRef.current.length === 0) return;
+    const absorbed = absorbCatalogItemsIntoFavorites(
+      favoritesLatestRef.current,
+      items,
+      selectedServerRef.current ?? null,
+      serversLatestRef.current,
+    );
+    if (absorbed.changed) {
+      persistAndSetFavorites(absorbed.nextFavorites);
     }
+  }, [items, persistAndSetFavorites]);
+
+  useEffect(() => {
+    if (isGlobalSearching || globalRawResults.length === 0 || favoritesLatestRef.current.length === 0) {
+      return;
+    }
+    const absorbed = absorbCatalogItemsIntoFavorites(
+      favoritesLatestRef.current,
+      globalRawResults,
+      selectedServerRef.current ?? null,
+      serversLatestRef.current,
+    );
+    if (absorbed.changed) {
+      persistAndSetFavorites(absorbed.nextFavorites);
+    }
+  }, [globalRawResults, isGlobalSearching, persistAndSetFavorites]);
+
+  const folderFavMatchCount = useMemo(() => {
+    if (favoriteByLookupKeyMap.size === 0) return 0;
     const pool =
       selectedServer && !isApiCatalogIptvServer(selectedServer) && rawM3uAllItems.length > 0
         ? rawM3uAllItems
         : items;
-    const filtered = pool.filter((item) => normalizeSearchText(item.name).includes(q));
-    return sortIptvItemsPreservingBatches(filtered, prioritizeTrFolders).slice(0, 1500);
-  }, [itemSearch, items, prioritizeTrFolders, rawM3uAllItems, selectedServer]);
+    let count = 0;
+    for (const it of pool) {
+      if (findMatchingFavoriteForCatalogItem(it)) count += 1;
+    }
+    return count;
+  }, [favoriteByLookupKeyMap.size, findMatchingFavoriteForCatalogItem, items, rawM3uAllItems, selectedServer]);
+
+  const visibleItems = useMemo(() => {
+    const q = normalizeSearchText(itemSearch);
+    const useFullM3uPool =
+      (Boolean(q) || onlyShowFavItems) &&
+      selectedServer &&
+      !isApiCatalogIptvServer(selectedServer) &&
+      rawM3uAllItems.length > 0;
+    const basePool = useFullM3uPool ? rawM3uAllItems : items;
+
+    let working = q
+      ? basePool.filter((item) => normalizeSearchText(item.name).includes(q))
+      : basePool;
+
+    if (onlyShowFavItems) {
+      working = working.filter((item) => Boolean(findMatchingFavoriteForCatalogItem(item)));
+    }
+
+    const sorted = sortIptvItemsPreservingBatches(working, prioritizeTrFolders);
+    const capped = q || onlyShowFavItems ? sorted.slice(0, 1500) : sorted;
+
+    if (!prioritizeFavItems || onlyShowFavItems || favoriteByLookupKeyMap.size === 0) {
+      return capped;
+    }
+
+    const favFirst: IptvCatalogItem[] = [];
+    const restItems: IptvCatalogItem[] = [];
+    for (const item of capped) {
+      if (findMatchingFavoriteForCatalogItem(item)) {
+        favFirst.push(item);
+      } else {
+        restItems.push(item);
+      }
+    }
+    return favFirst.length > 0 ? [...favFirst, ...restItems] : capped;
+  }, [
+    favoriteByLookupKeyMap.size,
+    findMatchingFavoriteForCatalogItem,
+    itemSearch,
+    items,
+    onlyShowFavItems,
+    prioritizeFavItems,
+    prioritizeTrFolders,
+    rawM3uAllItems,
+    selectedServer,
+  ]);
 
   const sortedGlobalResults = useMemo(
     () =>
@@ -2418,14 +2616,36 @@ export function IptvHubSection({
   }, [globalKindFilter, sortedGlobalResults]);
 
   const visibleGlobalResults = useMemo(() => {
-    return sortedGlobalResults
+    const filtered = sortedGlobalResults
       .filter((it) => {
         if (globalKindFilter !== 'all' && it.kind !== globalKindFilter) return false;
         if (globalServerFilterId !== 'all' && it.serverId !== globalServerFilterId) return false;
         return true;
       })
       .slice(0, 1500);
-  }, [globalKindFilter, globalServerFilterId, sortedGlobalResults]);
+
+    if (!prioritizeFavItems || favoriteByLookupKeyMap.size === 0) {
+      return filtered;
+    }
+
+    const favFirst: IptvCatalogItem[] = [];
+    const restItems: IptvCatalogItem[] = [];
+    for (const it of filtered) {
+      if (findMatchingFavoriteForCatalogItem(it)) {
+        favFirst.push(it);
+      } else {
+        restItems.push(it);
+      }
+    }
+    return favFirst.length > 0 ? [...favFirst, ...restItems] : filtered;
+  }, [
+    favoriteByLookupKeyMap.size,
+    findMatchingFavoriteForCatalogItem,
+    globalKindFilter,
+    globalServerFilterId,
+    prioritizeFavItems,
+    sortedGlobalResults,
+  ]);
 
   const activeViewKey = useMemo(
     () =>
@@ -2706,7 +2926,42 @@ export function IptvHubSection({
         return;
       }
 
-      const playableUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
+      const matchedFavForPlay = findMatchingFavoriteForCatalogItem(item);
+      const clickedServerUrls = prepareIptvStreamUrlsForPlayer(item.streamUrl, item.fallbackTsUrl);
+      let playableUrls = clickedServerUrls;
+      let playableVariantLabels: string[] | undefined;
+
+      if (matchedFavForPlay) {
+        const favBuilt = buildAllPlayableUrlsForFavorite(matchedFavForPlay);
+        const clickedSrvLabel = (item.serverName || owningServer?.name || 'Secili Sunucu')
+          .replace(/^https?:\/\//i, '')
+          .slice(0, 24);
+        const combinedUrls: string[] = [];
+        const combinedLabels: string[] = [];
+        const seenU = new Set<string>();
+
+        clickedServerUrls.forEach((u, idx) => {
+          const clean = u.trim();
+          if (!clean || seenU.has(clean)) return;
+          seenU.add(clean);
+          combinedUrls.push(clean);
+          combinedLabels.push(
+            idx === 0 ? `Secili • ${clickedSrvLabel}` : `Secili • ${clickedSrvLabel} (Alt)`,
+          );
+        });
+
+        favBuilt.urls.forEach((u, idx) => {
+          const clean = u.trim();
+          if (!clean || seenU.has(clean) || combinedUrls.length >= 10) return;
+          seenU.add(clean);
+          combinedUrls.push(clean);
+          combinedLabels.push(favBuilt.variantLabels[idx] || `Favori Yedek ${idx + 1}`);
+        });
+
+        playableUrls = combinedUrls;
+        playableVariantLabels = combinedLabels;
+      }
+
       if (playableUrls.length === 0) return;
 
       // Hem Canli Kanal hem VOD Film acilislarinda (Klasor, M3U veya Tumunde Ara fark etmeksizin)
@@ -2752,6 +3007,8 @@ export function IptvHubSection({
             ? `${item.name} (${item.serverName})`
             : item.name,
         urls: playableUrls,
+        ...(playableVariantLabels ? { variantLabels: playableVariantLabels } : {}),
+        ...(matchedFavForPlay ? { favoriteKey: matchedFavForPlay.favKey } : {}),
         isVod: item.kind === 'vod',
         poster: item.poster || undefined,
         siblingQueue,
@@ -2763,6 +3020,7 @@ export function IptvHubSection({
       activeFullGridList,
       browseKind,
       contextKey,
+      findMatchingFavoriteForCatalogItem,
       globalKindFilter,
       isGlobalSearchActive,
       onLaunchIptvPlayback,
@@ -4032,6 +4290,21 @@ export function IptvHubSection({
                     🇹🇷 TR En Basta: {prioritizeTrFolders ? 'Acik' : 'Kapali'}
                   </button>
 
+                  {iptvFavorites.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPrioritizeFavItems((v) => !v)}
+                      className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                        prioritizeFavItems
+                          ? 'border-amber-400/75 bg-amber-500/20 text-amber-100'
+                          : 'border-zinc-800 bg-black text-zinc-400 hover:text-amber-200'
+                      }`}
+                      title="Favorilediginiz kanallari hangi sunucuda olursa olsun en ustte gosterir"
+                    >
+                      ★ Favoriler Ustte: {prioritizeFavItems ? 'Acik' : 'Kapali'}
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => setOnlySearchPlayableServers((v) => !v)}
@@ -4144,7 +4417,8 @@ export function IptvHubSection({
                   {renderedGlobalResults.map((item, cardIdx) => {
                     const isTvFocused = focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
-                    const isFav = favoriteKeySet.has(favKey);
+                    const matchedFav = findMatchingFavoriteForCatalogItem(item);
+                    const isFav = Boolean(matchedFav);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
                     const isTr = isTurkishPriorityItem(item);
                     const isLastPlayed = lastPlayedItemId === item.id;
@@ -4163,6 +4437,8 @@ export function IptvHubSection({
                               ? 'border-emerald-400 bg-emerald-950/35 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
                               : isLastPlayed
                               ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
+                              : isFav
+                              ? 'border-amber-400/55 bg-amber-950/15 hover:border-amber-300'
                               : isTr
                               ? 'border-emerald-500/40 bg-black/85 hover:border-emerald-400'
                               : 'border-zinc-800 bg-black/75 hover:border-zinc-600'
@@ -4191,6 +4467,11 @@ export function IptvHubSection({
                                 {item.name}
                               </p>
                               <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px]">
+                                {isFav && (
+                                  <span className="rounded border border-amber-400/60 bg-amber-500/15 px-1.5 py-0.5 font-bold text-amber-200">
+                                    ★ Favorim
+                                  </span>
+                                )}
                                 <span className="max-w-[170px] truncate rounded border border-emerald-500/35 bg-emerald-950/35 px-1.5 py-0.5 font-semibold text-emerald-200">
                                   📡 {srvName}
                                 </span>
@@ -4329,11 +4610,17 @@ export function IptvHubSection({
                             </div>
 
                             {item.kind !== 'series' && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleFavoriteAndSync({
+                              <div className="flex items-center gap-1">
+                                {isFav && (
+                                  <span className="rounded border border-amber-400/65 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-amber-200">
+                                    ★ FAVORIM
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleFavoriteAndSync({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -4344,13 +4631,14 @@ export function IptvHubSection({
                                       fallbackTsUrl: item.fallbackTsUrl,
                                       serverName: srvName,
                                     });
-                                }}
-                                className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
-                                  isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
-                                }`}
-                              >
-                                {isFav ? '★' : '☆'}
-                              </button>
+                                  }}
+                                  className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
+                                    isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
+                                  }`}
+                                >
+                                  {isFav ? '★' : '☆'}
+                                </button>
+                              </div>
                             )}
                           </div>
 
@@ -4515,6 +4803,38 @@ export function IptvHubSection({
                   🇹🇷 TR Ustte: {prioritizeTrFolders ? 'Acik' : 'Orijinal Sira'}
                 </button>
 
+                {iptvFavorites.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPrioritizeFavItems((v) => !v)}
+                      className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                        prioritizeFavItems
+                          ? 'border-amber-400/75 bg-amber-500/20 text-amber-100'
+                          : 'border-zinc-800 bg-black text-zinc-400 hover:text-amber-200'
+                      }`}
+                      title="Baska bir sunucudan favorilediginiz kanallari bu sunucuda da tanir ve klasorun en ustune cikarir"
+                    >
+                      ★ Favoriler Ustte: {prioritizeFavItems ? 'Acik' : 'Kapali'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setOnlyShowFavItems((v) => !v)}
+                      className={`rounded-xl border px-2.5 py-1.5 text-xs font-semibold transition ${
+                        onlyShowFavItems
+                          ? 'border-amber-400 bg-amber-400 font-bold text-zinc-950'
+                          : folderFavMatchCount > 0
+                          ? 'border-amber-500/45 bg-amber-950/25 text-amber-200 hover:border-amber-400'
+                          : 'border-zinc-800 bg-black text-zinc-400 hover:text-amber-200'
+                      }`}
+                      title="Secili klasorde yalnizca favorilediginiz kanallari filtreler"
+                    >
+                      ★ Sadece Favorim{folderFavMatchCount > 0 ? ` (${folderFavMatchCount})` : ''}
+                    </button>
+                  </>
+                )}
+
                 <input
                   type="search"
                   value={itemSearch}
@@ -4588,9 +4908,22 @@ export function IptvHubSection({
                   ))}
                 </div>
               ) : renderedFolderItems.length === 0 ? (
-                <p className="py-10 text-center text-xs text-zinc-500">
-                  Bu klasorde gosterilecek icerik bulunamadi.
-                </p>
+                <div className="space-y-2 py-10 text-center text-xs text-zinc-500">
+                  <p>
+                    {onlyShowFavItems
+                      ? 'Bu klasorde favorilerinizle eslesen kanal bulunamadi.'
+                      : 'Bu klasorde gosterilecek icerik bulunamadi.'}
+                  </p>
+                  {onlyShowFavItems && (
+                    <button
+                      type="button"
+                      onClick={() => setOnlyShowFavItems(false)}
+                      className="rounded-lg border border-amber-400/50 bg-amber-500/15 px-3 py-1.5 text-xs font-bold text-amber-200 hover:border-amber-300"
+                    >
+                      Tum Klasor Icerigini Goster
+                    </button>
+                  )}
+                </div>
               ) : (
                 <>
                 <div
@@ -4603,7 +4936,8 @@ export function IptvHubSection({
                   {renderedFolderItems.map((item, cardIdx) => {
                     const isTvFocused = focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
-                    const isFav = favoriteKeySet.has(favKey);
+                    const matchedFav = findMatchingFavoriteForCatalogItem(item);
+                    const isFav = Boolean(matchedFav);
                     const extUpper = (item.ext || 'm3u8').toUpperCase();
                     const isSeparatorRow = isFakeSeparatorItemTitle(item.name);
                     const isLastPlayed = lastPlayedItemId === item.id;
@@ -4624,6 +4958,8 @@ export function IptvHubSection({
                               ? 'border-cyan-400 bg-cyan-950/30 ring-1 ring-cyan-400/50'
                               : isSeparatorRow
                               ? 'border-amber-500/45 bg-amber-950/20 hover:border-amber-400'
+                              : isFav
+                              ? 'border-amber-400/55 bg-amber-950/15 hover:border-amber-300'
                               : 'border-zinc-800 bg-black/80 hover:border-emerald-400/80'
                           }`}
                         >
@@ -4661,6 +4997,14 @@ export function IptvHubSection({
                                 {isSeparatorRow && (
                                   <span className="font-semibold text-amber-300/90">
                                     Kategori / Bolum Ayraci
+                                  </span>
+                                )}
+                                {isFav && !isSeparatorRow && (
+                                  <span
+                                    className="rounded border border-amber-400/60 bg-amber-500/15 px-1.5 py-0.5 font-bold text-amber-200"
+                                    title="Evrensel Favori • Tum eski ve yeni sunucularda otomatik taninir"
+                                  >
+                                    ★ Favorim
                                   </span>
                                 )}
                                 {isLastPlayed && (
@@ -4789,11 +5133,17 @@ export function IptvHubSection({
                             </span>
 
                             {item.kind === 'vod' && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleFavoriteAndSync({
+                              <div className="flex items-center gap-1">
+                                {isFav && (
+                                  <span className="rounded border border-amber-400/65 bg-zinc-950/90 px-1.5 py-0.5 text-[9.5px] font-extrabold text-amber-200">
+                                    ★ FAVORIM
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleToggleFavoriteAndSync({
                                       favKey,
                                       name: item.name,
                                       poster: item.poster,
@@ -4802,13 +5152,14 @@ export function IptvHubSection({
                                       streamUrl: item.streamUrl,
                                       serverName: selectedServer.name,
                                     });
-                                }}
-                                className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
-                                  isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
-                                }`}
-                              >
-                                {isFav ? '★' : '☆'}
-                              </button>
+                                  }}
+                                  className={`rounded bg-zinc-950/85 px-1.5 py-0.5 text-xs ${
+                                    isFav ? 'text-amber-400' : 'text-zinc-400 hover:text-amber-300'
+                                  }`}
+                                >
+                                  {isFav ? '★' : '☆'}
+                                </button>
+                              </div>
                             )}
                           </div>
 

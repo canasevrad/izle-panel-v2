@@ -137,6 +137,7 @@ export type IptvFavoriteBackupEntry = {
 
 export type IptvFavoriteItem = {
   favKey: string;
+  canonicalId?: string;
   name: string;
   cleanDisplayTitle?: string;
   cleanQuery?: string;
@@ -169,6 +170,7 @@ export type IptvUiSessionState = {
   poolKindFilter?: IptvPoolKindFilter;
   poolSortMode?: IptvPoolSortMode;
   favFilterTab?: IptvFavoriteFilterTab;
+  prioritizeFavItems?: boolean;
   selectedFolderByContext: Record<string, string>;
 };
 
@@ -253,6 +255,7 @@ const DEFAULT_UI_SESSION: IptvUiSessionState = {
   poolKindFilter: 'all',
   poolSortMode: 'smart',
   favFilterTab: 'all',
+  prioritizeFavItems: false,
   selectedFolderByContext: {},
 };
 
@@ -319,6 +322,7 @@ export function loadIptvUiSession(): IptvUiSessionState {
         parsed.favFilterTab === 'vod'
           ? parsed.favFilterTab
           : 'all',
+      prioritizeFavItems: Boolean(parsed.prioritizeFavItems),
       selectedFolderByContext: folderMap,
     };
   } catch {
@@ -1149,24 +1153,6 @@ export function saveIptvHunterSources(sources: IptvHunterSource[]): void {
   }
 }
 
-export function loadIptvFavorites(): IptvFavoriteItem[] {
-  if (typeof window === 'undefined') return [];
-  try {
-    const raw = localStorage.getItem(IPTV_FAVORITES_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (x): x is IptvFavoriteItem =>
-        Boolean(
-          x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
-        ),
-    );
-  } catch {
-    return [];
-  }
-}
-
 const CHANNEL_NOISE_TOKENS = new Set([
   'tr',
   'turkce',
@@ -1191,6 +1177,7 @@ const CHANNEL_NOISE_TOKENS = new Set([
   'avc',
   'raw',
   'hq',
+  'lq',
   '4k',
   '8k',
   '1080p',
@@ -1201,12 +1188,31 @@ const CHANNEL_NOISE_TOKENS = new Set([
   '2160p',
   '50fps',
   '60fps',
+  '25fps',
   'yedek',
   'backup',
   'low',
   'multi',
   'org',
   'orj',
+  'dublaj',
+  'altyazi',
+  'altyazili',
+  'dual',
+]);
+
+const ACRONYM_STRIP_TRAILING_TV_SET = new Set([
+  'ntv',
+  'atv',
+  'krt',
+  'tlc',
+  'dmax',
+  'tv8',
+  'a2',
+  'cnn',
+  'bbc',
+  'mtv',
+  'vh1',
 ]);
 
 function foldAsciiChannelText(input: string): string {
@@ -1226,16 +1232,40 @@ function foldAsciiChannelText(input: string): string {
 
 function normalizeCompoundBrandTokens(foldedQuery: string): string {
   return foldedQuery
+    .replace(/(\d)_(\d)/g, '$1 $2')
     .replace(/\bpowerturk\b/g, 'power turk')
     .replace(/\bdreamturk\b/g, 'dream turk')
+    .replace(/\bnumberone\b/g, 'number 1')
     .replace(/\bnumber1\b/g, 'number 1')
     .replace(/\bnr1\b/g, 'number 1')
     .replace(/\bcnnturk\b/g, 'cnn turk')
     .replace(/\bhaberturk\b/g, 'haber turk')
-    .replace(/\bbeinsports\b/g, 'bein sports')
-    .replace(/\bssport\b/g, 's sport')
+    .replace(/\bbeinsports?\b/g, 'bein sports')
+    .replace(/\bbein\s+sport\b/g, 'bein sports')
+    .replace(/\bssports?\b/g, 's sport')
+    .replace(/\bs\s+sports\b/g, 's sport')
     .replace(/\btrtmuzik\b/g, 'trt muzik')
+    .replace(/\btrtspor\b/g, 'trt spor')
+    .replace(/\btrthaber\b/g, 'trt haber')
+    .replace(/\btrtbelgesel\b/g, 'trt belgesel')
+    .replace(/\btrtcocuk\b/g, 'trt cocuk')
+    .replace(/\btrtturk\b/g, 'trt turk')
     .replace(/\bkralpop\b/g, 'kral pop')
+    .replace(/\bkraltv\b/g, 'kral tv')
+    .replace(/\bshowtv\b/g, 'show tv')
+    .replace(/\bstartv\b/g, 'star tv')
+    .replace(/\bkanald\b/g, 'kanal d')
+    .replace(/\bkanal7\b/g, 'kanal 7')
+    .replace(/\bbeyaztv\b/g, 'beyaz tv')
+    .replace(/\bhalktv\b/g, 'halk tv')
+    .replace(/\bnowtv\b/g, 'now')
+    .replace(/\btele1\b/g, 'tele 1')
+    .replace(/\btv8\b/g, 'tv 8')
+    .replace(/\baspor\b/g, 'a spor')
+    .replace(/\bahaber\b/g, 'a haber')
+    .replace(/\bapara\b/g, 'a para')
+    .replace(/\bteve2\b/g, 'teve 2')
+    .replace(/\bnational\s+geographic\b/g, 'nat geo')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -1244,17 +1274,18 @@ export function extractCleanChannelIdentity(rawName: string): {
   cleanDisplayTitle: string;
   cleanQuery: string;
 } {
-  let s = String(rawName || '').trim();
-  if (!s) return { cleanDisplayTitle: 'Kanal', cleanQuery: '' };
+  const rawTrimmed = String(rawName || '').trim();
+  if (!rawTrimmed) return { cleanDisplayTitle: 'Kanal', cleanQuery: '' };
 
+  let s = rawTrimmed.replace(/(\d)[.,](\d)/g, '$1_$2');
   s = s.replace(/^[\s|┃\[({★☆➤►•\-_:]+/, '');
   s = s.replace(
-    /^(?:(?:TR|UK|US|DE|FR|NL|AZ|EU|VIP|MUSIC|MUZIK|MÜZİK)\s*[:|\-•┃\]>]+\s*)+/i,
+    /^(?:(?:TR|TURK|TÜRK|UK|US|DE|FR|NL|AZ|EU|VIP|MUSIC|MUZIK|MÜZİK|ULUSAL|SPOR|SINEMA|SİNEMA)\s*[:|\-•┃\]>]+\s*)+/i,
     '',
   );
   s = s.replace(/^\d{1,4}\s*[.\-:|]\s*(?=[A-Za-zÇĞİÖŞÜçğıöşü])/, '');
   s = s.replace(
-    /[\[(]\s*(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|1080P|720P|50FPS|60FPS|VIP|BACKUP|YEDEK|TR)[^)\]]*[\])]/gi,
+    /[\[(]\s*(?:4K|UHD|FHD|HD|SD|HEVC|H\.?265|H\.?264|1080P|720P|50FPS|60FPS|VIP|BACKUP|YEDEK|TR|DUBLAJ|ALTYAZI)[^)\]]*[\])]/gi,
     ' ',
   );
 
@@ -1266,13 +1297,13 @@ export function extractCleanChannelIdentity(rawName: string): {
     const cleanTok = tok.replace(/^[\[({<>.,!?'"★☆]+|[\])}<>.,!?'"★☆]+$/g, '');
     if (!cleanTok) continue;
     const folded = foldAsciiChannelText(cleanTok);
-    const foldedNoDot = folded.replace(/\./g, '');
+    const foldedNoDot = folded.replace(/[._]/g, '');
     if (CHANNEL_NOISE_TOKENS.has(foldedNoDot)) continue;
 
-    keptDisplay.push(cleanTok);
-    const subParts = folded.split(/[^a-z0-9]+/).filter(Boolean);
+    keptDisplay.push(cleanTok.replace(/_/g, '.'));
+    const subParts = folded.split(/[^a-z0-9_]+/).filter(Boolean);
     for (const sp of subParts) {
-      if (!CHANNEL_NOISE_TOKENS.has(sp)) {
+      if (!CHANNEL_NOISE_TOKENS.has(sp.replace(/_/g, ''))) {
         keptQuery.push(sp);
       }
     }
@@ -1280,17 +1311,49 @@ export function extractCleanChannelIdentity(rawName: string): {
 
   if (keptQuery.length === 0) {
     const fb = normalizeCompoundBrandTokens(
-      foldAsciiChannelText(rawName)
+      foldAsciiChannelText(rawTrimmed)
         .replace(/[^a-z0-9]+/g, ' ')
         .trim(),
     );
-    return { cleanDisplayTitle: rawName.trim(), cleanQuery: fb };
+    return { cleanDisplayTitle: rawTrimmed, cleanQuery: fb };
   }
 
   return {
     cleanDisplayTitle: keptDisplay.join(' '),
     cleanQuery: normalizeCompoundBrandTokens(keptQuery.join(' ')),
   };
+}
+
+export function buildFavoriteCanonicalIdentityKey(
+  kind: 'live' | 'vod',
+  rawName: string,
+): string {
+  const trimmed = String(rawName || '').trim();
+  if (!trimmed || isFakeSeparatorItemTitle(trimmed)) return '';
+
+  const { cleanQuery } = extractCleanChannelIdentity(trimmed);
+  if (!cleanQuery) return '';
+
+  let tokens = cleanQuery.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return '';
+
+  if (kind === 'live') {
+    if (tokens.length >= 3 && tokens[tokens.length - 1] === 'tv') {
+      tokens = tokens.slice(0, -1);
+    } else if (
+      tokens.length === 2 &&
+      tokens[1] === 'tv' &&
+      ACRONYM_STRIP_TRAILING_TV_SET.has(tokens[0])
+    ) {
+      tokens = [tokens[0]];
+    } else if (tokens.length === 2 && tokens[0] === 'now' && tokens[1] === 'tv') {
+      tokens = ['now'];
+    }
+  }
+
+  const core = tokens.join(' ').trim();
+  if (core.length < 2) return '';
+  return `${kind}::${core}`;
 }
 
 const MUSIC_CHANNEL_DETECTION_REGEX =
@@ -1315,29 +1378,134 @@ export function enrichIptvFavoriteItem(
   draft: Omit<IptvFavoriteItem, 'addedAt'> & { addedAt?: number },
 ): IptvFavoriteItem {
   const identity = extractCleanChannelIdentity(draft.name);
+  const canonicalId =
+    draft.canonicalId || buildFavoriteCanonicalIdentityKey(draft.kind, draft.name) || undefined;
   const favCategory = resolveFavoriteCategory(draft);
   return {
     ...draft,
-    cleanDisplayTitle: draft.cleanDisplayTitle || identity.cleanDisplayTitle,
-    cleanQuery: draft.cleanQuery || identity.cleanQuery,
+    ...(canonicalId ? { canonicalId } : {}),
+    cleanDisplayTitle: identity.cleanDisplayTitle || draft.cleanDisplayTitle,
+    cleanQuery: identity.cleanQuery || draft.cleanQuery,
     favCategory,
     healStatus: draft.healStatus ?? 'healthy',
     addedAt: draft.addedAt ?? Date.now(),
   };
 }
 
+export function deduplicateFavoritesByCanonicalIdentity(
+  rawList: IptvFavoriteItem[],
+): IptvFavoriteItem[] {
+  const mergedList: IptvFavoriteItem[] = [];
+  const indexByCanonical = new Map<string, number>();
+  const seenFavKeys = new Set<string>();
+
+  for (const rawItem of rawList) {
+    if (!rawItem || typeof rawItem.favKey !== 'string') continue;
+    const item = enrichIptvFavoriteItem(rawItem);
+    const cKey = item.canonicalId || '';
+
+    if (cKey && indexByCanonical.has(cKey)) {
+      const targetIdx = indexByCanonical.get(cKey)!;
+      const existing = mergedList[targetIdx];
+      const combinedBackups: IptvFavoriteBackupEntry[] = [...(existing.backupStreams ?? [])];
+      const seenUrls = new Set<string>([
+        existing.streamUrl,
+        ...combinedBackups.map((b) => b.streamUrl),
+      ]);
+
+      if (item.streamUrl && !seenUrls.has(item.streamUrl)) {
+        seenUrls.add(item.streamUrl);
+        combinedBackups.push({
+          streamUrl: item.streamUrl,
+          ...(item.fallbackTsUrl ? { fallbackTsUrl: item.fallbackTsUrl } : {}),
+          serverName: item.serverName || 'Yedek Sunucu',
+        });
+      }
+      for (const b of item.backupStreams ?? []) {
+        if (b?.streamUrl && !seenUrls.has(b.streamUrl)) {
+          seenUrls.add(b.streamUrl);
+          combinedBackups.push(b);
+        }
+      }
+
+      mergedList[targetIdx] = {
+        ...existing,
+        poster: existing.poster || item.poster,
+        backupStreams: combinedBackups.slice(0, 8),
+      };
+      continue;
+    }
+
+    if (seenFavKeys.has(item.favKey)) continue;
+    seenFavKeys.add(item.favKey);
+    if (cKey) {
+      indexByCanonical.set(cKey, mergedList.length);
+    }
+    mergedList.push(item);
+  }
+
+  return mergedList.slice(0, MAX_IPTV_FAVORITES_POOL);
+}
+
+export function loadIptvFavorites(): IptvFavoriteItem[] {
+  if (typeof window === 'undefined') return [];
+  try {
+    const raw = localStorage.getItem(IPTV_FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const valid = parsed.filter(
+      (x): x is IptvFavoriteItem =>
+        Boolean(
+          x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
+        ),
+    );
+    return deduplicateFavoritesByCanonicalIdentity(valid);
+  } catch {
+    return [];
+  }
+}
+
+export function doesFavoriteMatchCandidate(
+  fav: IptvFavoriteItem,
+  candidate: {
+    favKey?: string;
+    kind: 'live' | 'vod';
+    name: string;
+    streamUrl?: string;
+  },
+): boolean {
+  if (fav.kind !== candidate.kind) return false;
+  if (candidate.favKey && fav.favKey === candidate.favKey) return true;
+  if (candidate.streamUrl) {
+    if (fav.streamUrl === candidate.streamUrl) return true;
+    if ((fav.backupStreams ?? []).some((b) => b.streamUrl === candidate.streamUrl)) {
+      return true;
+    }
+  }
+  const favCanon = fav.canonicalId || buildFavoriteCanonicalIdentityKey(fav.kind, fav.name);
+  const candCanon = buildFavoriteCanonicalIdentityKey(candidate.kind, candidate.name);
+  return Boolean(favCanon && candCanon && favCanon === candCanon);
+}
+
 export function toggleIptvFavoriteItem(
   item: Omit<IptvFavoriteItem, 'addedAt'>,
 ): IptvFavoriteItem[] {
   const current = loadIptvFavorites();
-  const exists = current.some(
-    (f) => f.favKey === item.favKey || (item.streamUrl && f.streamUrl === item.streamUrl),
-  );
+  const exists = current.some((f) => doesFavoriteMatchCandidate(f, item));
+  const canonicalId = buildFavoriteCanonicalIdentityKey(item.kind, item.name);
+  const stableFavKey = canonicalId ? `id:${canonicalId}` : item.favKey;
+
   const next = exists
-    ? current.filter(
-        (f) => f.favKey !== item.favKey && (!item.streamUrl || f.streamUrl !== item.streamUrl),
-      )
-    : [enrichIptvFavoriteItem(item), ...current].slice(0, MAX_IPTV_FAVORITES_POOL);
+    ? current.filter((f) => !doesFavoriteMatchCandidate(f, item))
+    : [
+        enrichIptvFavoriteItem({
+          ...item,
+          favKey: stableFavKey,
+          ...(canonicalId ? { canonicalId } : {}),
+        }),
+        ...current,
+      ].slice(0, MAX_IPTV_FAVORITES_POOL);
 
   if (typeof window !== 'undefined') {
     try {
@@ -4916,12 +5084,300 @@ export function setLocalIptvVaultUpdatedAt(ts: number): void {
   }
 }
 
+function doesStreamMatchSpecificServer(
+  streamUrl: string,
+  serverName: string,
+  srv: IptvServerEntry,
+): boolean {
+  const u = (streamUrl || '').trim();
+  if (srv.kind === 'xtream' && srv.host) {
+    const srvHostKey = extractStreamHostKey(srv.host, srv.name);
+    const urlHostKey = extractStreamHostKey(u, '');
+    if (!srvHostKey || srvHostKey !== urlHostKey) return false;
+    if (!srv.username) return true;
+    const encU = encodeURIComponent(srv.username);
+    return (
+      u.includes(`/${srv.username}/`) ||
+      u.includes(`/${encU}/`) ||
+      u.includes(`username=${srv.username}`) ||
+      u.includes(`username=${encU}`)
+    );
+  }
+
+  if (srv.kind === 'portal' && srv.portalUrl && u.includes('mode=portal')) {
+    const pB64 = toBase64UrlUtf8(srv.portalUrl);
+    return u.includes(`p=${pB64}`);
+  }
+
+  if (srv.kind === 'm3u' || srv.kind === 'local-m3u') {
+    const cleanSrvTitle = formatCleanIptvServerDisplay(srv).cleanTitle;
+    const sName = (serverName || '').trim().toLowerCase();
+    if (!sName) return false;
+    return (
+      sName === srv.name.trim().toLowerCase() ||
+      (Boolean(cleanSrvTitle) && sName === cleanSrvTitle.trim().toLowerCase())
+    );
+  }
+
+  return false;
+}
+
+export function isFavoritePrimaryOrphanedOrDead(
+  fav: IptvFavoriteItem,
+  allServers: IptvServerEntry[],
+): boolean {
+  if (!fav.streamUrl || fav.healStatus === 'waiting_backup') return true;
+  if (allServers.length === 0) return false;
+
+  const matchingActive = allServers.some(
+    (srv) =>
+      doesStreamMatchSpecificServer(fav.streamUrl, fav.serverName, srv) &&
+      srv.health?.active !== false &&
+      !isServerConfirmedLocked(srv.health),
+  );
+  if (matchingActive) return false;
+
+  const matchingDeadOrLocked = allServers.some(
+    (srv) =>
+      doesStreamMatchSpecificServer(fav.streamUrl, fav.serverName, srv) &&
+      (srv.health?.active === false || isServerConfirmedLocked(srv.health)),
+  );
+  if (matchingDeadOrLocked) return true;
+
+  const urlLow = fav.streamUrl.toLowerCase();
+  if (urlLow.includes('iptv-org') || urlLow.includes('akamaized.net')) {
+    return false;
+  }
+  const hasAnyMatchingInPool = allServers.some((srv) =>
+    doesStreamMatchSpecificServer(fav.streamUrl, fav.serverName, srv),
+  );
+  return !hasAnyMatchingInPool;
+}
+
+export function evictDeletedServersFromFavorites(
+  currentFavorites: IptvFavoriteItem[],
+  deletedServers: IptvServerEntry[],
+  remainingServers: IptvServerEntry[],
+): {
+  nextFavorites: IptvFavoriteItem[];
+  changed: boolean;
+  promotedCount: number;
+  orphanedFavorites: IptvFavoriteItem[];
+} {
+  if (currentFavorites.length === 0 || deletedServers.length === 0) {
+    return {
+      nextFavorites: currentFavorites,
+      changed: false,
+      promotedCount: 0,
+      orphanedFavorites: [],
+    };
+  }
+
+  let changed = false;
+  let promotedCount = 0;
+  const orphanedFavorites: IptvFavoriteItem[] = [];
+
+  const isOwnedByDeletedAndNotRemaining = (streamUrl: string, srvName: string): boolean => {
+    const stillActiveInRemaining = remainingServers.some(
+      (rem) =>
+        doesStreamMatchSpecificServer(streamUrl, srvName, rem) &&
+        rem.health?.active !== false &&
+        !isServerConfirmedLocked(rem.health),
+    );
+    if (stillActiveInRemaining) return false;
+    return deletedServers.some((del) => doesStreamMatchSpecificServer(streamUrl, srvName, del));
+  };
+
+  const nextFavorites = currentFavorites.map((rawFav) => {
+    const fav = enrichIptvFavoriteItem(rawFav);
+    const prevBackups = fav.backupStreams ?? [];
+    const survivingBackups = prevBackups.filter(
+      (b) => !isOwnedByDeletedAndNotRemaining(b.streamUrl, b.serverName),
+    );
+    const backupsPruned = survivingBackups.length !== prevBackups.length;
+    const primaryDeleted = isOwnedByDeletedAndNotRemaining(fav.streamUrl, fav.serverName);
+
+    if (!primaryDeleted && !backupsPruned) {
+      return rawFav;
+    }
+
+    changed = true;
+
+    if (primaryDeleted) {
+      if (survivingBackups.length > 0) {
+        const promoted = survivingBackups[0];
+        promotedCount += 1;
+        return {
+          ...fav,
+          streamUrl: promoted.streamUrl,
+          fallbackTsUrl: promoted.fallbackTsUrl,
+          serverName: promoted.serverName,
+          backupStreams: survivingBackups.slice(1),
+          healStatus: 'healed' as const,
+          lastHealedAt: Date.now(),
+        };
+      }
+
+      const waitingItem: IptvFavoriteItem = {
+        ...fav,
+        backupStreams: [],
+        healStatus: 'waiting_backup',
+      };
+      orphanedFavorites.push(waitingItem);
+      return waitingItem;
+    }
+
+    return {
+      ...fav,
+      backupStreams: survivingBackups,
+    };
+  });
+
+  return {
+    nextFavorites,
+    changed,
+    promotedCount,
+    orphanedFavorites,
+  };
+}
+
+export function absorbCatalogItemsIntoFavorites(
+  currentFavorites: IptvFavoriteItem[],
+  catalogItems: IptvCatalogItem[],
+  defaultServer: IptvServerEntry | null,
+  allServers: IptvServerEntry[],
+): {
+  nextFavorites: IptvFavoriteItem[];
+  changed: boolean;
+  adoptedPrimaryCount: number;
+  addedBackupCount: number;
+} {
+  if (currentFavorites.length === 0 || catalogItems.length === 0) {
+    return {
+      nextFavorites: currentFavorites,
+      changed: false,
+      adoptedPrimaryCount: 0,
+      addedBackupCount: 0,
+    };
+  }
+
+  const serversById = new Map(allServers.map((s) => [s.id, s]));
+  const favIndexByCanonical = new Map<string, number>();
+  const workingFavs = currentFavorites.map((f, idx) => {
+    const enriched = enrichIptvFavoriteItem(f);
+    if (enriched.canonicalId && !favIndexByCanonical.has(enriched.canonicalId)) {
+      favIndexByCanonical.set(enriched.canonicalId, idx);
+    }
+    return enriched;
+  });
+
+  if (favIndexByCanonical.size === 0) {
+    return {
+      nextFavorites: currentFavorites,
+      changed: false,
+      adoptedPrimaryCount: 0,
+      addedBackupCount: 0,
+    };
+  }
+
+  let changed = false;
+  let adoptedPrimaryCount = 0;
+  let addedBackupCount = 0;
+
+  for (const item of catalogItems) {
+    if (item.kind !== 'live' && item.kind !== 'vod') continue;
+    if (!item.streamUrl || isFakeSeparatorItemTitle(item.name)) continue;
+
+    const cKey = buildFavoriteCanonicalIdentityKey(item.kind, item.name);
+    if (!cKey) continue;
+    const favIdx = favIndexByCanonical.get(cKey);
+    if (favIdx === undefined) continue;
+
+    const owningSrv = (item.serverId ? serversById.get(item.serverId) : null) ?? defaultServer;
+    if (
+      owningSrv &&
+      (owningSrv.health?.active === false || isServerConfirmedLocked(owningSrv.health))
+    ) {
+      continue;
+    }
+
+    const fav = workingFavs[favIdx];
+    const cleanSrvLabel = owningSrv
+      ? formatCleanIptvServerDisplay(owningSrv).cleanTitle || owningSrv.name
+      : item.serverName || 'IPTV Sunucu';
+    const isPerm = owningSrv ? owningSrv.kind === 'm3u' || owningSrv.kind === 'local-m3u' : false;
+
+    const candHostKey = extractStreamHostKey(item.streamUrl, cleanSrvLabel);
+    const primaryOrphaned = isFavoritePrimaryOrphanedOrDead(fav, allServers);
+
+    if (primaryOrphaned && item.streamUrl !== fav.streamUrl) {
+      const filteredBackups = (fav.backupStreams ?? []).filter(
+        (b) =>
+          b.streamUrl !== item.streamUrl &&
+          extractStreamHostKey(b.streamUrl, b.serverName) !== candHostKey,
+      );
+      workingFavs[favIdx] = {
+        ...fav,
+        poster: fav.poster || item.poster || '',
+        ext: item.ext || fav.ext,
+        streamUrl: item.streamUrl,
+        fallbackTsUrl: item.fallbackTsUrl,
+        serverName: cleanSrvLabel,
+        backupStreams: filteredBackups.slice(0, 7),
+        healStatus: 'healed',
+        lastHealedAt: Date.now(),
+      };
+      changed = true;
+      adoptedPrimaryCount += 1;
+      continue;
+    }
+
+    if (item.streamUrl === fav.streamUrl) continue;
+    const primaryHostKey = extractStreamHostKey(fav.streamUrl, fav.serverName);
+    if (candHostKey === primaryHostKey) continue;
+
+    const curBackups = fav.backupStreams ?? [];
+    if (curBackups.length >= 8) continue;
+    const hostAlreadyInBackups = curBackups.some(
+      (b) =>
+        b.streamUrl === item.streamUrl ||
+        extractStreamHostKey(b.streamUrl, b.serverName) === candHostKey,
+    );
+    if (hostAlreadyInBackups) continue;
+
+    const nextEntry: IptvFavoriteBackupEntry = {
+      streamUrl: item.streamUrl,
+      ...(item.fallbackTsUrl ? { fallbackTsUrl: item.fallbackTsUrl } : {}),
+      serverName: cleanSrvLabel,
+      ...(isPerm ? { isPermanentM3u: true } : {}),
+    };
+
+    workingFavs[favIdx] = {
+      ...fav,
+      poster: fav.poster || item.poster || '',
+      backupStreams: isPerm
+        ? [nextEntry, ...curBackups].slice(0, 8)
+        : [...curBackups, nextEntry].slice(0, 8),
+    };
+    changed = true;
+    addedBackupCount += 1;
+  }
+
+  return {
+    nextFavorites: changed ? workingFavs : currentFavorites,
+    changed,
+    adoptedPrimaryCount,
+    addedBackupCount,
+  };
+}
+
 export function saveIptvFavorites(favorites: IptvFavoriteItem[]): void {
   if (typeof window === 'undefined') return;
   try {
+    const deduped = deduplicateFavoritesByCanonicalIdentity(favorites);
     localStorage.setItem(
       IPTV_FAVORITES_STORAGE_KEY,
-      JSON.stringify(favorites.slice(0, MAX_IPTV_FAVORITES_POOL)),
+      JSON.stringify(deduped.slice(0, MAX_IPTV_FAVORITES_POOL)),
     );
   } catch {
     // Ignore storage quota errors
@@ -4991,11 +5447,13 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
         )
       : [];
     const favorites = Array.isArray(parsed.favorites)
-      ? parsed.favorites.filter(
-          (x): x is IptvFavoriteItem =>
-            Boolean(
-              x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
-            ),
+      ? deduplicateFavoritesByCanonicalIdentity(
+          parsed.favorites.filter(
+            (x): x is IptvFavoriteItem =>
+              Boolean(
+                x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
+              ),
+          ),
         )
       : [];
 

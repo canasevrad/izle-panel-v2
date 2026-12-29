@@ -2510,7 +2510,11 @@ function AppWorkspace() {
     ) {
       const targetFavKey = lastIptvLaunch.favoriteKey;
       const savedFavs = loadIptvFavorites();
-      const matchedFav = savedFavs.find((f) => f.favKey === targetFavKey);
+      const matchedFav = savedFavs.find(
+        (f) =>
+          f.favKey === targetFavKey ||
+          Boolean(f.canonicalId && `id:${f.canonicalId}` === targetFavKey),
+      );
       const savedPool = loadSavedIptvServers();
 
       if (matchedFav && savedPool.length > 0) {
@@ -2530,7 +2534,7 @@ function AppWorkspace() {
             });
 
             const nextFavList = savedFavs.map((f) =>
-              f.favKey === targetFavKey ? healRes.updated : f,
+              f.favKey === matchedFav.favKey ? healRes.updated : f,
             );
             saveIptvFavorites(nextFavList);
 
