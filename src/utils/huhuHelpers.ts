@@ -128,18 +128,21 @@ export function buildVercelTunnelPlayUrl(
   target: ParsedHuhuTarget,
   fresh = false,
 ): string {
+  const workerBase = getHuhuWorkerBaseUrl();
+  const localOrigin = getActiveLocalStreamEngineOrigin();
   const preferredPrefix = getPreferredStreamTunnelPrefix();
   if (!preferredPrefix) {
-    const workerBase = getHuhuWorkerBaseUrl();
     if (workerBase) {
       return buildWorkerPlayUrl(workerBase, target);
     }
   }
   const origin = getPanelSelfOrigin();
   const prefix = preferredPrefix || (origin ? `${origin}/api/stream` : '/api/stream');
+  const workerHintParam =
+    localOrigin && workerBase ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBase))}` : '';
   return `${prefix}?mode=play&domain=${encodeURIComponent(
     target.baseDomain,
-  )}&id=${encodeURIComponent(target.channelId)}&type=m3u8${
+  )}&id=${encodeURIComponent(target.channelId)}${workerHintParam}&type=m3u8${
     fresh ? `&fresh=1&_t=${Date.now()}` : ''
   }`;
 }
@@ -411,6 +414,14 @@ export function upgradeRawStreamUrlForHttpsPlayback(
               : 'https://izle-panel.local';
           const parsedTunnel = new URL(text, base);
           if (parsedTunnel.pathname === '/api/stream') {
+            const wBase = getHuhuWorkerBaseUrl();
+            if (
+              wBase &&
+              (parsedTunnel.searchParams.get('mode') || '').toLowerCase() === 'play' &&
+              !parsedTunnel.searchParams.get('w')
+            ) {
+              parsedTunnel.searchParams.set('w', toBase64UrlUtf8(wBase));
+            }
             return {
               finalUrl: `${activeLocalOrigin}/api/stream${parsedTunnel.search}`,
               via: 'vercel-tunnel',
@@ -433,13 +444,13 @@ export function upgradeRawStreamUrlForHttpsPlayback(
       return { finalUrl: text, via: 'vercel-tunnel' };
     }
 
+    // KRITIK v51: Cloudflare Worker /play/...m3u8 adreslerine ASLA ?panel=http://127.0.0.1... ekleme!
+    // (Chrome PNA guvenlik kurali https://*.workers.dev -> http://127.0.0.1 302 yonlendirmesini engelliyordu!)
     const workerHuhu = parseWorkerBackedHuhuUrl(text);
     if (workerHuhu && !options?.forceVercelTunnel) {
       try {
         const wUrl = new URL(text);
-        if (activeLocalOrigin) {
-          wUrl.searchParams.set('panel', activeLocalOrigin);
-        } else if (isVercelQuotaShieldEnabled()) {
+        if (activeLocalOrigin || isVercelQuotaShieldEnabled()) {
           wUrl.searchParams.delete('panel');
         }
         return { finalUrl: wUrl.href, via: 'cloudflare-worker' };
@@ -635,9 +646,7 @@ export function upgradeRawStreamUrlForHttpsPlayback(
 export function buildWorkerPlayUrl(workerBaseUrl: string, target: ParsedHuhuTarget): string {
   const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
   if (!cleanBase) return target.canonicalPlayUrl;
-  const localOrigin = getActiveLocalStreamEngineOrigin();
-  const panelQuery = localOrigin ? `?panel=${encodeURIComponent(localOrigin)}` : '';
-  return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8${panelQuery}`;
+  return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8`;
 }
 
 export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
@@ -645,10 +654,7 @@ export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
     const parsed = new URL(rawWorkerPlayUrl);
     parsed.searchParams.set('fresh', '1');
     parsed.searchParams.set('_t', String(Date.now()));
-    const localOrigin = getActiveLocalStreamEngineOrigin();
-    if (localOrigin) {
-      parsed.searchParams.set('panel', localOrigin);
-    } else if (isVercelQuotaShieldEnabled()) {
+    if (getActiveLocalStreamEngineOrigin() || isVercelQuotaShieldEnabled()) {
       parsed.searchParams.delete('panel');
     } else if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
       parsed.searchParams.set('panel', window.location.origin);
@@ -993,13 +999,13 @@ async function resolveViaCloudflareWorker(
 
   try {
     const localOrigin = getActiveLocalStreamEngineOrigin();
-    const panelParam = localOrigin
-      ? `&panel=${encodeURIComponent(localOrigin)}`
-      : !isVercelQuotaShieldEnabled() &&
-        typeof window !== 'undefined' &&
-        window.location.protocol === 'https:'
-      ? `&panel=${encodeURIComponent(window.location.origin)}`
-      : '';
+    const panelParam =
+      !localOrigin &&
+      !isVercelQuotaShieldEnabled() &&
+      typeof window !== 'undefined' &&
+      window.location.protocol === 'https:'
+        ? `&panel=${encodeURIComponent(window.location.origin)}`
+        : '';
     const endpoint = `${workerOrigin}/resolve?url=${encodeURIComponent(
       target.canonicalPlayUrl,
     )}&region=${encodeURIComponent(region)}&language=${encodeURIComponent(language)}${panelParam}`;
@@ -1022,14 +1028,41 @@ async function resolveViaCloudflareWorker(
       error?: string;
     };
 
-    const rawUpstream = typeof payload?.rawUpstreamUrl === 'string' ? payload.rawUpstreamUrl.trim() : '';
+    const rawUpstream =
+      (typeof payload?.rawUpstreamUrl === 'string' && payload.rawUpstreamUrl.trim()) ||
+      (typeof payload?.url === 'string' &&
+      /^https?:\/\//i.test(payload.url.trim()) &&
+      !payload.url.includes('/play/')
+        ? payload.url.trim()
+        : '');
     const upstreamNeedsPortTunnel =
       Boolean(rawUpstream) && !isCloudflareSafeStreamPort(rawUpstream);
 
+    // Eger :8008 ozel portlu Huhu yayini geldiyse ve PC/TV Yerel Akis Motoru aktifse:
+    // Turkiye BTK engeline hic takilmadan cozulen ham :8008 adresini dogrudan Yerel Motor mode=m3u8'e ver!
+    if (upstreamNeedsPortTunnel && localOrigin && rawUpstream) {
+      return {
+        ok: true,
+        playUrl: target.canonicalPlayUrl,
+        streamUrl: `${localOrigin}/api/stream?mode=m3u8&u=${toBase64UrlUtf8(
+          rawUpstream,
+        )}&d=${encodeURIComponent(target.baseDomain)}&type=m3u8`,
+        name: typeof payload?.name === 'string' ? payload.name.trim() : '',
+        live: payload?.live !== false,
+        format: typeof payload?.format === 'string' ? payload.format.trim().toLowerCase() : 'hls',
+        isHttps: true,
+        via: 'vercel-tunnel',
+        errorMessage: null,
+      };
+    }
+
     const workerPlayUrl = upstreamNeedsPortTunnel
       ? buildVercelTunnelPlayUrl(target)
-      : (typeof payload?.url === 'string' && payload.url.trim()) ||
-        buildWorkerPlayUrl(workerOrigin, target);
+      : (typeof payload?.url === 'string' &&
+          payload.url.trim() &&
+          !payload.url.includes('?panel='))
+      ? payload.url.trim()
+      : buildWorkerPlayUrl(workerOrigin, target);
 
     if (!response.ok || !payload?.ok) {
       return {
@@ -1259,6 +1292,7 @@ async function resolveViaVercelApi(
     }
 
     const workerBase = getHuhuWorkerBaseUrl();
+    const localOrigin = getActiveLocalStreamEngineOrigin();
     const cfPortSafe =
       typeof payload.isCloudflareSafePort === 'boolean'
         ? payload.isCloudflareSafePort
@@ -1267,6 +1301,10 @@ async function resolveViaVercelApi(
     const permanentStreamUrl =
       workerBase && cfPortSafe
         ? buildWorkerPlayUrl(workerBase, target)
+        : localOrigin
+        ? `${localOrigin}/api/stream?mode=m3u8&u=${toBase64UrlUtf8(
+            rawStreamUrl,
+          )}&d=${encodeURIComponent(target.baseDomain)}&type=m3u8`
         : (typeof payload.tunnelPlayUrl === 'string' && payload.tunnelPlayUrl.trim()) ||
           buildVercelTunnelPlayUrl(target);
 

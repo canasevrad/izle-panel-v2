@@ -19,7 +19,11 @@ import {
   withFreshStreamAttemptParams,
   type HuhuResolveVia,
 } from './huhuHelpers';
-import { canUseStreamTunnelNow } from './localStreamEngine';
+import {
+  canUseStreamTunnelNow,
+  getActiveLocalStreamEngineOrigin,
+  isVercelQuotaShieldEnabled,
+} from './localStreamEngine';
 import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
@@ -484,11 +488,14 @@ export function attachStreamToVideo(
     }
   };
 
-  const isHuhuFixedSource = isHuhuPlayUrl(url);
   const parsedWorkerHuhu = parseWorkerBackedHuhuUrl(url);
   const parsedTunnelHuhu = parseVercelTunnelHuhuUrl(url);
+  const shouldResolveSavedTunnelDynamically =
+    Boolean(parsedTunnelHuhu) &&
+    (Boolean(getActiveLocalStreamEngineOrigin()) || isVercelQuotaShieldEnabled());
+  const isHuhuFixedSource = isHuhuPlayUrl(url) || shouldResolveSavedTunnelDynamically;
   const isWorkerBackedHuhu = Boolean(parsedWorkerHuhu);
-  const isVercelTunnelHuhu = Boolean(parsedTunnelHuhu);
+  const isVercelTunnelHuhu = Boolean(parsedTunnelHuhu) && !shouldResolveSavedTunnelDynamically;
 
   const preparePlayableStreamUrl = (
     candidateUrl: string,
@@ -497,6 +504,17 @@ export function attachStreamToVideo(
     finalUrl: string;
     via: HuhuResolveVia | null;
   } => {
+    if (parseWorkerBackedHuhuUrl(candidateUrl) && mode !== 'force-vercel') {
+      try {
+        const cleanW = new URL(candidateUrl);
+        if (getActiveLocalStreamEngineOrigin() || isVercelQuotaShieldEnabled()) {
+          cleanW.searchParams.delete('panel');
+        }
+        return { finalUrl: cleanW.href, via: 'cloudflare-worker' };
+      } catch {
+        return { finalUrl: candidateUrl, via: 'cloudflare-worker' };
+      }
+    }
     const tunnelHuhu = parseVercelTunnelHuhuUrl(candidateUrl);
     if (tunnelHuhu) {
       const redirected = buildVercelTunnelPlayUrl(tunnelHuhu, false);
@@ -969,8 +987,19 @@ export function attachStreamToVideo(
         if (isWorkerBackedHuhu && parsedWorkerHuhu) {
           if (!hasMediaLoaded && !triedVercelTunnelFailover) {
             triedVercelTunnelFailover = true;
-            activeStreamUrl = buildVercelTunnelPlayUrl(parsedWorkerHuhu, true);
-            huhuResolvedVia = 'vercel-tunnel';
+            const resolvedPortFallback = await resolveHuhuPlayUrl(
+              parsedWorkerHuhu.canonicalPlayUrl,
+              { bypassCache: true },
+            );
+            if (disposed) return;
+            if (resolvedPortFallback.ok && resolvedPortFallback.streamUrl) {
+              const prep = preparePlayableStreamUrl(resolvedPortFallback.streamUrl);
+              activeStreamUrl = prep.finalUrl;
+              huhuResolvedVia = prep.via ?? resolvedPortFallback.via;
+            } else {
+              activeStreamUrl = buildVercelTunnelPlayUrl(parsedWorkerHuhu, true);
+              huhuResolvedVia = 'vercel-tunnel';
+            }
           } else {
             activeStreamUrl = buildFreshWorkerPlayRetryUrl(url);
             huhuResolvedVia = 'cloudflare-worker';
