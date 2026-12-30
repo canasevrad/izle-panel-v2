@@ -125,6 +125,36 @@ export function getPanelSelfOrigin(): string {
   return '';
 }
 
+export function buildLocalVlcPipeStreamUrl(
+  localOrigin: string,
+  rawSourceUrl: string,
+): string {
+  const cleanOrigin = localOrigin.replace(/\/+$/, '');
+  const huhuTarget = parseAnyHuhuTarget(rawSourceUrl);
+  if (huhuTarget) {
+    const workerBase = getHuhuWorkerBaseUrl();
+    const webOrigin = getPanelSelfOrigin();
+    const wParam = workerBase ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBase))}` : '';
+    const pParam =
+      webOrigin && !webOrigin.includes('127.0.0.1')
+        ? `&panel=${encodeURIComponent(toBase64UrlUtf8(webOrigin))}`
+        : '';
+    return `${cleanOrigin}/api/stream?mode=vlcpipe&domain=${encodeURIComponent(
+      huhuTarget.baseDomain,
+    )}&id=${encodeURIComponent(huhuTarget.channelId)}${wParam}${pParam}&_t=${Date.now()}`;
+  }
+
+  const unwrapped = unwrapExternalStreamWithMeta(rawSourceUrl);
+  const srcUrl = (unwrapped.streamUrl || rawSourceUrl).trim();
+  if (!srcUrl) return '';
+  const refParam = unwrapped.referer
+    ? `&r=${encodeURIComponent(toBase64UrlUtf8(unwrapped.referer))}`
+    : '';
+  return `${cleanOrigin}/api/stream?mode=vlcpipe&src=${encodeURIComponent(
+    toBase64UrlUtf8(srcUrl),
+  )}${refParam}&_t=${Date.now()}`;
+}
+
 export function buildLocalEngineHuhuPlayUrl(
   localOrigin: string,
   target: ParsedHuhuTarget,

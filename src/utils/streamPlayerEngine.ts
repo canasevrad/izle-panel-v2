@@ -9,6 +9,7 @@ import {
 import {
   buildFreshWorkerPlayRetryUrl,
   buildLocalEngineHuhuPlayUrl,
+  buildLocalVlcPipeStreamUrl,
   buildVercelTunnelPlayUrl,
   getHuhuWorkerBaseUrl,
   isAlreadyProxiedStreamUrl,
@@ -25,8 +26,10 @@ import {
 import {
   canUseStreamTunnelNow,
   getActiveLocalStreamEngineOrigin,
+  isLocalVlcPipeAvailable,
   isQuotaShieldAdminUnlocked,
   isVercelQuotaShieldEnabled,
+  stopActiveLocalVlcPipeSession,
 } from './localStreamEngine';
 import { isSmartTvBrowser } from './tvEnvironment';
 
@@ -229,7 +232,7 @@ export type AttachedStreamController = {
   isRecovering: () => boolean;
 };
 
-type EngineKind = 'native' | 'hls' | 'mpegts';
+type EngineKind = 'native' | 'hls' | 'mpegts' | 'vlcpipe';
 
 type StartEngineOptions = {
   isReconnect: boolean;
@@ -480,6 +483,8 @@ export function attachStreamToVideo(
     }
   };
 
+  let wasVlcPipeRunning = false;
+
   const cleanupEngines = () => {
     clearFallbackTimer();
     if (hlsInstance) {
@@ -489,6 +494,10 @@ export function attachStreamToVideo(
     if (mpegtsInstance) {
       destroyMpegtsInstance(mpegtsInstance);
       mpegtsInstance = null;
+    }
+    if (wasVlcPipeRunning) {
+      wasVlcPipeRunning = false;
+      stopActiveLocalVlcPipeSession();
     }
   };
 
@@ -557,9 +566,52 @@ export function attachStreamToVideo(
     !canUseStreamTunnelNow() || activeStreamUrl.includes('/api/stream?');
   let huhuPreRefreshTimerId: number | null = null;
 
+  const appendVlcPipeIfSupported = (baseOrder: EngineKind[]): EngineKind[] => {
+    if (!isLocalVlcPipeAvailable() || baseOrder.includes('vlcpipe')) {
+      return baseOrder;
+    }
+    return [...baseOrder, 'vlcpipe'];
+  };
+
+  const toRawTsFallbackUrl = (candidate: string): string => {
+    if (!candidate.includes('/api/stream?')) return candidate;
+    try {
+      const parsed = new URL(candidate, 'http://127.0.0.1:47831');
+      parsed.searchParams.delete('expect');
+      const curMode = (parsed.searchParams.get('mode') || '').toLowerCase();
+      if (curMode === 'play') {
+        parsed.searchParams.set('raw_ts', '1');
+      } else if (curMode === 'm3u8') {
+        parsed.searchParams.set('mode', 'seg');
+        parsed.searchParams.set('ext', 'ts');
+      }
+      return candidate.startsWith('/') ? `${parsed.pathname}${parsed.search}` : parsed.href;
+    } catch {
+      return candidate;
+    }
+  };
+
+  const withExpectM3u8ForLocalHls = (candidate: string): string => {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/stream\?/i.test(candidate)) {
+      return candidate;
+    }
+    try {
+      const parsed = new URL(candidate);
+      const curMode = (parsed.searchParams.get('mode') || '').toLowerCase();
+      if (curMode === 'play' || curMode === 'm3u8') {
+        parsed.searchParams.delete('raw_ts');
+        parsed.searchParams.set('expect', 'm3u8');
+        return parsed.href;
+      }
+      return candidate;
+    } catch {
+      return candidate;
+    }
+  };
+
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
     if (targetUrl.includes('mode=portal') && targetUrl.includes('kind=vod')) {
-      return ['native', 'hls', 'mpegts'];
+      return appendVlcPipeIfSupported(['native', 'hls', 'mpegts']);
     }
     if (isStaticDirectMediaUrl(targetUrl)) return ['native'];
     if (
@@ -567,18 +619,24 @@ export function attachStreamToVideo(
       Boolean(parseVercelTunnelHuhuUrl(targetUrl)) ||
       isHlsUrl(targetUrl)
     ) {
-      return ['hls'];
+      const isLocalLoopback = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(targetUrl);
+      return appendVlcPipeIfSupported(isLocalLoopback ? ['hls', 'mpegts'] : ['hls']);
     }
     if (
       getUrlPathExtension(targetUrl) === 'ts' ||
-      /\/(?:seg|api\/stream)\?/i.test(targetUrl) && /(?:^|[?&])ext=(ts|mpegts)(?:&|$)/i.test(targetUrl) ||
+      (/\/(?:seg|api\/stream)\?/i.test(targetUrl) &&
+        /(?:^|[?&])ext=(ts|mpegts)(?:&|$)/i.test(targetUrl)) ||
       /\/direct\.ts(\?|$)/i.test(targetUrl)
     ) {
-      return ['mpegts'];
+      return appendVlcPipeIfSupported(['mpegts']);
     }
-    if (formatHint === 'hls') return ['hls'];
-    if (isMpegTsUrl(targetUrl)) return ['mpegts', 'hls'];
-    return ['hls', 'mpegts'];
+    if (formatHint === 'hls') {
+      return appendVlcPipeIfSupported(['hls', 'mpegts']);
+    }
+    if (isMpegTsUrl(targetUrl)) {
+      return appendVlcPipeIfSupported(['mpegts', 'hls']);
+    }
+    return appendVlcPipeIfSupported(['hls', 'mpegts']);
   };
 
   const formatEngineDisplay = (base: string): string => {
@@ -609,7 +667,7 @@ export function attachStreamToVideo(
     const seekEnd = getSeekableEnd(video);
     const infiniteDuration = !Number.isFinite(video.duration) || video.duration > 86400 * 3;
 
-    if (activeKind === 'mpegts') {
+    if (activeKind === 'mpegts' || activeKind === 'vlcpipe') {
       const safeMargin = 1.2;
       const targetPos = bufEnd > safeMargin ? bufEnd - safeMargin : currentTime;
       const tightPos = bufEnd > 0.9 ? bufEnd - 0.9 : currentTime;
@@ -896,13 +954,36 @@ export function attachStreamToVideo(
   emitEmptyQuality();
   emitLiveStateIfChanged({ ...EMPTY_LIVE_EDGE_STATE }, true);
 
+  const tryJumpDirectlyToVlcPipe = (reasonText: string): boolean => {
+    if (disposed) return false;
+    const vlcIdx = engineOrder.indexOf('vlcpipe');
+    if (vlcIdx < 0 || currentStepIndex === vlcIdx) {
+      return false;
+    }
+    clearReconnectTimers();
+    recovering = true;
+    fallbackPending = false;
+    currentStepIndex = vlcIdx;
+    callbacks.onReconnecting?.(1, 1, reasonText);
+    startEngine('vlcpipe', {
+      isReconnect: true,
+      savedMuted: desiredMuted,
+      savedVolume: desiredVolume,
+    });
+    return true;
+  };
+
   const scheduleAutoReconnect = (reason: string, failMessage: string) => {
     if (disposed) return;
 
     if (!hasMediaLoaded && currentStepIndex + 1 < engineOrder.length) {
       fallbackPending = true;
       currentStepIndex += 1;
-      startEngine(engineOrder[currentStepIndex], {
+      const nextFallbackEngine = engineOrder[currentStepIndex];
+      if (nextFallbackEngine === 'vlcpipe') {
+        callbacks.onReconnecting?.(1, 1, 'Panel ici VLC cozucu devreye aliniyor');
+      }
+      startEngine(nextFallbackEngine, {
         isReconnect: false,
         savedMuted: desiredMuted,
         savedVolume: desiredVolume,
@@ -1149,8 +1230,13 @@ export function attachStreamToVideo(
     if (kind === 'hls') {
       if (Hls.isSupported()) {
         callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
+        const hlsLoadUrl = withExpectM3u8ForLocalHls(activeStreamUrl);
         const isLocalLoopbackStream =
-          /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(activeStreamUrl);
+          /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(hlsLoadUrl);
+        const hasVlcPipeFallback = engineOrder.includes('vlcpipe');
+        let hlsManifestParsed = false;
+        let startupCodecSwapTried = false;
+
         const hls = new Hls({
           enableWorker: !isLocalLoopbackStream,
           lowLatencyMode: false,
@@ -1161,17 +1247,21 @@ export function attachStreamToVideo(
           maxBufferLength: isTv ? 35 : 50,
           maxMaxBufferLength: isTv ? 65 : 95,
           capLevelToPlayerSize: false,
-          manifestLoadingTimeOut: 18000,
-          manifestLoadingMaxRetry: isAlreadyProxiedStreamUrl(activeStreamUrl) ? 3 : 1,
-          levelLoadingTimeOut: 18000,
-          levelLoadingMaxRetry: 4,
-          levelLoadingRetryDelay: 1000,
-          fragLoadingTimeOut: 20000,
-          fragLoadingMaxRetry: 5,
-          fragLoadingRetryDelay: 850,
+          manifestLoadingTimeOut: 16000,
+          manifestLoadingMaxRetry: hasVlcPipeFallback
+            ? 1
+            : isAlreadyProxiedStreamUrl(activeStreamUrl)
+            ? 3
+            : 1,
+          levelLoadingTimeOut: 16000,
+          levelLoadingMaxRetry: hasVlcPipeFallback ? 1 : 4,
+          levelLoadingRetryDelay: 800,
+          fragLoadingTimeOut: 18000,
+          fragLoadingMaxRetry: hasVlcPipeFallback ? 1 : 5,
+          fragLoadingRetryDelay: 700,
         });
         hlsInstance = hls;
-        hls.loadSource(activeStreamUrl);
+        hls.loadSource(hlsLoadUrl);
         hls.attachMedia(video);
 
         const syncTracks = () => {
@@ -1191,6 +1281,7 @@ export function attachStreamToVideo(
         };
 
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          hlsManifestParsed = true;
           syncTracks();
           syncLevelsAndApply();
         });
@@ -1241,6 +1332,26 @@ export function attachStreamToVideo(
 
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (disposed || hlsInstance !== hls || !data.fatal) return;
+
+          // 1. Ilk acilista (!hasMediaLoaded) kodek / ses uyumsuzlugu (MEDIA_ERROR: MP2, AC-3, HEVC, MPEG-2) yakalandiysa:
+          if (!hasMediaLoaded && data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+            if (!startupCodecSwapTried) {
+              startupCodecSwapTried = true;
+              hls.swapAudioCodec();
+              hls.recoverMediaError();
+              return;
+            }
+            if (tryJumpDirectlyToVlcPipe('Tarayici kodegi desteklemedi, Panel ici VLC cozucu aciliyor')) {
+              return;
+            }
+          }
+
+          // 2. Manifest (#EXTM3U) okunduysa akis ham TS degildir; mpegts.js yerine dogrudan Panel ici VLC cozucuye gec!
+          if (!hasMediaLoaded && hlsManifestParsed && hasVlcPipeFallback) {
+            if (tryJumpDirectlyToVlcPipe('Panel ici VLC cozucu devreye aliniyor')) {
+              return;
+            }
+          }
 
           if (!hasMediaLoaded && hasFallbackEngine) {
             scheduleAutoReconnect('Alternatif motor deneniyor', 'HLS yayini acilamadi.');
@@ -1298,11 +1409,15 @@ export function attachStreamToVideo(
         });
 
         if (hasFallbackEngine) {
+          const hlsFallbackWaitMs = isLocalLoopbackStream ? 11500 : 7500;
           fallbackTimerId = window.setTimeout(() => {
             if (!disposed && !hasMediaLoaded && hlsInstance === hls) {
+              if (hlsManifestParsed && tryJumpDirectlyToVlcPipe('HLS goruntu vermedi, Panel ici VLC cozucu aciliyor')) {
+                return;
+              }
               scheduleAutoReconnect('HLS zaman asimi', 'HLS yayini zaman asimina ugradi.');
             }
-          }, INITIAL_FALLBACK_TIMEOUT_MS);
+          }, hlsFallbackWaitMs);
         }
         return;
       }
@@ -1320,19 +1435,42 @@ export function attachStreamToVideo(
       return;
     }
 
-    if (mpegts.isSupported()) {
+    if ((kind === 'mpegts' || kind === 'vlcpipe') && mpegts.isSupported()) {
+      const isVlcPipeMode = kind === 'vlcpipe';
+      const localOriginNow = getActiveLocalStreamEngineOrigin();
+      const targetTsUrl = isVlcPipeMode
+        ? localOriginNow
+          ? buildLocalVlcPipeStreamUrl(localOriginNow, url)
+          : ''
+        : toRawTsFallbackUrl(activeStreamUrl);
+
+      if (!targetTsUrl) {
+        scheduleAutoReconnect('Yerel VLC koprusu hazir degil', 'Yayin acilamadi.');
+        return;
+      }
+
+      if (isVlcPipeMode) {
+        wasVlcPipeRunning = true;
+      }
+
+      const isLocalLoopbackTs =
+        /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(targetTsUrl);
+
       emitEmptyQuality();
-      callbacks.onEngineResolved?.(formatEngineDisplay('MPEG-TS'));
+      callbacks.onEngineResolved?.(
+        isVlcPipeMode ? 'VLC Koprusu (Panel Ici)' : formatEngineDisplay('MPEG-TS'),
+      );
       const player = mpegts.createPlayer(
         {
           type: 'mpegts',
           isLive: true,
-          url: activeStreamUrl,
+          url: targetTsUrl,
         },
         {
-          enableWorker: true,
-          enableStashBuffer: true,
-          stashInitialSize: isTv ? 512 * 1024 : 384 * 1024,
+          enableWorker: !isLocalLoopbackTs,
+          enableStashBuffer: !isVlcPipeMode,
+          stashInitialSize: isVlcPipeMode ? 64 * 1024 : isTv ? 512 * 1024 : 256 * 1024,
+          lazyLoad: false,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: isTv ? 25 : 60,
           autoCleanupMinBackwardDuration: isTv ? 12 : 30,
@@ -1341,17 +1479,25 @@ export function attachStreamToVideo(
       mpegtsInstance = player;
       player.attachMediaElement(video);
       player.load();
-      if (options.isReconnect) {
+      void Promise.resolve(player.play()).catch(() => {
+        video.muted = true;
         void Promise.resolve(player.play()).catch(() => undefined);
-      }
+      });
 
       player.on(mpegts.Events.ERROR, () => {
         if (disposed || mpegtsInstance !== player) return;
+        if (!isVlcPipeMode && !hasMediaLoaded && tryJumpDirectlyToVlcPipe('Panel ici VLC cozucu devreye aliniyor')) {
+          return;
+        }
         scheduleAutoReconnect(
           hasMediaLoaded
-            ? 'TS yayini kesildi, otomatik yeniden baglaniliyor'
+            ? 'Yayin kesildi, otomatik yeniden baglaniliyor'
+            : isVlcPipeMode
+            ? 'Panel ici VLC akisi yeniden deneniyor'
             : 'Koprulu baglanti deneniyor',
-          'MPEG-TS (.ts) yayini acilamadi. Kaynak aktif olmayabilir veya CORS engeli var.',
+          isVlcPipeMode
+            ? 'Bu kanal su an kaynak sunucuda yanit vermiyor. Yedek linki veya masaustu VLC dugmesini deneyin.'
+            : 'MPEG-TS (.ts) yayini acilamadi. Kaynak aktif olmayabilir veya CORS engeli var.',
         );
       });
 
@@ -1360,14 +1506,17 @@ export function attachStreamToVideo(
         reconnectAttempt = 0;
         isGracefulTsSliceReconnect = true;
         scheduleAutoReconnect(
-          'Canli TS akisi kesintisiz surduruluyor',
-          'MPEG-TS (.ts) canli akisi sonlandi.',
+          'Canli akis kesintisiz surduruluyor',
+          'Canli akis sonlandi.',
         );
       });
 
       if (hasFallbackEngine) {
         fallbackTimerId = window.setTimeout(() => {
           if (!disposed && !hasMediaLoaded && mpegtsInstance === player) {
+            if (!isVlcPipeMode && tryJumpDirectlyToVlcPipe('TS goruntu vermedi, Panel ici VLC cozucu aciliyor')) {
+              return;
+            }
             scheduleAutoReconnect('MPEG-TS zaman asimi', 'MPEG-TS yayini zaman asimina ugradi.');
           }
         }, INITIAL_FALLBACK_TIMEOUT_MS);
@@ -1549,6 +1698,12 @@ export function attachStreamToVideo(
               lastZeroVideoSampleTime = currentTime;
               return;
             }
+          }
+
+          // 1b. PC Yerel Motor v3.6+ aktifse H.265/HEVC/MPEG-2 goruntuyu harici pencere acmadan dogrudan Panel Ici VLC Cozucu ile ac!
+          if (activeKind !== 'vlcpipe' && tryJumpDirectlyToVlcPipe('H.265/HEVC goruntu Panel ici VLC cozucuye aktariliyor')) {
+            zeroVideoPlayingAccumMs = 0;
+            return;
           }
 
           // 2. Sirada baska motor varsa (orn. mpegts -> hls veya portal vod native -> hls/mpegts) onu dene:

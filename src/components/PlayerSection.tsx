@@ -1353,7 +1353,7 @@ export function PlayerSection({
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
     showActionNotice(
-      '⚙️ izle-vlc-yerel-akis-kur-v3.5.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
+      '⚙️ izle-vlc-yerel-akis-kur-v3.6.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
     );
   }, [showActionNotice]);
 
@@ -2561,7 +2561,7 @@ export function PlayerSection({
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
                   title="Windows PC Yerel Akis Motoru v3 (127.0.0.1:47831) aktif"
                 >
-                  🟢 PC Yerel Motor v3
+                  🟢 PC Yerel Motor v3.6
                 </span>
               ) : isAdmin && quotaShieldEnabled ? (
                 <span

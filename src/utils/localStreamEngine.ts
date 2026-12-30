@@ -4,6 +4,7 @@ export const WEBOS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47832';
 export const WINDOWS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47831';
 const QUOTA_SHIELD_STORAGE_KEY = 'stream-hub-vercel-quota-shield-v1';
 const LAST_VERIFIED_ENGINE_KEY = 'stream-hub-verified-local-engine-v1';
+const LAST_VERIFIED_VLCPIPE_KEY = 'stream-hub-verified-local-vlcpipe-v1';
 const HUHU_WORKER_STORAGE_KEY = 'stream-hub-huhu-worker-url-v1';
 
 export type LocalEngineKind = 'webos-ipk' | 'windows-v3' | 'none';
@@ -38,8 +39,18 @@ function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
 }
 
 const initialCached = loadInitialCachedEngine();
+function loadInitialCachedVlcPipe(kind: LocalEngineKind): boolean {
+  if (kind !== 'windows-v3' || typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(LAST_VERIFIED_VLCPIPE_KEY) !== 'false';
+  } catch {
+    return true;
+  }
+}
+
 let detectedLocalOrigin = initialCached.origin;
 let detectedEngineKind: LocalEngineKind = initialCached.kind;
+let detectedVlcPipeAvailable = loadInitialCachedVlcPipe(initialCached.kind);
 let currentUserIsAdmin = false;
 const stateListeners = new Set<() => void>();
 
@@ -105,18 +116,51 @@ export function getActiveLocalEngineKind(): LocalEngineKind {
   return detectedEngineKind;
 }
 
-export function notifyWindowsDaemonProbeResult(hasStreamProxyV3: boolean): void {
+function persistVerifiedVlcPipe(supported: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(LAST_VERIFIED_VLCPIPE_KEY, supported ? 'true' : 'false');
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export function isLocalVlcPipeAvailable(): boolean {
+  return detectedEngineKind === 'windows-v3' && Boolean(detectedLocalOrigin) && detectedVlcPipeAvailable;
+}
+
+export function stopActiveLocalVlcPipeSession(): void {
+  if (detectedEngineKind !== 'windows-v3' || !detectedLocalOrigin || typeof window === 'undefined') {
+    return;
+  }
+  void fetch(`${detectedLocalOrigin}/api/stream?mode=vlcstop&_t=${Date.now()}`, {
+    method: 'GET',
+    cache: 'no-store',
+  }).catch(() => undefined);
+}
+
+export function notifyWindowsDaemonProbeResult(
+  hasStreamProxyV3: boolean,
+  hasVlcPipe = false,
+): void {
   if (hasStreamProxyV3) {
     persistVerifiedEngineKind('windows-v3');
-    if (detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN || detectedEngineKind !== 'windows-v3') {
-      detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
-      detectedEngineKind = 'windows-v3';
+    persistVerifiedVlcPipe(hasVlcPipe);
+    const changed =
+      detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN ||
+      detectedEngineKind !== 'windows-v3' ||
+      detectedVlcPipeAvailable !== hasVlcPipe;
+    detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
+    detectedEngineKind = 'windows-v3';
+    detectedVlcPipeAvailable = hasVlcPipe;
+    if (changed) {
       emitEngineStateChange();
     }
   } else if (detectedEngineKind === 'windows-v3') {
     persistVerifiedEngineKind('none');
     detectedLocalOrigin = '';
     detectedEngineKind = 'none';
+    detectedVlcPipeAvailable = false;
     emitEngineStateChange();
   }
 }
@@ -211,7 +255,7 @@ function buildHealthContextQuery(): string {
 async function probeSingleOriginHealth(
   origin: string,
   timeoutMs: number,
-): Promise<{ ok: boolean; streamProxy: boolean }> {
+): Promise<{ ok: boolean; streamProxy: boolean; vlcPipe: boolean }> {
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -221,14 +265,20 @@ async function probeSingleOriginHealth(
       cache: 'no-store',
       signal: ctrl.signal,
     });
-    if (!res.ok) return { ok: false, streamProxy: false };
-    const data = (await res.json()) as { ok?: boolean; streamProxy?: boolean };
+    if (!res.ok) return { ok: false, streamProxy: false, vlcPipe: false };
+    const data = (await res.json()) as {
+      ok?: boolean;
+      streamProxy?: boolean;
+      vlcPipe?: boolean;
+      hasVlc?: boolean;
+    };
     return {
       ok: Boolean(data?.ok),
       streamProxy: Boolean(data?.streamProxy),
+      vlcPipe: Boolean(data?.vlcPipe && data?.hasVlc !== false),
     };
   } catch {
-    return { ok: false, streamProxy: false };
+    return { ok: false, streamProxy: false, vlcPipe: false };
   } finally {
     window.clearTimeout(timer);
   }
@@ -268,9 +318,14 @@ export async function probeLocalStreamEngines(
     const winHealth = await probeSingleOriginHealth(WINDOWS_LOCAL_ENGINE_ORIGIN, timeoutMs);
     if (winHealth.ok && winHealth.streamProxy) {
       persistVerifiedEngineKind('windows-v3');
-      if (detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN) {
-        detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
-        detectedEngineKind = 'windows-v3';
+      persistVerifiedVlcPipe(winHealth.vlcPipe);
+      const changed =
+        detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN ||
+        detectedVlcPipeAvailable !== winHealth.vlcPipe;
+      detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
+      detectedEngineKind = 'windows-v3';
+      detectedVlcPipeAvailable = winHealth.vlcPipe;
+      if (changed) {
         emitEngineStateChange();
       }
       return { activeOrigin: WINDOWS_LOCAL_ENGINE_ORIGIN, kind: 'windows-v3' };
