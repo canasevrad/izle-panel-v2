@@ -654,6 +654,9 @@ function rewritePlaylistForVercelTunnel(
   } else if (refHeaders.huhuDomain) {
     suffixParts.push(`d=${encodeURIComponent(refHeaders.huhuDomain)}`);
   }
+  if (extraMeta?.allowVercelQuota) {
+    suffixParts.push('allow_vercel_quota=1');
+  }
   if (sidStr) {
     suffixParts.push(`sid=${encodeURIComponent(sidStr)}`);
   }
@@ -1689,10 +1692,27 @@ export default async function handler(req, res) {
     return res.status(200).json({
       ok: true,
       service: 'izle-vercel-stream-tunnel',
-      version: '1.6.0',
+      version: '1.7.0',
+      quotaShieldDefault: true,
       supportsAllPorts: true,
       cachedChannels: tokenCache.size,
       ts: Date.now(),
+    });
+  }
+
+  // 1b. SUNUCU TARAFI KESIN VERCEL 10 GB KOTA SIGORTASI (v52):
+  // Masaustu VLC, eski kayitli kanal veya arka plan sekmesi yanlislikla vercel.app/api/stream adresine
+  // istek atsa bile allow_vercel_quota=1 acikca gonderilmedikce Vercel uzerinden TEK BAYT video cikmaz!
+  const allowVercelQuota =
+    firstQueryParam(req.query?.allow_vercel_quota) === '1' ||
+    process.env.ALLOW_VERCEL_STREAM_TUNNEL === '1';
+  if (!allowVercelQuota) {
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(403).json({
+      ok: false,
+      quotaShieldBlocked: true,
+      error:
+        'Vercel 10 GB Kota Kalkani (Sunucu Sigortasi) aktif: Video trafigi yerel motor (127.0.0.1:47831 / TV .ipk) veya Cloudflare Worker uzerinden akmalidir.',
     });
   }
 
@@ -1829,6 +1849,7 @@ export default async function handler(req, res) {
       playlistRes.finalUrl,
       selfOrigin,
       refHeaders,
+      { allowVercelQuota },
     );
 
     res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
@@ -1870,6 +1891,7 @@ export default async function handler(req, res) {
       rawCmd,
       episodeNum,
       sid,
+      allowVercelQuota,
     });
 
     if (!resolvedPortal.ok || !resolvedPortal.streamUrl) {

@@ -1,8 +1,9 @@
 import type { StreamSource } from '../types/stream';
 import {
+  buildStreamTunnelEndpointUrl,
   getActiveLocalStreamEngineOrigin,
-  getPreferredStreamTunnelPrefix,
   isVercelQuotaShieldEnabled,
+  WINDOWS_LOCAL_ENGINE_ORIGIN,
 } from './localStreamEngine';
 
 const HUHU_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
@@ -130,21 +131,19 @@ export function buildVercelTunnelPlayUrl(
 ): string {
   const workerBase = getHuhuWorkerBaseUrl();
   const localOrigin = getActiveLocalStreamEngineOrigin();
-  const preferredPrefix = getPreferredStreamTunnelPrefix();
-  if (!preferredPrefix) {
-    if (workerBase) {
-      return buildWorkerPlayUrl(workerBase, target);
-    }
-  }
-  const origin = getPanelSelfOrigin();
-  const prefix = preferredPrefix || (origin ? `${origin}/api/stream` : '/api/stream');
   const workerHintParam =
     localOrigin && workerBase ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBase))}` : '';
-  return `${prefix}?mode=play&domain=${encodeURIComponent(
+  const query = `mode=play&domain=${encodeURIComponent(
     target.baseDomain,
   )}&id=${encodeURIComponent(target.channelId)}${workerHintParam}&type=m3u8${
     fresh ? `&fresh=1&_t=${Date.now()}` : ''
   }`;
+  const built = buildStreamTunnelEndpointUrl(query);
+  if (built) return built;
+  if (workerBase) {
+    return buildWorkerPlayUrl(workerBase, target);
+  }
+  return target.canonicalPlayUrl;
 }
 
 export function parseVercelTunnelHuhuUrl(rawInput: string): ParsedHuhuTarget | null {
@@ -305,21 +304,42 @@ export function unwrapExternalStreamWithMeta(rawUrl: string): {
     };
   }
 
+  const localOriginForExt =
+    getActiveLocalStreamEngineOrigin() ||
+    (typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent || '')
+      ? WINDOWS_LOCAL_ENGINE_ORIGIN
+      : '');
+  const workerBaseForExt = getHuhuWorkerBaseUrl();
+
   // Eger kaynak sabit bir Huhu/Kool/Vavoo/Oha adresi ise (https://huhu.to/live/play/3295699287),
-  // VLC ham /live/play/ sayfasini dogrudan acamayacagi icin gercek .m3u8 akis koprusune cevir:
+  // VLC ham /live/play/ sayfasini dogrudan acamayacagi icin yerel 127.0.0.1:47831 (hem standart hem :8008 port acar!)
+  // veya Cloudflare Worker .m3u8 akis koprusune cevir (ASLA vercel.app/api/stream gonderme!):
   const directHuhu = parseHuhuPlayTarget(fullUrl);
   if (directHuhu) {
-    const workerBase = getHuhuWorkerBaseUrl();
-    if (workerBase) {
+    if (localOriginForExt) {
+      const wHint = workerBaseForExt
+        ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBaseForExt))}`
+        : '';
       return {
-        streamUrl: buildWorkerPlayUrl(workerBase, directHuhu),
+        streamUrl: `${localOriginForExt}/api/stream?mode=play&domain=${encodeURIComponent(
+          directHuhu.baseDomain,
+        )}&id=${encodeURIComponent(directHuhu.channelId)}${wHint}&type=m3u8`,
         referer: '',
       };
     }
+    if (workerBaseForExt) {
+      return {
+        streamUrl: buildWorkerPlayUrl(workerBaseForExt, directHuhu),
+        referer: '',
+      };
+    }
+    const fallbackTunnel = buildStreamTunnelEndpointUrl(
+      `mode=play&domain=${encodeURIComponent(directHuhu.baseDomain)}&id=${encodeURIComponent(
+        directHuhu.channelId,
+      )}&type=m3u8`,
+    );
     return {
-      streamUrl: `${baseOrigin}/api/stream?mode=play&domain=${encodeURIComponent(
-        directHuhu.baseDomain,
-      )}&id=${encodeURIComponent(directHuhu.channelId)}&type=m3u8`,
+      streamUrl: fallbackTunnel || directHuhu.canonicalPlayUrl,
       referer: '',
     };
   }
@@ -329,12 +349,43 @@ export function unwrapExternalStreamWithMeta(rawUrl: string): {
     if (parsed.pathname === '/api/stream') {
       const mode = (parsed.searchParams.get('mode') || '').toLowerCase();
       if (mode === 'portal') {
-        // VLC tek URL actigi icin fmt=ts (415 HLS reddi) kisitini kaldir; api/stream.js HLS veya TS'i otomatik dondursun
         parsed.searchParams.delete('fmt');
-        return { streamUrl: parsed.href, referer: '' };
+        parsed.searchParams.delete('allow_vercel_quota');
+        if (localOriginForExt) {
+          return {
+            streamUrl: `${localOriginForExt}/api/stream${parsed.search}`,
+            referer: '',
+          };
+        }
+        if (!isVercelQuotaShieldEnabled()) {
+          parsed.searchParams.set('allow_vercel_quota', '1');
+          return { streamUrl: parsed.href, referer: '' };
+        }
+        return { streamUrl: '', referer: '' };
       }
       if (mode === 'play') {
-        return { streamUrl: parsed.href, referer: '' };
+        parsed.searchParams.delete('allow_vercel_quota');
+        if (localOriginForExt) {
+          if (workerBaseForExt && !parsed.searchParams.get('w')) {
+            parsed.searchParams.set('w', toBase64UrlUtf8(workerBaseForExt));
+          }
+          return {
+            streamUrl: `${localOriginForExt}/api/stream${parsed.search}`,
+            referer: '',
+          };
+        }
+        const huhuTarget = parseVercelTunnelHuhuUrl(parsed.href);
+        if (huhuTarget && workerBaseForExt) {
+          return {
+            streamUrl: buildWorkerPlayUrl(workerBaseForExt, huhuTarget),
+            referer: '',
+          };
+        }
+        if (!isVercelQuotaShieldEnabled()) {
+          parsed.searchParams.set('allow_vercel_quota', '1');
+          return { streamUrl: parsed.href, referer: '' };
+        }
+        return { streamUrl: huhuTarget?.canonicalPlayUrl || '', referer: '' };
       }
 
       const rB64 = parsed.searchParams.get('r');
@@ -431,14 +482,28 @@ export function upgradeRawStreamUrlForHttpsPlayback(
           // Keep text fallback
         }
       }
-      if (!activeLocalOrigin && isVercelQuotaShieldEnabled()) {
-        const huhuFromTunnel = parseVercelTunnelHuhuUrl(text);
-        const wBase = getHuhuWorkerBaseUrl();
-        if (huhuFromTunnel && wBase) {
-          return {
-            finalUrl: buildWorkerPlayUrl(wBase, huhuFromTunnel),
-            via: 'cloudflare-worker',
-          };
+      if (!activeLocalOrigin) {
+        if (isVercelQuotaShieldEnabled()) {
+          const huhuFromTunnel = parseVercelTunnelHuhuUrl(text);
+          const wBase = getHuhuWorkerBaseUrl();
+          if (huhuFromTunnel && wBase) {
+            return {
+              finalUrl: buildWorkerPlayUrl(wBase, huhuFromTunnel),
+              via: 'cloudflare-worker',
+            };
+          }
+          return { finalUrl: '', via: null };
+        }
+        try {
+          const base =
+            typeof window !== 'undefined' && window.location?.origin
+              ? window.location.origin
+              : 'https://izle-panel.local';
+          const allowedUrl = new URL(text, base);
+          allowedUrl.searchParams.set('allow_vercel_quota', '1');
+          return { finalUrl: allowedUrl.href, via: 'vercel-tunnel' };
+        } catch {
+          return { finalUrl: text, via: 'vercel-tunnel' };
         }
       }
       return { finalUrl: text, via: 'vercel-tunnel' };
@@ -621,24 +686,24 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     }
   }
 
-  const prefix = getPreferredStreamTunnelPrefix();
-  if (!prefix) {
-    if (!isHttpsPage || !isPlainHttp) {
-      return { finalUrl: text, via: null };
-    }
-    return { finalUrl: '', via: null };
-  }
-
   if (looksLiveTs || looksStaticVod) {
     const extHint = looksLiveTs ? 'ts' : 'mp4';
+    const builtSeg = buildStreamTunnelEndpointUrl(`mode=seg&ext=${extHint}&u=${encoded}${refQuery}`);
+    if (!builtSeg) {
+      return { finalUrl: !isHttpsPage || !isPlainHttp ? text : '', via: null };
+    }
     return {
-      finalUrl: `${prefix}?mode=seg&ext=${extHint}&u=${encoded}${refQuery}`,
+      finalUrl: builtSeg,
       via: 'vercel-tunnel',
     };
   }
 
+  const builtM3u8 = buildStreamTunnelEndpointUrl(`mode=m3u8&u=${encoded}${refQuery}&type=m3u8`);
+  if (!builtM3u8) {
+    return { finalUrl: !isHttpsPage || !isPlainHttp ? text : '', via: null };
+  }
   return {
-    finalUrl: `${prefix}?mode=m3u8&u=${encoded}${refQuery}&type=m3u8`,
+    finalUrl: builtM3u8,
     via: 'vercel-tunnel',
   };
 }

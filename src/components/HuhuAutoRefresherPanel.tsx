@@ -2,7 +2,6 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 're
 import { hasCloudConfigured, insertCloudSource } from '../lib/supabase';
 import type { PlayerState, SourceCategory, StorageMode, StreamSource } from '../types/stream';
 import {
-  buildVercelTunnelPlayUrl,
   buildWorkerPlayUrl,
   buildZeroInterruptionRefreshedUrls,
   getHuhuWorkerBaseUrl,
@@ -176,22 +175,22 @@ export function HuhuAutoRefresherPanel({
         const parsed = parseAnyHuhuTarget(fixed);
         if (!parsed) continue;
 
-        const tunnelUrl = buildVercelTunnelPlayUrl(parsed);
         const resolved = await resolveHuhuPlayUrl(parsed.canonicalPlayUrl, {
           bypassCache: true,
         });
 
         if (resolved.ok && resolved.via === 'vercel-tunnel') {
+          // :8008 ozel portlu Huhu kanali: Buluta vercel.app/api/stream YAZMA!
+          // Sabit canonical linki 1. siraya koy ki PC (127.0.0.1:47831) ve LG TV (.ipk 127.0.0.1:47832) sifir Vercel kotasiyla yerel acsin!
           portTunnelCount += 1;
-          primaryPermanent.push(tunnelUrl);
+          primaryPermanent.push(parsed.canonicalPlayUrl);
           if (workerBaseUrl) {
             secondaryPermanent.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
           }
         } else if (workerBaseUrl) {
           primaryPermanent.push(buildWorkerPlayUrl(workerBaseUrl, parsed));
-          secondaryPermanent.push(tunnelUrl);
         } else {
-          primaryPermanent.push(tunnelUrl);
+          primaryPermanent.push(parsed.canonicalPlayUrl);
         }
         await wait(120);
       }
@@ -254,6 +253,12 @@ export function HuhuAutoRefresherPanel({
               resolved.streamUrl.startsWith('http://')
             ) {
               httpSkippedCount += 1;
+            } else if (
+              resolved.streamUrl.includes('127.0.0.1') ||
+              resolved.streamUrl.includes('/api/stream?')
+            ) {
+              freshStreamUrls.push(fixedUrl);
+              httpsCount += 1;
             } else {
               freshStreamUrls.push(resolved.streamUrl);
               httpsCount += 1;
@@ -428,17 +433,18 @@ export function HuhuAutoRefresherPanel({
       finalName = `Huhu Kanal (${target.channelId || 'Canli'})`;
     }
 
-    const tunnelPlayUrl = buildVercelTunnelPlayUrl(target);
     const workerPlayUrl = workerBaseUrl ? buildWorkerPlayUrl(workerBaseUrl, target) : '';
 
-    const prefersTunnelFirst =
+    const isPortRestricted8008 =
       resolvedVia === 'vercel-tunnel' ||
       freshStream.includes('/api/stream?') ||
       !workerPlayUrl;
 
-    const urlsToSave = prefersTunnelFirst
-      ? [tunnelPlayUrl, ...(workerPlayUrl ? [workerPlayUrl] : []), canonical]
-      : [workerPlayUrl, tunnelPlayUrl, canonical];
+    // KRITIK KOTA KORUMASI v52: Veritabanina ASLA vercel.app/api/stream veya cihaza ozel 127.0.0.1 yazma!
+    // :8008 kanallarda canonical link 1. sirada durur; oynatici actiginda 0 Vercel kotasiyla dogrudan Yerel Motora yonlendirir.
+    const urlsToSave = isPortRestricted8008
+      ? [canonical, ...(workerPlayUrl ? [workerPlayUrl] : [])]
+      : [workerPlayUrl, canonical];
 
     const existingDup = sources.find((s) =>
       getSourceHuhuFixedUrls(s).some((u) => u.toLowerCase() === canonical.toLowerCase()),

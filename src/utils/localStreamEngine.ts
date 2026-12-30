@@ -3,12 +3,57 @@ import { isLgWebOsBrowser } from './tvEnvironment';
 export const WEBOS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47832';
 export const WINDOWS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47831';
 const QUOTA_SHIELD_STORAGE_KEY = 'stream-hub-vercel-quota-shield-v1';
+const LAST_VERIFIED_ENGINE_KEY = 'stream-hub-verified-local-engine-v1';
+const HUHU_WORKER_STORAGE_KEY = 'stream-hub-huhu-worker-url-v1';
 
 export type LocalEngineKind = 'webos-ipk' | 'windows-v3' | 'none';
 
-let detectedLocalOrigin = '';
-let detectedEngineKind: LocalEngineKind = 'none';
+function encodeAsciiB64Url(raw: string): string {
+  if (!raw || typeof btoa !== 'function') return '';
+  try {
+    return btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
+  if (typeof window === 'undefined') return { origin: '', kind: 'none' };
+  if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) {
+    return { origin: WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-ipk' };
+  }
+  try {
+    const saved = localStorage.getItem(LAST_VERIFIED_ENGINE_KEY);
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    if (saved === 'webos-ipk' && (isLgWebOsBrowser() || window.location?.protocol === 'file:')) {
+      return { origin: WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-ipk' };
+    }
+    if (saved === 'windows-v3' && /Windows/i.test(ua)) {
+      return { origin: WINDOWS_LOCAL_ENGINE_ORIGIN, kind: 'windows-v3' };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return { origin: '', kind: 'none' };
+}
+
+const initialCached = loadInitialCachedEngine();
+let detectedLocalOrigin = initialCached.origin;
+let detectedEngineKind: LocalEngineKind = initialCached.kind;
 const stateListeners = new Set<() => void>();
+
+function persistVerifiedEngineKind(kind: LocalEngineKind): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (kind === 'none') {
+      localStorage.removeItem(LAST_VERIFIED_ENGINE_KEY);
+    } else {
+      localStorage.setItem(LAST_VERIFIED_ENGINE_KEY, kind);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 function emitEngineStateChange(): void {
   for (const fn of stateListeners) {
@@ -61,12 +106,14 @@ export function getActiveLocalEngineKind(): LocalEngineKind {
 
 export function notifyWindowsDaemonProbeResult(hasStreamProxyV3: boolean): void {
   if (hasStreamProxyV3) {
+    persistVerifiedEngineKind('windows-v3');
     if (detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN || detectedEngineKind !== 'windows-v3') {
       detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
       detectedEngineKind = 'windows-v3';
       emitEngineStateChange();
     }
   } else if (detectedEngineKind === 'windows-v3') {
+    persistVerifiedEngineKind('none');
     detectedLocalOrigin = '';
     detectedEngineKind = 'none';
     emitEngineStateChange();
@@ -99,6 +146,22 @@ export function canUseStreamTunnelNow(): boolean {
   return !isVercelQuotaShieldEnabled();
 }
 
+export function buildStreamTunnelEndpointUrl(queryWithoutLeadingQuestion: string): string {
+  const cleanQ = queryWithoutLeadingQuestion.replace(/^\?+/, '');
+  const localOrigin = getActiveLocalStreamEngineOrigin();
+  if (localOrigin) {
+    return `${localOrigin}/api/stream?${cleanQ}`;
+  }
+  if (isVercelQuotaShieldEnabled()) {
+    return '';
+  }
+  const webOrigin =
+    typeof window !== 'undefined' && window.location?.origin ? window.location.origin : '';
+  const prefix = webOrigin ? `${webOrigin}/api/stream` : '/api/stream';
+  const quotaFlag = cleanQ.includes('allow_vercel_quota=1') ? '' : '&allow_vercel_quota=1';
+  return `${prefix}?${cleanQ}${quotaFlag}`;
+}
+
 export function getPreferredStreamTunnelPrefix(): string {
   const localOrigin = getActiveLocalStreamEngineOrigin();
   if (localOrigin) {
@@ -113,6 +176,22 @@ export function getPreferredStreamTunnelPrefix(): string {
   return '/api/stream';
 }
 
+function buildHealthContextQuery(): string {
+  if (typeof window === 'undefined') return '';
+  let wB64 = '';
+  let pB64 = '';
+  try {
+    const savedWorker = (localStorage.getItem(HUHU_WORKER_STORAGE_KEY) || '').trim();
+    if (savedWorker) wB64 = encodeAsciiB64Url(savedWorker);
+    if (window.location?.origin && !window.location.origin.includes('127.0.0.1')) {
+      pB64 = encodeAsciiB64Url(window.location.origin);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return `${wB64 ? `&w=${wB64}` : ''}${pB64 ? `&panel=${pB64}` : ''}`;
+}
+
 async function probeSingleOriginHealth(
   origin: string,
   timeoutMs: number,
@@ -120,7 +199,8 @@ async function probeSingleOriginHealth(
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const res = await fetch(`${origin}/health?_t=${Date.now()}`, {
+    const ctxQuery = buildHealthContextQuery();
+    const res = await fetch(`${origin}/health?_t=${Date.now()}${ctxQuery}`, {
       method: 'GET',
       cache: 'no-store',
       signal: ctrl.signal,
@@ -148,6 +228,7 @@ export async function probeLocalStreamEngines(
   if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) {
     detectedLocalOrigin = WEBOS_LOCAL_ENGINE_ORIGIN;
     detectedEngineKind = 'webos-ipk';
+    persistVerifiedEngineKind('webos-ipk');
     emitEngineStateChange();
     return { activeOrigin: WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-ipk' };
   }
@@ -156,6 +237,7 @@ export async function probeLocalStreamEngines(
   if (shouldCheckWebOs) {
     const tvHealth = await probeSingleOriginHealth(WEBOS_LOCAL_ENGINE_ORIGIN, timeoutMs);
     if (tvHealth.ok && tvHealth.streamProxy) {
+      persistVerifiedEngineKind('webos-ipk');
       if (detectedLocalOrigin !== WEBOS_LOCAL_ENGINE_ORIGIN) {
         detectedLocalOrigin = WEBOS_LOCAL_ENGINE_ORIGIN;
         detectedEngineKind = 'webos-ipk';
@@ -169,6 +251,7 @@ export async function probeLocalStreamEngines(
   if (/Windows/i.test(ua) && !shouldCheckWebOs) {
     const winHealth = await probeSingleOriginHealth(WINDOWS_LOCAL_ENGINE_ORIGIN, timeoutMs);
     if (winHealth.ok && winHealth.streamProxy) {
+      persistVerifiedEngineKind('windows-v3');
       if (detectedLocalOrigin !== WINDOWS_LOCAL_ENGINE_ORIGIN) {
         detectedLocalOrigin = WINDOWS_LOCAL_ENGINE_ORIGIN;
         detectedEngineKind = 'windows-v3';
@@ -178,6 +261,7 @@ export async function probeLocalStreamEngines(
     }
   }
 
+  persistVerifiedEngineKind('none');
   if (detectedLocalOrigin) {
     detectedLocalOrigin = '';
     detectedEngineKind = 'none';

@@ -7,7 +7,12 @@ import type {
   StorageMode,
   StreamSource,
 } from '../types/stream';
-import { isHuhuPlayUrl, normalizeHuhuPlayUrl, resolveHuhuPlayUrl } from '../utils/huhuHelpers';
+import {
+  isHuhuPlayUrl,
+  normalizeHuhuPlayUrl,
+  resolveHuhuPlayUrl,
+  upgradeRawStreamUrlForHttpsPlayback,
+} from '../utils/huhuHelpers';
 import { isValidUrl, normalizeUrl, splitRawUrlCandidates } from '../utils/streamHelpers';
 
 type SourceManagementPanelsProps = {
@@ -73,7 +78,11 @@ export function SourceManagementPanels({
       setNewName(res.name);
     }
 
-    if (res.isHttps) {
+    if (
+      res.isHttps &&
+      !res.streamUrl.includes('127.0.0.1') &&
+      !res.streamUrl.includes('/api/stream?')
+    ) {
       setNewUrl(res.streamUrl);
       setBackupUrls((prev) => {
         const exists = prev.some((u) => normalizeHuhuPlayUrl(u) === canonical);
@@ -120,7 +129,14 @@ export function SourceManagementPanels({
     const seen = new Set<string>();
 
     for (const rawPart of primaryParts) {
-      const normalized = normalizeUrl(upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl || rawPart);
+      const upgradedCandidate = upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl;
+      const safeForCloud =
+        upgradedCandidate &&
+        !upgradedCandidate.includes('127.0.0.1') &&
+        !upgradedCandidate.includes('/api/stream?')
+          ? upgradedCandidate
+          : rawPart;
+      const normalized = normalizeUrl(safeForCloud);
       if (!isValidUrl(normalized)) {
         return {
           urls: [],
@@ -137,7 +153,14 @@ export function SourceManagementPanels({
     for (let i = 0; i < backupUrls.length; i += 1) {
       const parts = splitRawUrlCandidates(backupUrls[i]);
       for (const rawPart of parts) {
-        const normalized = normalizeUrl(upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl || rawPart);
+        const upgradedCandidate = upgradeRawStreamUrlForHttpsPlayback(rawPart).finalUrl;
+      const safeForCloud =
+        upgradedCandidate &&
+        !upgradedCandidate.includes('127.0.0.1') &&
+        !upgradedCandidate.includes('/api/stream?')
+          ? upgradedCandidate
+          : rawPart;
+      const normalized = normalizeUrl(safeForCloud);
         if (!isValidUrl(normalized)) {
           return {
             urls: [],

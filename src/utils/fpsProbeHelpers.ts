@@ -761,10 +761,11 @@ export async function probeSingleStreamUrlTelemetry(
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 7200);
     try {
+      const allowParam = !localEngineOrigin ? '&allow_vercel_quota=1' : '';
       const vercelProbeRes = await fetch(
         `${probePrefix}?mode=probe&url=${encodeURIComponent(trimmed)}${
           options.bypassCache ? '&fresh=1' : ''
-        }`,
+        }${allowParam}`,
         { method: 'GET', cache: 'no-store', signal: controller.signal },
       );
       const cType = vercelProbeRes.headers.get('content-type') || '';
