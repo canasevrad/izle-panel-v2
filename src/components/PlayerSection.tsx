@@ -1347,7 +1347,7 @@ export function PlayerSection({
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
     showActionNotice(
-      '⚙️ izle-vlc-yerel-akis-kur-v3.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
+      '⚙️ izle-vlc-yerel-akis-kur-v3.2.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
     );
   }, [showActionNotice]);
 

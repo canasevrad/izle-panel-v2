@@ -2200,6 +2200,7 @@ export function IptvHubSection({
       }
     };
     const onWindowFocus = () => {
+      if (isHiddenRef.current) return;
       if (isChromeForumHunterAvailable()) {
         void drainExtensionStagedBatch();
       }

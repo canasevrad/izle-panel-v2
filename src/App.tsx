@@ -2013,8 +2013,12 @@ function AppWorkspace() {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, session) => {
-      setAuthUserEmail(session?.user.email?.toLowerCase() ?? '');
+    } = supabase.auth.onAuthStateChange((event, session) => {
+      const nextEmail = session?.user.email?.toLowerCase() ?? '';
+      if (!nextEmail && event === 'TOKEN_REFRESHED') {
+        return;
+      }
+      setAuthUserEmail((prev) => (prev === nextEmail ? prev : nextEmail));
     });
 
     return () => {
@@ -3564,42 +3568,53 @@ function AppWorkspace() {
     return () => window.removeEventListener('popstate', onPopState);
   }, [handleOpenCinemaShowcase, handleOpenIptvHub, handleSwitchToLiveTv]);
 
-  // Chrome Eklentisi v6 ("🚀 Panele & LG TV'ye Gonder") Uyanma Dinleyicisi:
-  // Panel o an Canli TV veya Sinema ekranindaysa (ya da eklenti yeni sekme actiysa) kuyrugu yakalayip
-  // otomatik olarak 📡 IPTV ekranina gecer, yayinlari dogrular ve LG TV bulut kasasina esitler!
+  // Chrome Eklentisi ("🚀 Panele & LG TV'ye Gonder") Dinleyicisi (v50 Sekme Degistirme Korumali!):
+  // Sekme degistirildiginde veya acik bir yayin oynarken ASLA yayini kesip ekrani zorla 📡 IPTV kismina atmaz!
   useEffect(() => {
     if (typeof window === 'undefined' || !canViewContent || !isAdmin) return;
+    const mountedAt = Date.now();
 
-    const checkIncomingFromExtension = async () => {
+    const checkIncomingFromExtension = async (trigger: 'boot' | 'explicit_push') => {
       const hasItems = await pullAndStageExtensionIptvQueue();
       if (!hasItems) return;
+
       const st = backStateLiveRef.current;
-      if (st.workspaceMode !== 'iptv' || st.isIptvPlaying) {
-        handleOpenIptvHub();
+      const isAnyStreamCurrentlyActive =
+        st.isIptvPlaying ||
+        st.isCinemaPlaying ||
+        playerStateRef.current === 'ready' ||
+        playerStateRef.current === 'loading';
+
+      if (isAnyStreamCurrentlyActive) {
+        if (trigger === 'explicit_push') {
+          showIptvZapBanner('📥 Eklentiden yeni IPTV kaynagi yakalandi (📡 IPTV sekmesinde hazir)');
+        }
+        return;
+      }
+
+      const isFreshBootTab = trigger === 'boot' && Date.now() - mountedAt < 4000;
+      if (trigger === 'explicit_push' || isFreshBootTab) {
+        if (st.workspaceMode !== 'iptv') {
+          handleOpenIptvHub();
+        }
       }
     };
 
-    void checkIncomingFromExtension();
+    void checkIncomingFromExtension('boot');
 
-    const onBridgeReady = () => {
-      void checkIncomingFromExtension();
-    };
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window) return;
       const data = event.data as { type?: string } | null;
       if (data?.type === 'IZLE_EXTENSION_IPTV_PUSH_AVAILABLE') {
-        void checkIncomingFromExtension();
+        void checkIncomingFromExtension('explicit_push');
       }
     };
 
-    window.addEventListener('izle-huhu-bridge-ready', onBridgeReady);
     window.addEventListener('message', onMessage);
-
     return () => {
-      window.removeEventListener('izle-huhu-bridge-ready', onBridgeReady);
       window.removeEventListener('message', onMessage);
     };
-  }, [canViewContent, handleOpenIptvHub, isAdmin]);
+  }, [canViewContent, handleOpenIptvHub, isAdmin, showIptvZapBanner]);
 
   async function handleSaveCinemaItem(payload: CinemaEditorSubmitPayload): Promise<boolean> {
     if (!requireAdmin()) return false;

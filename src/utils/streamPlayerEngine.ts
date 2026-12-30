@@ -497,11 +497,13 @@ export function attachStreamToVideo(
     finalUrl: string;
     via: HuhuResolveVia | null;
   } => {
-    if (parseWorkerBackedHuhuUrl(candidateUrl) && mode !== 'force-vercel') {
-      return { finalUrl: candidateUrl, via: 'cloudflare-worker' };
-    }
-    if (parseVercelTunnelHuhuUrl(candidateUrl)) {
-      return { finalUrl: candidateUrl, via: 'vercel-tunnel' };
+    const tunnelHuhu = parseVercelTunnelHuhuUrl(candidateUrl);
+    if (tunnelHuhu) {
+      const redirected = buildVercelTunnelPlayUrl(tunnelHuhu, false);
+      const via: HuhuResolveVia = redirected.includes('/api/stream?')
+        ? 'vercel-tunnel'
+        : 'cloudflare-worker';
+      return { finalUrl: redirected, via };
     }
     return upgradeRawStreamUrlForHttpsPlayback(candidateUrl, {
       forceProxy: mode === 'force-proxy',

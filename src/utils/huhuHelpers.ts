@@ -401,7 +401,53 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   let defaultRefDom = options?.defaultRefDomain || '';
 
   if (isAlreadyProxiedStreamUrl(text)) {
-    // Eger Worker proxy adresi basarisiz olduysa ve forceVercelTunnel istendiyse icindeki ham URL'yi cikarip Vercel Tuneline sar!
+    const activeLocalOrigin = getActiveLocalStreamEngineOrigin();
+    if (text.includes('/api/stream?')) {
+      if (activeLocalOrigin && !text.startsWith(activeLocalOrigin)) {
+        try {
+          const base =
+            typeof window !== 'undefined' && window.location?.origin
+              ? window.location.origin
+              : 'https://izle-panel.local';
+          const parsedTunnel = new URL(text, base);
+          if (parsedTunnel.pathname === '/api/stream') {
+            return {
+              finalUrl: `${activeLocalOrigin}/api/stream${parsedTunnel.search}`,
+              via: 'vercel-tunnel',
+            };
+          }
+        } catch {
+          // Keep text fallback
+        }
+      }
+      if (!activeLocalOrigin && isVercelQuotaShieldEnabled()) {
+        const huhuFromTunnel = parseVercelTunnelHuhuUrl(text);
+        const wBase = getHuhuWorkerBaseUrl();
+        if (huhuFromTunnel && wBase) {
+          return {
+            finalUrl: buildWorkerPlayUrl(wBase, huhuFromTunnel),
+            via: 'cloudflare-worker',
+          };
+        }
+      }
+      return { finalUrl: text, via: 'vercel-tunnel' };
+    }
+
+    const workerHuhu = parseWorkerBackedHuhuUrl(text);
+    if (workerHuhu && !options?.forceVercelTunnel) {
+      try {
+        const wUrl = new URL(text);
+        if (activeLocalOrigin) {
+          wUrl.searchParams.set('panel', activeLocalOrigin);
+        } else if (isVercelQuotaShieldEnabled()) {
+          wUrl.searchParams.delete('panel');
+        }
+        return { finalUrl: wUrl.href, via: 'cloudflare-worker' };
+      } catch {
+        return { finalUrl: text, via: 'cloudflare-worker' };
+      }
+    }
+
     if (options?.forceVercelTunnel && !text.includes('/api/stream?')) {
       const unwrapped = unwrapWorkerProxiedStreamUrl(text);
       if (unwrapped) {
@@ -416,10 +462,7 @@ export function upgradeRawStreamUrlForHttpsPlayback(
         return { finalUrl: text, via: 'cloudflare-worker' };
       }
     } else {
-      const via: HuhuResolveVia | null = text.includes('/api/stream?')
-        ? 'vercel-tunnel'
-        : 'cloudflare-worker';
-      return { finalUrl: text, via };
+      return { finalUrl: text, via: 'cloudflare-worker' };
     }
   }
 
@@ -592,7 +635,9 @@ export function upgradeRawStreamUrlForHttpsPlayback(
 export function buildWorkerPlayUrl(workerBaseUrl: string, target: ParsedHuhuTarget): string {
   const cleanBase = normalizeHuhuWorkerBaseUrl(workerBaseUrl);
   if (!cleanBase) return target.canonicalPlayUrl;
-  return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8`;
+  const localOrigin = getActiveLocalStreamEngineOrigin();
+  const panelQuery = localOrigin ? `?panel=${encodeURIComponent(localOrigin)}` : '';
+  return `${cleanBase}/play/${target.baseDomain}/${target.channelId}.m3u8${panelQuery}`;
 }
 
 export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
@@ -600,7 +645,12 @@ export function buildFreshWorkerPlayRetryUrl(rawWorkerPlayUrl: string): string {
     const parsed = new URL(rawWorkerPlayUrl);
     parsed.searchParams.set('fresh', '1');
     parsed.searchParams.set('_t', String(Date.now()));
-    if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
+    const localOrigin = getActiveLocalStreamEngineOrigin();
+    if (localOrigin) {
+      parsed.searchParams.set('panel', localOrigin);
+    } else if (isVercelQuotaShieldEnabled()) {
+      parsed.searchParams.delete('panel');
+    } else if (typeof window !== 'undefined' && window.location.protocol === 'https:') {
       parsed.searchParams.set('panel', window.location.origin);
     }
     return parsed.href;
@@ -942,10 +992,14 @@ async function resolveViaCloudflareWorker(
   const timeoutId = window.setTimeout(() => controller.abort(), 7000);
 
   try {
-    const panelParam =
-      typeof window !== 'undefined' && window.location.protocol === 'https:'
-        ? `&panel=${encodeURIComponent(window.location.origin)}`
-        : '';
+    const localOrigin = getActiveLocalStreamEngineOrigin();
+    const panelParam = localOrigin
+      ? `&panel=${encodeURIComponent(localOrigin)}`
+      : !isVercelQuotaShieldEnabled() &&
+        typeof window !== 'undefined' &&
+        window.location.protocol === 'https:'
+      ? `&panel=${encodeURIComponent(window.location.origin)}`
+      : '';
     const endpoint = `${workerOrigin}/resolve?url=${encodeURIComponent(
       target.canonicalPlayUrl,
     )}&region=${encodeURIComponent(region)}&language=${encodeURIComponent(language)}${panelParam}`;
