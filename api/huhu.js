@@ -178,28 +178,36 @@ export default async function handler(req, res) {
     });
   }
 
+  const MIRROR_ORDER = [
+    target.baseDomain,
+    ...['huhu.to', 'kool.to', 'vavoo.to', 'oha.to'].filter((d) => d !== target.baseDomain),
+  ];
   let bestResult = null;
+  let resolvedDomain = target.baseDomain;
 
-  // Ilk denemede sifresiz http:// sunucusu gelirse HTTPS sunucu yakalamak icin en fazla 3 kez dene
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const current = await fetchSingleResolve(
-      target.baseDomain,
-      target.canonicalPlayUrl,
-      region,
-      language,
-    );
+  for (let mIdx = 0; mIdx < MIRROR_ORDER.length; mIdx += 1) {
+    const mirrorDom = MIRROR_ORDER[mIdx];
+    const mirrorPlayUrl = `https://${mirrorDom}/live/play/${target.channelId}`;
+    const tries = mIdx === 0 ? 2 : 1;
 
-    if (current.ok) {
-      bestResult = current;
-      if (current.isHttps) {
-        break;
+    for (let attempt = 0; attempt < tries; attempt += 1) {
+      const current = await fetchSingleResolve(mirrorDom, mirrorPlayUrl, region, language);
+      if (current.ok) {
+        bestResult = current;
+        resolvedDomain = mirrorDom;
+        if (current.isHttps) {
+          break;
+        }
+      } else if (!bestResult) {
+        bestResult = current;
       }
-    } else if (!bestResult) {
-      bestResult = current;
+      if (attempt + 1 < tries) {
+        await sleep(160);
+      }
     }
 
-    if (attempt < 2) {
-      await sleep(220);
+    if (bestResult && bestResult.ok) {
+      break;
     }
   }
 
@@ -221,6 +229,7 @@ export default async function handler(req, res) {
     ok: true,
     via: 'vercel-api',
     playUrl: target.canonicalPlayUrl,
+    resolvedDomain,
     channelId: target.channelId,
     url: bestResult.url,
     rawUpstreamUrl: bestResult.url,

@@ -40,6 +40,7 @@ function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
 const initialCached = loadInitialCachedEngine();
 let detectedLocalOrigin = initialCached.origin;
 let detectedEngineKind: LocalEngineKind = initialCached.kind;
+let currentUserIsAdmin = false;
 const stateListeners = new Set<() => void>();
 
 function persistVerifiedEngineKind(kind: LocalEngineKind): void {
@@ -120,7 +121,21 @@ export function notifyWindowsDaemonProbeResult(hasStreamProxyV3: boolean): void 
   }
 }
 
+export function syncQuotaShieldAdminAccess(isAdmin: boolean): void {
+  const normalized = Boolean(isAdmin);
+  if (currentUserIsAdmin !== normalized) {
+    currentUserIsAdmin = normalized;
+    emitEngineStateChange();
+  }
+}
+
+export function isQuotaShieldAdminUnlocked(): boolean {
+  return currentUserIsAdmin;
+}
+
 export function isVercelQuotaShieldEnabled(): boolean {
+  // Admin disindaki hicbir kullanici Kota Kalkanini kapatamaz veya degistiremez (her zaman aktif kalir)!
+  if (!currentUserIsAdmin) return true;
   if (typeof window === 'undefined') return true;
   try {
     const raw = localStorage.getItem(QUOTA_SHIELD_STORAGE_KEY);
@@ -132,6 +147,7 @@ export function isVercelQuotaShieldEnabled(): boolean {
 }
 
 export function setVercelQuotaShieldEnabled(enabled: boolean): void {
+  if (!currentUserIsAdmin) return;
   if (typeof window === 'undefined') return;
   try {
     localStorage.setItem(QUOTA_SHIELD_STORAGE_KEY, enabled ? 'true' : 'false');

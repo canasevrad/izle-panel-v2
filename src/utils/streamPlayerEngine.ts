@@ -8,9 +8,12 @@ import {
 } from './streamHelpers';
 import {
   buildFreshWorkerPlayRetryUrl,
+  buildLocalEngineHuhuPlayUrl,
   buildVercelTunnelPlayUrl,
+  getHuhuWorkerBaseUrl,
   isAlreadyProxiedStreamUrl,
   isHuhuPlayUrl,
+  parseAnyHuhuTarget,
   parseVercelTunnelHuhuUrl,
   parseWorkerBackedHuhuUrl,
   resolveHuhuPlayUrl,
@@ -22,6 +25,7 @@ import {
 import {
   canUseStreamTunnelNow,
   getActiveLocalStreamEngineOrigin,
+  isQuotaShieldAdminUnlocked,
   isVercelQuotaShieldEnabled,
 } from './localStreamEngine';
 import { isSmartTvBrowser } from './tvEnvironment';
@@ -488,12 +492,18 @@ export function attachStreamToVideo(
     }
   };
 
-  const parsedWorkerHuhu = parseWorkerBackedHuhuUrl(url);
-  const parsedTunnelHuhu = parseVercelTunnelHuhuUrl(url);
+  const initialLocalOrigin = getActiveLocalStreamEngineOrigin();
+  const anyHuhuTarget = parseAnyHuhuTarget(url);
+  const useDirectLocalHuhuEngine = Boolean(initialLocalOrigin && anyHuhuTarget);
+
+  const parsedWorkerHuhu = !useDirectLocalHuhuEngine ? parseWorkerBackedHuhuUrl(url) : null;
+  const parsedTunnelHuhu = !useDirectLocalHuhuEngine ? parseVercelTunnelHuhuUrl(url) : null;
   const shouldResolveSavedTunnelDynamically =
+    !useDirectLocalHuhuEngine &&
     Boolean(parsedTunnelHuhu) &&
-    (Boolean(getActiveLocalStreamEngineOrigin()) || isVercelQuotaShieldEnabled());
-  const isHuhuFixedSource = isHuhuPlayUrl(url) || shouldResolveSavedTunnelDynamically;
+    isVercelQuotaShieldEnabled();
+  const isHuhuFixedSource =
+    !useDirectLocalHuhuEngine && (isHuhuPlayUrl(url) || shouldResolveSavedTunnelDynamically);
   const isWorkerBackedHuhu = Boolean(parsedWorkerHuhu);
   const isVercelTunnelHuhu = Boolean(parsedTunnelHuhu) && !shouldResolveSavedTunnelDynamically;
 
@@ -504,10 +514,18 @@ export function attachStreamToVideo(
     finalUrl: string;
     via: HuhuResolveVia | null;
   } => {
+    const activeLocal = getActiveLocalStreamEngineOrigin();
+    const candidateHuhu = parseAnyHuhuTarget(candidateUrl);
+    if (activeLocal && candidateHuhu) {
+      return {
+        finalUrl: buildLocalEngineHuhuPlayUrl(activeLocal, candidateHuhu, false),
+        via: 'vercel-tunnel',
+      };
+    }
     if (parseWorkerBackedHuhuUrl(candidateUrl) && mode !== 'force-vercel') {
       try {
         const cleanW = new URL(candidateUrl);
-        if (getActiveLocalStreamEngineOrigin() || isVercelQuotaShieldEnabled()) {
+        if (activeLocal || isVercelQuotaShieldEnabled()) {
           cleanW.searchParams.delete('panel');
         }
         return { finalUrl: cleanW.href, via: 'cloudflare-worker' };
@@ -984,7 +1002,23 @@ export function attachStreamToVideo(
       const launchReconnectEngine = async () => {
         let nextKind = targetKind;
 
-        if (isWorkerBackedHuhu && parsedWorkerHuhu) {
+        if (useDirectLocalHuhuEngine && anyHuhuTarget) {
+          const curLocal = getActiveLocalStreamEngineOrigin();
+          const wBase = getHuhuWorkerBaseUrl();
+          if (curLocal && reconnectAttempt !== 2) {
+            activeStreamUrl = buildLocalEngineHuhuPlayUrl(curLocal, anyHuhuTarget, true);
+            huhuResolvedVia = 'vercel-tunnel';
+          } else if (wBase) {
+            activeStreamUrl = `${wBase}/play/${anyHuhuTarget.baseDomain}/${anyHuhuTarget.channelId}.m3u8?fresh=1&_t=${Date.now()}`;
+            huhuResolvedVia = 'cloudflare-worker';
+          } else if (curLocal) {
+            activeStreamUrl = buildLocalEngineHuhuPlayUrl(curLocal, anyHuhuTarget, true);
+            huhuResolvedVia = 'vercel-tunnel';
+          }
+          engineOrder = ['hls'];
+          currentStepIndex = 0;
+          nextKind = 'hls';
+        } else if (isWorkerBackedHuhu && parsedWorkerHuhu) {
           if (!hasMediaLoaded && !triedVercelTunnelFailover) {
             triedVercelTunnelFailover = true;
             const resolvedPortFallback = await resolveHuhuPlayUrl(
@@ -1115,8 +1149,10 @@ export function attachStreamToVideo(
     if (kind === 'hls') {
       if (Hls.isSupported()) {
         callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
+        const isLocalLoopbackStream =
+          /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(activeStreamUrl);
         const hls = new Hls({
-          enableWorker: true,
+          enableWorker: !isLocalLoopbackStream,
           lowLatencyMode: false,
           liveSyncDurationCount: 3,
           liveMaxLatencyDurationCount: 10,
@@ -1125,9 +1161,12 @@ export function attachStreamToVideo(
           maxBufferLength: isTv ? 35 : 50,
           maxMaxBufferLength: isTv ? 65 : 95,
           capLevelToPlayerSize: false,
+          manifestLoadingTimeOut: 18000,
           manifestLoadingMaxRetry: isAlreadyProxiedStreamUrl(activeStreamUrl) ? 3 : 1,
+          levelLoadingTimeOut: 18000,
           levelLoadingMaxRetry: 4,
           levelLoadingRetryDelay: 1000,
+          fragLoadingTimeOut: 20000,
           fragLoadingMaxRetry: 5,
           fragLoadingRetryDelay: 850,
         });
@@ -1740,7 +1779,9 @@ export function attachStreamToVideo(
       if (!activeStreamUrl) {
         fallbackPending = false;
         callbacks.onFatalError(
-          '🛡️ Vercel Kota Kalkani: :8008 portlu bu Huhu kanali 10 GB kotayi harcamamasi icin VLC veya Yerel Akis Motoruna (v3 / TV .ipk) yonlendirildi.',
+          isQuotaShieldAdminUnlocked()
+            ? '🛡️ Vercel Kota Kalkani: :8008 portlu bu Huhu kanali 10 GB kotayi harcamamasi icin VLC veya Yerel Akis Motoruna (v3 / TV .ipk) yonlendirildi.'
+            : '⚡ Bu yayin ozel port kullandigi icin harici oynaticida (VLC) acilmak uzere hazirlandi.',
         );
         return;
       }
@@ -1769,7 +1810,9 @@ export function attachStreamToVideo(
       if (disposed) return;
       callbacks.onFatalError(
         quotaProtectedPlainHttp
-          ? '🛡️ Vercel Kota Kalkani: Ozel portlu yayin 10 GB kotayi harcamamasi icin dogrudan VLC / Yerel Akis Motoruna (v3) yonlendirildi.'
+          ? isQuotaShieldAdminUnlocked()
+            ? '🛡️ Vercel Kota Kalkani: Ozel portlu yayin 10 GB kotayi harcamamasi icin dogrudan VLC / Yerel Akis Motoruna (v3) yonlendirildi.'
+            : '⚡ Bu yayin ozel port kullandigi icin harici oynaticida (VLC) acilmak uzere hazirlandi.'
           : 'Gecerli bir yayin URL adresi bulunamadi.',
       );
     }, 30);

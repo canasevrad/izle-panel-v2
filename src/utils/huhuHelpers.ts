@@ -125,17 +125,37 @@ export function getPanelSelfOrigin(): string {
   return '';
 }
 
-export function buildVercelTunnelPlayUrl(
+export function buildLocalEngineHuhuPlayUrl(
+  localOrigin: string,
   target: ParsedHuhuTarget,
   fresh = false,
 ): string {
   const workerBase = getHuhuWorkerBaseUrl();
+  const webOrigin = getPanelSelfOrigin();
+  const wParam = workerBase ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBase))}` : '';
+  const pParam =
+    webOrigin && !webOrigin.includes('127.0.0.1')
+      ? `&panel=${encodeURIComponent(toBase64UrlUtf8(webOrigin))}`
+      : '';
+  return `${localOrigin}/api/stream?mode=play&domain=${encodeURIComponent(
+    target.baseDomain,
+  )}&id=${encodeURIComponent(target.channelId)}${wParam}${pParam}&type=m3u8${
+    fresh ? `&fresh=1&_t=${Date.now()}` : ''
+  }`;
+}
+
+export function buildVercelTunnelPlayUrl(
+  target: ParsedHuhuTarget,
+  fresh = false,
+): string {
   const localOrigin = getActiveLocalStreamEngineOrigin();
-  const workerHintParam =
-    localOrigin && workerBase ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBase))}` : '';
+  if (localOrigin) {
+    return buildLocalEngineHuhuPlayUrl(localOrigin, target, fresh);
+  }
+  const workerBase = getHuhuWorkerBaseUrl();
   const query = `mode=play&domain=${encodeURIComponent(
     target.baseDomain,
-  )}&id=${encodeURIComponent(target.channelId)}${workerHintParam}&type=m3u8${
+  )}&id=${encodeURIComponent(target.channelId)}&type=m3u8${
     fresh ? `&fresh=1&_t=${Date.now()}` : ''
   }`;
   const built = buildStreamTunnelEndpointUrl(query);
@@ -314,19 +334,16 @@ export function unwrapExternalStreamWithMeta(rawUrl: string): {
   // Eger kaynak sabit bir Huhu/Kool/Vavoo/Oha adresi ise (https://huhu.to/live/play/3295699287),
   // VLC ham /live/play/ sayfasini dogrudan acamayacagi icin yerel 127.0.0.1:47831 (hem standart hem :8008 port acar!)
   // veya Cloudflare Worker .m3u8 akis koprusune cevir (ASLA vercel.app/api/stream gonderme!):
+  const anyHuhuForExt = parseAnyHuhuTarget(fullUrl);
+  if (anyHuhuForExt && localOriginForExt) {
+    return {
+      streamUrl: buildLocalEngineHuhuPlayUrl(localOriginForExt, anyHuhuForExt, false),
+      referer: '',
+    };
+  }
+
   const directHuhu = parseHuhuPlayTarget(fullUrl);
   if (directHuhu) {
-    if (localOriginForExt) {
-      const wHint = workerBaseForExt
-        ? `&w=${encodeURIComponent(toBase64UrlUtf8(workerBaseForExt))}`
-        : '';
-      return {
-        streamUrl: `${localOriginForExt}/api/stream?mode=play&domain=${encodeURIComponent(
-          directHuhu.baseDomain,
-        )}&id=${encodeURIComponent(directHuhu.channelId)}${wHint}&type=m3u8`,
-        referer: '',
-      };
-    }
     if (workerBaseForExt) {
       return {
         streamUrl: buildWorkerPlayUrl(workerBaseForExt, directHuhu),
@@ -509,18 +526,24 @@ export function upgradeRawStreamUrlForHttpsPlayback(
       return { finalUrl: text, via: 'vercel-tunnel' };
     }
 
-    // KRITIK v51: Cloudflare Worker /play/...m3u8 adreslerine ASLA ?panel=http://127.0.0.1... ekleme!
-    // (Chrome PNA guvenlik kurali https://*.workers.dev -> http://127.0.0.1 302 yonlendirmesini engelliyordu!)
     const workerHuhu = parseWorkerBackedHuhuUrl(text);
-    if (workerHuhu && !options?.forceVercelTunnel) {
-      try {
-        const wUrl = new URL(text);
-        if (activeLocalOrigin || isVercelQuotaShieldEnabled()) {
-          wUrl.searchParams.delete('panel');
+    if (workerHuhu) {
+      if (activeLocalOrigin) {
+        return {
+          finalUrl: buildLocalEngineHuhuPlayUrl(activeLocalOrigin, workerHuhu, false),
+          via: 'vercel-tunnel',
+        };
+      }
+      if (!options?.forceVercelTunnel) {
+        try {
+          const wUrl = new URL(text);
+          if (isVercelQuotaShieldEnabled()) {
+            wUrl.searchParams.delete('panel');
+          }
+          return { finalUrl: wUrl.href, via: 'cloudflare-worker' };
+        } catch {
+          return { finalUrl: text, via: 'cloudflare-worker' };
         }
-        return { finalUrl: wUrl.href, via: 'cloudflare-worker' };
-      } catch {
-        return { finalUrl: text, via: 'cloudflare-worker' };
       }
     }
 
@@ -1450,6 +1473,34 @@ export async function resolveHuhuPlayUrl(
     if (cached && cached.expiresAt > Date.now()) {
       return cached.result;
     }
+  }
+
+  const activeLocalEngine = getActiveLocalStreamEngineOrigin();
+  if (activeLocalEngine) {
+    const localMetaRes = await resolveViaVercelApi(target, region, language);
+    if (localMetaRes.ok) {
+      const localPlayable: HuhuResolveResult = {
+        ...localMetaRes,
+        streamUrl: buildLocalEngineHuhuPlayUrl(activeLocalEngine, target, bypassCache),
+        via: 'vercel-tunnel',
+      };
+      resolveCache.set(cacheKey, {
+        result: localPlayable,
+        expiresAt: Date.now() + SHORT_RESOLVE_CACHE_TTL_MS,
+      });
+      return localPlayable;
+    }
+    return {
+      ok: true,
+      playUrl: target.canonicalPlayUrl,
+      streamUrl: buildLocalEngineHuhuPlayUrl(activeLocalEngine, target, bypassCache),
+      name: '',
+      live: true,
+      format: 'hls',
+      isHttps: true,
+      via: 'vercel-tunnel',
+      errorMessage: null,
+    };
   }
 
   if (workerOrigin) {

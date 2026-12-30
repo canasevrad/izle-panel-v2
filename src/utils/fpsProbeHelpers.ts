@@ -1,6 +1,7 @@
 import {
   canUseStreamTunnelNow,
   getActiveLocalStreamEngineOrigin,
+  isQuotaShieldAdminUnlocked,
 } from './localStreamEngine';
 import {
   getHuhuWorkerBaseUrl,
@@ -736,13 +737,14 @@ export async function probeSingleStreamUrlTelemetry(
 
   // 2. Katman: Yerel Akis Motoru (127.0.0.1:47831/47832) veya Kota Kalkani kapaliysa /api/stream?mode=probe
   if (!canUseStreamTunnelNow()) {
+    const adminVisible = isQuotaShieldAdminUnlocked();
     if (partialWorkerOk) {
       return {
         ...partialWorkerOk,
         detail: buildProbeDetailText(
           partialWorkerOk.fps,
           partialWorkerOk.resolution,
-          'Worker probe aktif (Kota Kalkani)',
+          adminVisible ? 'Worker probe aktif (Kota Kalkani)' : 'Worker probe aktif',
         ),
       };
     }
@@ -751,7 +753,9 @@ export async function probeSingleStreamUrlTelemetry(
       isIframe: false,
       fps: null,
       resolution: '',
-      detail: 'Kota Kalkani aktif (Vercel probe devre disi)',
+      detail: adminVisible
+        ? 'Kota Kalkani aktif (Vercel probe devre disi)'
+        : 'Harici port yayini',
     };
   }
 

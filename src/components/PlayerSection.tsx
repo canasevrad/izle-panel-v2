@@ -49,6 +49,7 @@ import {
   probeLocalStreamEngines,
   setVercelQuotaShieldEnabled,
   subscribeLocalEngineState,
+  syncQuotaShieldAdminAccess,
   type LocalEngineKind,
 } from '../utils/localStreamEngine';
 import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
@@ -460,6 +461,11 @@ export function PlayerSection({
     setIsBlackVideoWarningDismissed(false);
     setExternalHandoff(null);
   }, [activeSource?.id, activeSource?.url, reloadNonce]);
+
+  useEffect(() => {
+    syncQuotaShieldAdminAccess(isAdmin);
+    setQuotaShieldEnabled(isVercelQuotaShieldEnabled());
+  }, [isAdmin]);
 
   useEffect(() => {
     const unsubscribe = subscribeLocalEngineState(() => {
@@ -1347,11 +1353,12 @@ export function PlayerSection({
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
     showActionNotice(
-      '⚙️ izle-vlc-yerel-akis-kur-v3.4.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
+      '⚙️ izle-vlc-yerel-akis-kur-v3.5.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
     );
   }, [showActionNotice]);
 
   const handleToggleQuotaShield = useCallback(() => {
+    if (!isAdmin) return;
     const next = !isVercelQuotaShieldEnabled();
     setVercelQuotaShieldEnabled(next);
     setQuotaShieldEnabled(next);
@@ -1360,7 +1367,7 @@ export function PlayerSection({
         ? '🛡️ Vercel Kota Kalkani ACILDI (Agir video baytlari Vercel kotasindan gecmez).'
         : '⚠️ Vercel Kota Kalkani kapatildi (Ozel portlu yayinlar Vercel /api/stream kotasini kullanabilir).',
     );
-  }, [showActionNotice]);
+  }, [isAdmin, showActionNotice]);
 
   const handleEmergencyM3uOpen = useCallback(() => {
     if (!activeSource || !rawExternalStreamUrl) return;
@@ -1995,7 +2002,8 @@ export function PlayerSection({
       return;
     }
 
-    const fastDelayMs = playerMessage.startsWith('🛡️') ? 280 : 1200;
+    const fastDelayMs =
+      playerMessage.startsWith('🛡️') || playerMessage.startsWith('⚡') ? 280 : 1200;
     const timerId = window.setTimeout(() => {
       if (playerStateLiveRef.current !== 'failed') return;
       if (autoLaunchedAttemptKeyRef.current === attemptKey) return;
@@ -2555,10 +2563,10 @@ export function PlayerSection({
                 >
                   🟢 PC Yerel Motor v3
                 </span>
-              ) : quotaShieldEnabled ? (
+              ) : isAdmin && quotaShieldEnabled ? (
                 <span
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/45 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-bold text-cyan-200"
-                  title="Vercel Kota Kalkani aktif: Vercel /api/stream video trafigi kapali"
+                  title="Sadece Admin gorur — Vercel Kota Kalkani aktif: Vercel /api/stream video trafigi kapali"
                 >
                   🛡️ Kota Kalkani
                 </span>
@@ -3172,19 +3180,21 @@ export function PlayerSection({
                           <span className="text-[10px] text-zinc-400">Ctrl+N</span>
                         </button>
 
-                        <button
-                          type="button"
-                          onClick={handleToggleQuotaShield}
-                          className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-[11px] font-bold transition ${
-                            quotaShieldEnabled
-                              ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300'
-                              : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
-                          }`}
-                          title="Acikken agir VOD/TS videolari Vercel /api/stream uzerinden gecirilmez"
-                        >
-                          <span>🛡️ Vercel 10 GB Kota Kalkani</span>
-                          <span>{quotaShieldEnabled ? 'ACIK' : 'KAPALI'}</span>
-                        </button>
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={handleToggleQuotaShield}
+                            className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-[11px] font-bold transition ${
+                              quotaShieldEnabled
+                                ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300'
+                                : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                            title="Sadece Admin degistirebilir — Acikken agir VOD/TS videolari Vercel /api/stream uzerinden gecirilmez"
+                          >
+                            <span>🛡️ Vercel 10 GB Kota Kalkani</span>
+                            <span>{quotaShieldEnabled ? 'ACIK' : 'KAPALI'}</span>
+                          </button>
+                        )}
 
                         {clientOsPlatform === 'windows' && (
                           <>
@@ -3601,6 +3611,24 @@ export function PlayerSection({
                           {autoCatchUpEnabled ? 'Acik' : 'Kapali'}
                         </span>
                       </button>
+
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={handleToggleQuotaShield}
+                          className="flex w-full items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-left transition hover:border-cyan-500/60"
+                          title="Sadece Admin gorur ve degistirebilir — Acikken agir VOD/TS videolari Vercel /api/stream uzerinden gecirilmez"
+                        >
+                          <span className="text-zinc-300">🛡️ Vercel 10 GB Kota Kalkani</span>
+                          <span
+                            className={`font-semibold ${
+                              quotaShieldEnabled ? 'text-cyan-300' : 'text-zinc-500'
+                            }`}
+                          >
+                            {quotaShieldEnabled ? 'Acik' : 'Kapali'}
+                          </span>
+                        </button>
+                      )}
 
                       {isAdmin && (
                         <button
