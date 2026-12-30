@@ -26,6 +26,7 @@ export type CinemaSubtitleTrack = {
 export type CinemaMetadata = {
   mediaType?: CinemaMediaType;
   imdbId?: string;
+  tmdbId?: string;
   poster?: string;
   backdrop?: string;
   year?: string;

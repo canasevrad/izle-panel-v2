@@ -122,7 +122,236 @@ async function fetchJsonWithTimeout(url, timeoutMs = 5000) {
 function normalizeTitleKey(title) {
   return String(title || '')
     .toLowerCase()
-    .replace(/[^a-z0-9ğüşıöç]/gi, '');
+    .replace(/[^\p{L}\p{N}]+/gu, '');
+}
+
+const NON_JAV_CODE_PREFIXES = new Set([
+  'UTF', 'ISO', 'WEB', 'HDR', 'SDR', 'DTS', 'AAC', 'AVC', 'HEVC', 'FPS',
+  'VOL', 'PART', 'EP', 'SE', 'SEASON', 'COVID', 'APOLLO', 'AREA', 'CATCH',
+  'DISTRICT', 'OCEAN', 'SAW', 'FAST', 'JOHN', 'IRON', 'SPIDER', 'STAR', 'TOP',
+]);
+
+function extractCatalogSearchParts(rawQuery) {
+  const cleaned = String(rawQuery || '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const hasCjk = /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(cleaned);
+
+  let javCode = '';
+  const codeMatch = cleaned.match(/(?:^|[\s(\[【])([A-Za-z]{2,6})\s*[-_]\s*(\d{2,5})(?=$|[\s)\]】：:.,])/);
+  if (codeMatch) {
+    const pfx = codeMatch[1].toUpperCase();
+    if (!NON_JAV_CODE_PREFIXES.has(pfx)) {
+      javCode = `${pfx}-${codeMatch[2]}`;
+    }
+  }
+
+  const queries = [];
+  const addQ = (q) => {
+    const t = String(q || '')
+      .replace(/^[\s()\[\]【】「」『』"'•\-–:|]+|[\s()\[\]【】「」『』"'•\-–:|。！？]+$/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (t.length >= 2 && !queries.includes(t)) {
+      queries.push(t);
+    }
+  };
+
+  for (const m of cleaned.matchAll(/[（(\[【]([^（）()\[\]【】]{2,140})[）)\]】]/g)) {
+    addQ(m[1]);
+  }
+
+  if (javCode) {
+    const withoutCode = cleaned
+      .replace(new RegExp(javCode.replace('-', '\\s*[-_]\\s*'), 'ig'), ' ')
+      .replace(/[()（）\[\]【】]/g, ' ');
+    addQ(withoutCode);
+  }
+
+  addQ(cleaned);
+
+  for (const existing of [...queries]) {
+    if (/[\u3040-\u30ff\u3400-\u9fff]/.test(existing)) {
+      const firstClause = existing.split(/[\s　。！？!?:：〜~]+/)[0]?.trim() || '';
+      if (firstClause.length >= 4) {
+        addQ(firstClause);
+      }
+    }
+  }
+
+  if (javCode) {
+    addQ(javCode);
+    addQ(javCode.replace('-', ' '));
+  }
+
+  return {
+    cleaned,
+    javCode,
+    hasCjk,
+    queries: queries.slice(0, 5),
+  };
+}
+
+async function fetchTextHtmlWithTimeout(url, timeoutMs = 4000, extraHeaders = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9,ja;q=0.8,tr;q=0.7',
+        'User-Agent': USER_AGENT,
+        ...extraHeaders,
+      },
+      signal: controller.signal,
+    });
+    if (!res.ok) return '';
+    return await res.text();
+  } catch {
+    return '';
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function decodeHtmlEntitiesBasic(str) {
+  return String(str || '')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&#(\d+);/g, (_m, code) => String.fromCharCode(Number(code)))
+    .trim();
+}
+
+async function searchJavPublicCatalogFallback(javCode, cjkHintTitle = '') {
+  if (!javCode) return [];
+  const [prefix, numRaw] = javCode.toUpperCase().split('-');
+  if (!prefix || !numRaw) return [];
+
+  const padded5 = numRaw.padStart(5, '0');
+  const dmmCandidates = Array.from(
+    new Set([
+      `${prefix.toLowerCase()}${padded5}`,
+      `${prefix.toLowerCase()}${numRaw.padStart(3, '0')}`,
+      `1${prefix.toLowerCase()}${padded5}`,
+    ]),
+  );
+
+  for (const cid of dmmCandidates) {
+    const r18 = await fetchJsonWithTimeout(
+      `https://r18.dev/videos/vod/movies/detail/-/combined=${encodeURIComponent(cid)}/json`,
+      3600,
+    );
+    if (r18 && (r18.dvd_id || r18.title_ja || r18.title_en)) {
+      const jaTitle = String(r18.title_ja || '').trim();
+      const enTitle = String(r18.title_en || '').trim();
+      const baseTitle = enTitle || jaTitle || cjkHintTitle || javCode;
+      const displayTitle = baseTitle.toUpperCase().includes(javCode)
+        ? baseTitle
+        : `${javCode} • ${baseTitle}`;
+      const year = String(r18.release_date || '').slice(0, 4);
+      const runtime = r18.runtime_mins ? formatRuntimeTr(Number(r18.runtime_mins)) : '';
+      const fullJacket = String(r18.jacket_full_url || '').trim();
+      const poster = String(r18.jacket_thumb_url || fullJacket || '').trim();
+      const actresses = Array.isArray(r18.actresses)
+        ? r18.actresses
+            .map((a) => a?.name_romaji || a?.name_en || a?.name_kanji || '')
+            .filter(Boolean)
+            .slice(0, 5)
+            .join(', ')
+        : '';
+      const directors = Array.isArray(r18.directors)
+        ? r18.directors
+            .map((d) => d?.name_romaji || d?.name_en || d?.name_kanji || '')
+            .filter(Boolean)
+            .slice(0, 2)
+            .join(', ')
+        : '';
+      const studio = String(r18.maker_name_en || r18.maker_name_ja || '').trim();
+      const rawSynopsis = String(r18.comment_en || r18.comment_ja || jaTitle || '').trim();
+      const overviewTr = rawSynopsis ? await translateSynopsisToTurkish(rawSynopsis) : '';
+      const rawCats = Array.isArray(r18.categories)
+        ? r18.categories
+            .map((c) => c?.name_en || '')
+            .filter(Boolean)
+            .slice(0, 4)
+        : [];
+      const genres = ['Dram', ...(studio ? [studio] : []), ...rawCats].slice(0, 4);
+
+      return [
+        {
+          id: `jav:${javCode}`,
+          imdbId: '',
+          mediaType: 'movie',
+          title: displayTitle,
+          year,
+          rating: '',
+          runtime,
+          genres,
+          poster: fullJacket || poster,
+          backdrop: fullJacket || poster,
+          overview: overviewTr || (jaTitle && jaTitle !== baseTitle ? jaTitle : ''),
+          cast: actresses,
+          director: directors,
+          source: 'jav-catalog',
+        },
+      ];
+    }
+  }
+
+  const jdbHtml = await fetchTextHtmlWithTimeout(
+    `https://www.javdatabase.com/movies/${encodeURIComponent(javCode.toLowerCase())}/`,
+    3800,
+  );
+  if (jdbHtml && jdbHtml.includes(javCode.toUpperCase())) {
+    const ogTitleM = jdbHtml.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i);
+    const ogImgM = jdbHtml.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i);
+    const dateM = jdbHtml.match(/\b(20\d{2})-(\d{2})-(\d{2})\b/);
+    const runtimeM = jdbHtml.match(/\b(\d{2,3})\s*(?:min|minutes)\b/i);
+    const idolMatches = Array.from(
+      jdbHtml.matchAll(/href=["']https?:\/\/www\.javdatabase\.com\/idols\/[^"']+["'][^>]*>([^<]{2,45})<\/a>/gi),
+    ).map((m) => decodeHtmlEntitiesBasic(m[1]));
+    const uniqueCast = Array.from(new Set(idolMatches.filter((n) => !/idol|actress/i.test(n)))).slice(0, 5);
+
+    let cleanOgTitle = decodeHtmlEntitiesBasic(ogTitleM?.[1] || '')
+      .replace(/\s*[-|]\s*JAV\s*Database.*$/i, '')
+      .trim();
+    if (!cleanOgTitle) {
+      cleanOgTitle = cjkHintTitle ? `${javCode} • ${cjkHintTitle}` : javCode;
+    }
+    const trTitleDesc = await translateSynopsisToTurkish(
+      cjkHintTitle || cleanOgTitle.replace(javCode, '').trim(),
+    );
+    const coverUrl = (ogImgM?.[1] || '').trim();
+
+    return [
+      {
+        id: `jav:${javCode}`,
+        imdbId: '',
+        mediaType: 'movie',
+        title:
+          cjkHintTitle && !cleanOgTitle.includes(cjkHintTitle)
+            ? `${javCode} • ${cjkHintTitle}`
+            : cleanOgTitle,
+        year: dateM ? dateM[1] : '',
+        rating: '',
+        runtime: runtimeM ? formatRuntimeTr(Number(runtimeM[1])) : '',
+        genres: ['Dram'],
+        poster: coverUrl,
+        backdrop: coverUrl,
+        overview: trTitleDesc || cleanOgTitle,
+        cast: uniqueCast.join(', '),
+        director: '',
+        source: 'jav-catalog',
+      },
+    ];
+  }
+
+  return [];
 }
 
 function mapCinemetaMetaItem(m, mType) {
@@ -199,49 +428,128 @@ async function fetchCinemetaLiveCatalog({ mediaType, catalogId, genre, skip }) {
 
 async function searchTmdbTr(query, mediaTypeFilter, apiKey) {
   if (!apiKey) return [];
-  const endpoint = `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(
-    apiKey,
-  )}&language=tr-TR&query=${encodeURIComponent(query)}&include_adult=false`;
-  const data = await fetchJsonWithTimeout(endpoint, 4500);
-  const results = Array.isArray(data?.results) ? data.results : [];
+  const parts = extractCatalogSearchParts(query);
+  const candidateQueries = parts.queries.length > 0 ? parts.queries : [query.trim()];
   const out = [];
+  const seenTmdbIds = new Set();
 
-  for (const item of results) {
-    const mType = item?.media_type === 'tv' ? 'series' : item?.media_type === 'movie' ? 'movie' : '';
-    if (!mType) continue;
-    if (mediaTypeFilter !== 'all' && mediaTypeFilter !== mType) continue;
+  const ingestResults = (results, forcedMediaType = '') => {
+    for (const item of results) {
+      if (!item?.id) continue;
+      const mType =
+        forcedMediaType ||
+        (item?.media_type === 'tv' ? 'series' : item?.media_type === 'movie' ? 'movie' : '');
+      if (!mType) continue;
+      if (mediaTypeFilter !== 'all' && mediaTypeFilter !== mType) continue;
 
-    const title = String(item.title || item.name || '').trim();
-    if (!title) continue;
+      const dedupKey = `${mType}:${item.id}`;
+      if (seenTmdbIds.has(dedupKey)) continue;
 
-    const dateStr = String(item.release_date || item.first_air_date || '');
-    const year = dateStr.slice(0, 4);
-    const rating =
-      typeof item.vote_average === 'number' && item.vote_average > 0
-        ? item.vote_average.toFixed(1)
-        : '';
-    const genres = Array.isArray(item.genre_ids)
-      ? item.genre_ids.map((id) => TMDB_GENRE_ID_TR[id]).filter(Boolean)
-      : [];
+      const rawTitle = String(
+        item.title || item.name || item.original_title || item.original_name || '',
+      ).trim();
+      if (!rawTitle) continue;
+      seenTmdbIds.add(dedupKey);
 
-    out.push({
-      id: `tmdb:${mType}:${item.id}`,
-      tmdbId: String(item.id),
-      imdbId: '',
-      mediaType: mType,
-      title,
-      year,
-      rating,
-      runtime: '',
-      genres,
-      poster: item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : '',
-      backdrop: item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : '',
-      overview: String(item.overview || '').trim(),
-      cast: '',
-      director: '',
-      source: 'tmdb-tr',
-    });
+      const origTitle = String(item.original_title || item.original_name || '').trim();
+      const displayTitle =
+        parts.javCode && !rawTitle.toUpperCase().includes(parts.javCode)
+          ? `${parts.javCode} • ${rawTitle}`
+          : origTitle && origTitle !== rawTitle && parts.hasCjk && !rawTitle.includes(origTitle)
+          ? `${rawTitle} (${origTitle})`
+          : rawTitle;
+
+      const dateStr = String(item.release_date || item.first_air_date || '');
+      const year = dateStr.slice(0, 4);
+      const rating =
+        typeof item.vote_average === 'number' && item.vote_average > 0
+          ? item.vote_average.toFixed(1)
+          : '';
+      const genres = Array.isArray(item.genre_ids)
+        ? item.genre_ids.map((id) => TMDB_GENRE_ID_TR[id]).filter(Boolean)
+        : [];
+
+      out.push({
+        id: `tmdb:${mType}:${item.id}`,
+        tmdbId: String(item.id),
+        imdbId: '',
+        mediaType: mType,
+        title: displayTitle,
+        year,
+        rating,
+        runtime: '',
+        genres,
+        poster: item.poster_path ? `https://image.tmdb.org/t/p/w500${item.poster_path}` : '',
+        backdrop: item.backdrop_path ? `https://image.tmdb.org/t/p/w1280${item.backdrop_path}` : '',
+        overview: String(item.overview || '').trim(),
+        cast: '',
+        director: '',
+        source: 'tmdb-tr',
+      });
+    }
+  };
+
+  const primaryBatch = candidateQueries.slice(0, 2);
+  const reqPromises = [];
+  for (const q of primaryBatch) {
+    reqPromises.push(
+      fetchJsonWithTimeout(
+        `https://api.themoviedb.org/3/search/multi?api_key=${encodeURIComponent(
+          apiKey,
+        )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`,
+        4200,
+      ).then((d) => ({ list: Array.isArray(d?.results) ? d.results : [], forced: '' })),
+    );
+    if (mediaTypeFilter !== 'series') {
+      reqPromises.push(
+        fetchJsonWithTimeout(
+          `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+            apiKey,
+          )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`,
+          4200,
+        ).then((d) => ({ list: Array.isArray(d?.results) ? d.results : [], forced: 'movie' })),
+      );
+      if (parts.hasCjk || parts.javCode) {
+        reqPromises.push(
+          fetchJsonWithTimeout(
+            `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+              apiKey,
+            )}&language=ja-JP&include_adult=true&query=${encodeURIComponent(q)}`,
+            4200,
+          ).then((d) => ({ list: Array.isArray(d?.results) ? d.results : [], forced: 'movie' })),
+        );
+      }
+    }
   }
+
+  const batchSettled = await Promise.allSettled(reqPromises);
+  for (const s of batchSettled) {
+    if (s.status === 'fulfilled' && s.value.list.length > 0) {
+      ingestResults(s.value.list, s.value.forced);
+    }
+  }
+
+  if (out.length === 0 && candidateQueries.length > 2) {
+    for (const q of candidateQueries.slice(2)) {
+      const fallbackData = await fetchJsonWithTimeout(
+        `https://api.themoviedb.org/3/search/movie?api_key=${encodeURIComponent(
+          apiKey,
+        )}&language=${parts.hasCjk ? 'ja-JP' : 'tr-TR'}&include_adult=true&query=${encodeURIComponent(q)}`,
+        3800,
+      );
+      if (Array.isArray(fallbackData?.results) && fallbackData.results.length > 0) {
+        ingestResults(fallbackData.results, 'movie');
+        if (out.length > 0) break;
+      }
+    }
+  }
+
+  for (let i = 0; i < Math.min(out.length, 3); i += 1) {
+    if (out[i].overview && !looksAlreadyTurkishText(out[i].overview)) {
+      out[i].overview = await translateSynopsisToTurkish(out[i].overview);
+    }
+  }
+
   return out;
 }
 
@@ -463,7 +771,31 @@ async function fetchFullDetails({ imdbId, tmdbId, mediaType, title, year, tmdbKe
         }
         const trOverview = String(detail.overview || '').trim();
         if (trOverview) {
-          result.overview = trOverview;
+          result.overview = looksAlreadyTurkishText(trOverview)
+            ? trOverview
+            : await translateSynopsisToTurkish(trOverview);
+        } else {
+          const enDetail = await fetchJsonWithTimeout(
+            `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
+              resolvedTmdbId,
+            )}?api_key=${encodeURIComponent(tmdbKey)}&language=en-US`,
+            3200,
+          );
+          let foreignOv = String(enDetail?.overview || '').trim();
+          if (!foreignOv && detail.original_language && detail.original_language !== 'en') {
+            const origDetail = await fetchJsonWithTimeout(
+              `https://api.themoviedb.org/3/${tmdbType}/${encodeURIComponent(
+                resolvedTmdbId,
+              )}?api_key=${encodeURIComponent(tmdbKey)}&language=${encodeURIComponent(
+                detail.original_language,
+              )}`,
+              3200,
+            );
+            foreignOv = String(origDetail?.overview || '').trim();
+          }
+          if (foreignOv) {
+            result.overview = await translateSynopsisToTurkish(foreignOv);
+          }
         }
         if (Array.isArray(detail?.credits?.cast)) {
           result.cast = detail.credits.cast
@@ -782,6 +1114,7 @@ function cleanVodRawTitleForLookup(rawTitle) {
 }
 
 const nightBadgeEvalCache = new Map();
+const vodSubtitlesResolveCache = new Map();
 const NIGHT_BADGE_CACHE_TTL_MS = 12 * 60 * 60 * 1000;
 
 const DEDICATED_EROTIC_STUDIOS_RE =
@@ -2596,6 +2929,362 @@ export default async function handler(req, res) {
     });
   }
 
+  if (action === 'resolve_web_video') {
+    const rawTarget = String(
+      (Array.isArray(req.query?.url) ? req.query.url[0] : req.query?.url) || '',
+    ).trim();
+    if (!/^https?:\/\//i.test(rawTarget)) {
+      return res.status(400).json({ ok: false, error: 'Gecerli bir http/https video linki girin.' });
+    }
+
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(rawTarget);
+    } catch {
+      return res.status(400).json({ ok: false, error: 'Gecersiz URL formati.' });
+    }
+
+    const host = parsedUrl.hostname.toLowerCase().replace(/^www\./, '');
+
+    if (
+      host === 'vkvideo.ru' ||
+      host === 'm.vkvideo.ru' ||
+      host === 'vk.com' ||
+      host === 'm.vk.com'
+    ) {
+      const combined = `${parsedUrl.pathname} ${parsedUrl.searchParams.get('z') || ''}`;
+      const vkMatch =
+        combined.match(/(?:video|clip)(-?\d+)_(\d+)/i) ||
+        (parsedUrl.pathname === '/video_ext.php' &&
+        parsedUrl.searchParams.get('oid') &&
+        parsedUrl.searchParams.get('id')
+          ? [null, parsedUrl.searchParams.get('oid'), parsedUrl.searchParams.get('id')]
+          : null);
+
+      if (vkMatch) {
+        const oid = vkMatch[1];
+        const vid = vkMatch[2];
+        const desktopWatchUrl = `https://vkvideo.ru/video${oid}_${vid}`;
+        const html = await fetchTextHtmlWithTimeout(desktopWatchUrl, 5000, {
+          Referer: 'https://vkvideo.ru/',
+        });
+
+        const unescapeVkUrl = (s) =>
+          String(s || '')
+            .replace(/\\\//g, '/')
+            .replace(/\\u0026/g, '&')
+            .replace(/&amp;/g, '&')
+            .trim();
+
+        const hlsM =
+          html.match(/"hls"\s*:\s*"([^"]+)"/) ||
+          html.match(/"hls_ondemand"\s*:\s*"([^"]+)"/);
+        const mp4_1080 = html.match(/"url1080"\s*:\s*"([^"]+)"/);
+        const mp4_720 = html.match(/"url720"\s*:\s*"([^"]+)"/);
+        const mp4_480 = html.match(/"url440|url480"\s*:\s*"([^"]+)"/);
+        const hashM =
+          html.match(/"embed_hash"\s*:\s*"([a-f0-9]{8,32})"/i) ||
+          html.match(/video_ext\.php\?oid=-?\d+&(?:amp;)?id=\d+&(?:amp;)?hash=([a-f0-9]{8,32})/i);
+        const ogTitleM = html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i);
+        const ogImgM = html.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i);
+
+        const embedHash = hashM?.[1] || parsedUrl.searchParams.get('hash') || '';
+        const embedUrl = `https://vkvideo.ru/video_ext.php?oid=${oid}&id=${vid}&hd=2${
+          embedHash ? `&hash=${encodeURIComponent(embedHash)}` : ''
+        }`;
+
+        const streams = [];
+        if (hlsM?.[1]) {
+          streams.push({
+            label: 'VK HLS (1080p Adaptif)',
+            url: `${unescapeVkUrl(hlsM[1])}|Referer=https://vkvideo.ru/`,
+            kind: 'hls',
+          });
+        }
+        for (const [lbl, m] of [
+          ['VK 1080p MP4', mp4_1080],
+          ['VK 720p MP4', mp4_720],
+          ['VK 480p MP4', mp4_480],
+        ]) {
+          if (m?.[1]) {
+            const rawMp4 = unescapeVkUrl(m[1]);
+            const taggedMp4 = rawMp4.includes('.mp4') ? rawMp4 : `${rawMp4}#izle_fmt=mp4`;
+            streams.push({
+              label: lbl,
+              url: `${taggedMp4}|Referer=https://vkvideo.ru/`,
+              kind: 'mp4',
+            });
+          }
+        }
+        streams.push({
+          label: 'VK Resmi Embed Oynatici',
+          url: embedUrl,
+          kind: 'embed',
+        });
+
+        const cleanTitle = decodeHtmlEntitiesBasic(ogTitleM?.[1] || '')
+          .replace(/\s*[—|\-]\s*VK\s*Video.*$/i, '')
+          .trim();
+
+        return res.status(200).json({
+          ok: true,
+          provider: 'vkvideo',
+          title: cleanTitle,
+          poster: decodeHtmlEntitiesBasic(ogImgM?.[1] || ''),
+          embedUrl,
+          streams,
+        });
+      }
+    }
+
+    if (host === 'ok.ru' || host === 'm.ok.ru' || host === 'odnoklassniki.ru') {
+      const okM = parsedUrl.pathname.match(/\/(?:video|videoembed)\/(\d+)/i);
+      if (okM?.[1]) {
+        const embedUrl = `https://ok.ru/videoembed/${okM[1]}`;
+        const html = await fetchTextHtmlWithTimeout(embedUrl, 4500, { Referer: 'https://ok.ru/' });
+        const hlsM = html.match(/hlsManifestUrl(?:&quot;|"|\\")\s*:\s*(?:&quot;|"|\\")([^"&\\]+)/i);
+        const ogTitleM = html.match(/<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i);
+        const ogImgM = html.match(/<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i);
+        const streams = [];
+        if (hlsM?.[1]) {
+          const cleanHls = decodeHtmlEntitiesBasic(hlsM[1])
+            .replace(/\\u0026/g, '&')
+            .replace(/\\\//g, '/');
+          streams.push({
+            label: 'OK.ru HLS Akisi',
+            url: `${cleanHls}|Referer=https://ok.ru/`,
+            kind: 'hls',
+          });
+        }
+        streams.push({
+          label: 'OK.ru Embed Oynatici',
+          url: embedUrl,
+          kind: 'embed',
+        });
+        return res.status(200).json({
+          ok: true,
+          provider: 'okru',
+          title: decodeHtmlEntitiesBasic(ogTitleM?.[1] || ''),
+          poster: decodeHtmlEntitiesBasic(ogImgM?.[1] || ''),
+          embedUrl,
+          streams,
+        });
+      }
+    }
+
+    return res.status(200).json({
+      ok: true,
+      provider: 'generic',
+      title: '',
+      poster: '',
+      embedUrl: rawTarget,
+      streams: [{ label: 'Web Kaynagi', url: rawTarget, kind: 'embed' }],
+    });
+  }
+
+  if (action === 'resolve_vod_subtitles') {
+    const rawTitle = String(
+      (Array.isArray(req.query?.title) ? req.query.title[0] : req.query?.title) || '',
+    ).trim();
+    const rawYear = String(
+      (Array.isArray(req.query?.year) ? req.query.year[0] : req.query?.year) || '',
+    ).trim();
+    const rawTmdbId = String(
+      (Array.isArray(req.query?.tmdbId) ? req.query.tmdbId[0] : req.query?.tmdbId) || '',
+    ).trim();
+    const rawImdbId = String(
+      (Array.isArray(req.query?.imdbId) ? req.query.imdbId[0] : req.query?.imdbId) || '',
+    )
+      .trim()
+      .toLowerCase();
+    const reqType = String(
+      (Array.isArray(req.query?.type) ? req.query.type[0] : req.query?.type) || '',
+    ).trim();
+    const seasonNum = Number.parseInt(
+      String((Array.isArray(req.query?.season) ? req.query.season[0] : req.query?.season) || '0'),
+      10,
+    );
+    const episodeNum = Number.parseInt(
+      String((Array.isArray(req.query?.episode) ? req.query.episode[0] : req.query?.episode) || '0'),
+      10,
+    );
+
+    const seMatch =
+      rawTitle.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i) ||
+      rawTitle.match(/\b(\d{1,2})x(\d{1,3})\b/i);
+    const season = seasonNum > 0 ? seasonNum : seMatch ? Number.parseInt(seMatch[1], 10) : 0;
+    const episode = episodeNum > 0 ? episodeNum : seMatch ? Number.parseInt(seMatch[2], 10) : 0;
+    const mType = reqType === 'series' || (season > 0 && episode > 0) ? 'series' : 'movie';
+
+    const strippedSeriesTitle = rawTitle
+      .replace(/\bS\d{1,2}\s*E\d{1,3}\b.*$/i, ' ')
+      .replace(/\b\d{1,2}\.\s*Sezon\b.*$/i, ' ')
+      .replace(/\s*\([^()]{2,32}\)$/, (m) => (/\(\d{4}\)/.test(m) ? m : ' '))
+      .trim();
+
+    const parsed = cleanVodRawTitleForLookup(strippedSeriesTitle || rawTitle);
+    const year = (rawYear || parsed.extractedYear || '').slice(0, 4);
+    let resolvedTmdbId =
+      /^\d+$/.test(rawTmdbId) && rawTmdbId !== '0'
+        ? rawTmdbId
+        : parsed.explicitTmdbSlugId || '';
+    let resolvedImdbId = /^tt\d+$/i.test(rawImdbId) ? rawImdbId : '';
+
+    const cacheKey = `${mType}|${resolvedImdbId}|${resolvedTmdbId}|${normalizeTitleKey(
+      parsed.cleanTitle || strippedSeriesTitle,
+    )}|${year}|${season}|${episode}`;
+    const cached = vodSubtitlesResolveCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.setHeader('Cache-Control', 'public, max-age=1800');
+      return res.status(200).json(cached.payload);
+    }
+
+    const tmdbEndpointKind = mType === 'series' ? 'tv' : 'movie';
+
+    if (!resolvedImdbId && resolvedTmdbId && effectiveTmdbKey) {
+      const extData = await fetchJsonWithTimeout(
+        `https://api.themoviedb.org/3/${tmdbEndpointKind}/${encodeURIComponent(
+          resolvedTmdbId,
+        )}/external_ids?api_key=${encodeURIComponent(effectiveTmdbKey)}`,
+        3200,
+      );
+      if (typeof extData?.imdb_id === 'string' && /^tt\d+$/i.test(extData.imdb_id.trim())) {
+        resolvedImdbId = extData.imdb_id.trim().toLowerCase();
+      }
+    }
+
+    const queryCandidates = Array.from(
+      new Set(
+        [parsed.cleanTitle, ...(parsed.altQueries || [])]
+          .map((q) => (q || '').trim())
+          .filter((q) => q.length >= 2),
+      ),
+    ).slice(0, 3);
+
+    if (!resolvedImdbId && effectiveTmdbKey && queryCandidates.length > 0) {
+      for (const q of queryCandidates) {
+        const yearParam =
+          year && mType === 'movie'
+            ? `&year=${encodeURIComponent(year)}`
+            : year && mType === 'series'
+            ? `&first_air_date_year=${encodeURIComponent(year)}`
+            : '';
+        let sData = await fetchJsonWithTimeout(
+          `https://api.themoviedb.org/3/search/${tmdbEndpointKind}?api_key=${encodeURIComponent(
+            effectiveTmdbKey,
+          )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}${yearParam}`,
+          3200,
+        );
+        let results = Array.isArray(sData?.results) ? sData.results : [];
+        if (results.length === 0 && yearParam) {
+          sData = await fetchJsonWithTimeout(
+            `https://api.themoviedb.org/3/search/${tmdbEndpointKind}?api_key=${encodeURIComponent(
+              effectiveTmdbKey,
+            )}&language=tr-TR&include_adult=true&query=${encodeURIComponent(q)}`,
+            3200,
+          );
+          results = Array.isArray(sData?.results) ? sData.results : [];
+        }
+        if (results[0]?.id) {
+          resolvedTmdbId = String(results[0].id);
+          const extData = await fetchJsonWithTimeout(
+            `https://api.themoviedb.org/3/${tmdbEndpointKind}/${encodeURIComponent(
+              resolvedTmdbId,
+            )}/external_ids?api_key=${encodeURIComponent(effectiveTmdbKey)}`,
+            3000,
+          );
+          if (typeof extData?.imdb_id === 'string' && /^tt\d+$/i.test(extData.imdb_id.trim())) {
+            resolvedImdbId = extData.imdb_id.trim().toLowerCase();
+            break;
+          }
+        }
+      }
+    }
+
+    if (!resolvedImdbId && queryCandidates.length > 0) {
+      for (const q of queryCandidates.slice(0, 2)) {
+        const cmData = await fetchJsonWithTimeout(
+          `https://v3-cinemeta.strem.io/catalog/${mType}/top/search=${encodeURIComponent(q)}.json`,
+          3500,
+        );
+        const metas = Array.isArray(cmData?.metas) ? cmData.metas : [];
+        const matchedMeta =
+          (year
+            ? metas.find(
+                (m) =>
+                  String(m?.releaseInfo || m?.year || '').startsWith(year) &&
+                  /^tt\d+$/i.test(String(m?.id || '')),
+              )
+            : null) || metas.find((m) => /^tt\d+$/i.test(String(m?.id || '')));
+        if (matchedMeta?.id) {
+          resolvedImdbId = String(matchedMeta.id).trim().toLowerCase();
+          break;
+        }
+      }
+    }
+
+    const subtitles = [];
+    if (resolvedImdbId) {
+      const subTargetId =
+        mType === 'series' && season > 0 && episode > 0
+          ? `${resolvedImdbId}:${season}:${episode}`
+          : resolvedImdbId;
+      const osData = await fetchJsonWithTimeout(
+        `https://opensubtitles-v3.strem.io/subtitles/${mType}/${encodeURIComponent(subTargetId)}.json`,
+        5500,
+      );
+      const rawSubs = Array.isArray(osData?.subtitles) ? osData.subtitles : [];
+      const trSubs = [];
+      const enSubs = [];
+
+      for (const s of rawSubs) {
+        const url = typeof s?.url === 'string' ? s.url.trim() : '';
+        if (!/^https?:\/\//i.test(url)) continue;
+        const lang = String(s?.lang || '').toLowerCase();
+        if (lang === 'tur' || lang === 'tr' || lang.includes('turk')) {
+          if (trSubs.length < 6) {
+            trSubs.push({
+              label: `🇹🇷 Turkce #${trSubs.length + 1} (OpenSubtitles)`,
+              lang: 'tr',
+              url,
+            });
+          }
+        } else if (lang === 'eng' || lang === 'en') {
+          if (enSubs.length < 3) {
+            enSubs.push({
+              label: `🇬🇧 English #${enSubs.length + 1} (OpenSubtitles)`,
+              lang: 'en',
+              url,
+            });
+          }
+        }
+      }
+      subtitles.push(...trSubs, ...enSubs);
+    }
+
+    const payload = {
+      ok: true,
+      imdbId: resolvedImdbId,
+      tmdbId: resolvedTmdbId,
+      mediaType: mType,
+      season: season > 0 ? season : undefined,
+      episode: episode > 0 ? episode : undefined,
+      subtitles,
+    };
+
+    if (vodSubtitlesResolveCache.size > 4000) {
+      const oldestKey = vodSubtitlesResolveCache.keys().next().value;
+      if (oldestKey) vodSubtitlesResolveCache.delete(oldestKey);
+    }
+    vodSubtitlesResolveCache.set(cacheKey, {
+      payload,
+      expiresAt: Date.now() + (subtitles.length > 0 ? 6 * 3600 * 1000 : 15 * 60 * 1000),
+    });
+
+    res.setHeader('Cache-Control', 'public, max-age=1800');
+    return res.status(200).json(payload);
+  }
+
   if (action === 'vod_aliases') {
     const rawTitle = String(
       (Array.isArray(req.query?.title) ? req.query.title[0] : req.query?.title) || '',
@@ -2812,14 +3501,27 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true, results: [] });
   }
 
-  const [tmdbSettled, cmSettled, imdbSettled, itunesSettled] = await Promise.allSettled([
+  const parsedSearchParts = extractCatalogSearchParts(query);
+  const primaryNonCodeQuery =
+    parsedSearchParts.queries.find((q) => q.toUpperCase() !== parsedSearchParts.javCode) || query;
+
+  const [tmdbSettled, javSettled, cmSettled, imdbSettled, itunesSettled] = await Promise.allSettled([
     effectiveTmdbKey ? searchTmdbTr(query, typeFilter, effectiveTmdbKey) : Promise.resolve([]),
-    searchCinemetaCatalog(query, typeFilter),
-    searchImdbSuggestions(query, typeFilter),
-    typeFilter !== 'series' ? searchItunesTrMovies(query) : Promise.resolve([]),
+    parsedSearchParts.javCode && typeFilter !== 'series'
+      ? searchJavPublicCatalogFallback(
+          parsedSearchParts.javCode,
+          primaryNonCodeQuery !== query ? primaryNonCodeQuery : '',
+        )
+      : Promise.resolve([]),
+    searchCinemetaCatalog(primaryNonCodeQuery, typeFilter),
+    searchImdbSuggestions(primaryNonCodeQuery, typeFilter),
+    typeFilter !== 'series' && !parsedSearchParts.hasCjk
+      ? searchItunesTrMovies(primaryNonCodeQuery)
+      : Promise.resolve([]),
   ]);
 
   const tmdbList = tmdbSettled.status === 'fulfilled' ? tmdbSettled.value : [];
+  const javList = javSettled.status === 'fulfilled' ? javSettled.value : [];
   const cmList = cmSettled.status === 'fulfilled' ? cmSettled.value : [];
   const imdbList = imdbSettled.status === 'fulfilled' ? imdbSettled.value : [];
   const itunesList = itunesSettled.status === 'fulfilled' ? itunesSettled.value : [];
@@ -2877,6 +3579,7 @@ export default async function handler(req, res) {
   };
 
   for (const item of tmdbList) pushUnique(item);
+  for (const item of javList) pushUnique(item);
   for (const item of cmList) pushUnique(item);
   for (const item of imdbList) pushUnique(item);
 

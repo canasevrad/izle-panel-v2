@@ -1561,7 +1561,56 @@ export function decodeSubtitleBytesWithTurkishFallback(buffer: ArrayBuffer): str
   return utf8Text;
 }
 
-export function convertSrtOrVttTextToVttBlobUrl(rawText: string): string {
+const VOD_SUBTITLE_DEFAULT_MODE_KEY = 'stream-hub-vod-sub-default-v1';
+
+export type VodSubtitleDefaultMode = 'manual' | 'smart_tr' | 'always_tr';
+
+export function getVodSubtitleDefaultMode(): VodSubtitleDefaultMode {
+  if (typeof window === 'undefined') return 'manual';
+  try {
+    const raw = localStorage.getItem(VOD_SUBTITLE_DEFAULT_MODE_KEY);
+    if (raw === 'smart_tr' || raw === 'always_tr' || raw === 'manual') {
+      return raw;
+    }
+    return 'manual';
+  } catch {
+    return 'manual';
+  }
+}
+
+export function setVodSubtitleDefaultMode(mode: VodSubtitleDefaultMode): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(VOD_SUBTITLE_DEFAULT_MODE_KEY, mode);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+function parseVttTimestampMs(hmsPart: string, msPart: string): number {
+  const cols = hmsPart.split(':').map((n) => Number.parseInt(n, 10) || 0);
+  const hh = cols.length === 3 ? cols[0] : 0;
+  const mm = cols.length === 3 ? cols[1] : cols[0] || 0;
+  const ss = cols.length === 3 ? cols[2] : cols[1] || 0;
+  const ms = Number.parseInt(msPart.padEnd(3, '0').slice(0, 3), 10) || 0;
+  return (hh * 3600 + mm * 60 + ss) * 1000 + ms;
+}
+
+function formatVttTimestampMs(totalMs: number): string {
+  const clamped = Math.max(0, Math.round(totalMs));
+  const hh = Math.floor(clamped / 3_600_000);
+  const rem1 = clamped % 3_600_000;
+  const mm = Math.floor(rem1 / 60_000);
+  const rem2 = rem1 % 60_000;
+  const ss = Math.floor(rem2 / 1000);
+  const ms = rem2 % 1000;
+  return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}:${String(ss).padStart(
+    2,
+    '0',
+  )}.${String(ms).padStart(3, '0')}`;
+}
+
+export function convertSrtOrVttTextToVttBlobUrl(rawText: string, offsetSec = 0): string {
   const cleaned = rawText
     .replace(/^\uFEFF/, '')
     .replace(/\r\n/g, '\n')
@@ -1569,22 +1618,23 @@ export function convertSrtOrVttTextToVttBlobUrl(rawText: string): string {
     .trim();
   if (!cleaned) return '';
 
-  let vttContent: string;
-  if (/^WEBVTT\b/i.test(cleaned)) {
-    vttContent = cleaned;
-  } else {
-    const convertedTimestamps = cleaned.replace(
-      /(\d{1,2}:\d{2}:\d{2}),(\d{3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}),(\d{3})/g,
-      '$1.$2 --> $3.$4',
-    );
-    vttContent = `WEBVTT\n\n${convertedTimestamps}\n`;
-  }
+  const offsetMs = Math.round((Number.isFinite(offsetSec) ? offsetSec : 0) * 1000);
+  const normalizedBody = cleaned.replace(/^WEBVTT[^\n]*\n?/i, '').trim();
+  const convertedTimestamps = normalizedBody.replace(
+    /(\d{1,2}:\d{2}(?::\d{2})?)[,.](\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?)[,.](\d{3})/g,
+    (_full, startHms: string, startMs: string, endHms: string, endMs: string) => {
+      const sMs = parseVttTimestampMs(startHms, startMs) + offsetMs;
+      const eMs = Math.max(sMs + 120, parseVttTimestampMs(endHms, endMs) + offsetMs);
+      return `${formatVttTimestampMs(sMs)} --> ${formatVttTimestampMs(eMs)}`;
+    },
+  );
 
+  const vttContent = `WEBVTT\n\n${convertedTimestamps}\n`;
   const blob = new Blob([vttContent], { type: 'text/vtt;charset=utf-8' });
   return URL.createObjectURL(blob);
 }
 
-export async function loadRemoteSubtitleAsVttBlobUrl(rawUrl: string): Promise<string> {
+export async function loadRemoteSubtitleDecodedText(rawUrl: string): Promise<string> {
   const cleanUrl = normalizeUrl(rawUrl);
   if (!isValidUrl(cleanUrl)) {
     throw new Error('Gecersiz altyazi URL adresi.');
@@ -1613,8 +1663,19 @@ export async function loadRemoteSubtitleAsVttBlobUrl(rawUrl: string): Promise<st
     buf = await tryFetchBuffer(`/api/cinema?action=subtitle&url=${encodeURIComponent(cleanUrl)}`);
   }
 
-  const decoded = decodeSubtitleBytesWithTurkishFallback(buf);
-  const blobUrl = convertSrtOrVttTextToVttBlobUrl(decoded);
+  const decoded = decodeSubtitleBytesWithTurkishFallback(buf).trim();
+  if (!decoded) {
+    throw new Error('Altyazi icerigi bos.');
+  }
+  return decoded;
+}
+
+export async function loadRemoteSubtitleAsVttBlobUrl(
+  rawUrl: string,
+  offsetSec = 0,
+): Promise<string> {
+  const decoded = await loadRemoteSubtitleDecodedText(rawUrl);
+  const blobUrl = convertSrtOrVttTextToVttBlobUrl(decoded, offsetSec);
   if (!blobUrl) {
     throw new Error('Altyazi icerigi bos.');
   }
@@ -1757,8 +1818,33 @@ export type CapturedBrowserMediaItem = {
   referer: string;
   pageUrl: string;
   tabTitle: string;
+  poster?: string;
+  embedBackupUrl?: string;
+  qualityLabel?: string;
   capturedAt: number;
 };
+
+export function isResolvableSocialVideoPageUrl(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim().split('|')[0].trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  try {
+    const u = new URL(trimmed);
+    const h = u.hostname.toLowerCase().replace(/^www\./, '');
+    if (
+      (h === 'vkvideo.ru' || h === 'm.vkvideo.ru' || h === 'vk.com' || h === 'm.vk.com') &&
+      (/(?:video|clip)-?\d+_\d+/i.test(`${u.pathname} ${u.search}`) ||
+        u.pathname === '/video_ext.php')
+    ) {
+      return true;
+    }
+    if ((h === 'ok.ru' || h === 'm.ok.ru') && /\/(?:video|videoembed)\/\d+/i.test(u.pathname)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export function normalizeCinemaStreamInputWithWorker(
   rawInput: string,
@@ -1767,7 +1853,6 @@ export function normalizeCinemaStreamInputWithWorker(
   let text = rawInput.trim();
   if (!text) return { url: '', usedWorkerProxy: false };
 
-  // Kullanici film sitesinden <iframe src="https://..."></iframe> kodu kopyalayip yapistirdiysa src'yi cikar
   if (text.toLowerCase().includes('<iframe')) {
     const srcMatch = text.match(/\bsrc=["']([^"']+)["']/i);
     if (srcMatch?.[1]) {
@@ -1779,7 +1864,6 @@ export function normalizeCinemaStreamInputWithWorker(
     text = `https:${text}`;
   }
 
-  // Chrome Koprusunden gelen "https://.../master.m3u8|Referer=https://..." formatini ayristir
   let inlineReferer = explicitReferer.trim();
   const pipeIdx = text.indexOf('|');
   if (pipeIdx > 0) {
@@ -1796,7 +1880,6 @@ export function normalizeCinemaStreamInputWithWorker(
     return { url: normalizedStreamUrl, usedWorkerProxy: false };
   }
 
-  // Zaten Cloudflare Worker proxy linkiyse dokunma
   if (
     normalizedStreamUrl.includes('/proxy.m3u8?') ||
     normalizedStreamUrl.includes('/direct.mp4?')
@@ -1804,26 +1887,38 @@ export function normalizeCinemaStreamInputWithWorker(
     return { url: normalizedStreamUrl, usedWorkerProxy: true };
   }
 
-  const workerOrigin = getHuhuWorkerBaseUrl();
-  if (inlineReferer && workerOrigin) {
-    const cleanRef = normalizeUrl(inlineReferer);
+  const isIpBoundOrVkStream =
+    /[?&](asn|ip|srcip|client_ip|uip)=[^&]+/i.test(normalizedStreamUrl) ||
+    /(?:mycdn\.me|okcdn\.ru|vkuser\.net|vkuservideo\.net|vkvideo\.ru|vk\.com)/i.test(
+      normalizedStreamUrl,
+    );
+
+  if (inlineReferer) {
+    const cleanRef = normalizeUrl(inlineReferer).split('|')[0];
     if (isValidUrl(cleanRef)) {
-      if (isHlsUrl(normalizedStreamUrl) || normalizedStreamUrl.includes('master.txt')) {
-        return {
-          url: `${workerOrigin}/proxy.m3u8?url=${encodeURIComponent(
-            normalizedStreamUrl,
-          )}&ref=${encodeURIComponent(cleanRef)}`,
-          usedWorkerProxy: true,
-        };
+      const workerOrigin = getHuhuWorkerBaseUrl();
+      if (workerOrigin && !isIpBoundOrVkStream) {
+        if (isHlsUrl(normalizedStreamUrl) || normalizedStreamUrl.includes('master.txt')) {
+          return {
+            url: `${workerOrigin}/proxy.m3u8?url=${encodeURIComponent(
+              normalizedStreamUrl,
+            )}&ref=${encodeURIComponent(cleanRef)}`,
+            usedWorkerProxy: true,
+          };
+        }
+        if (isStaticDirectMediaUrl(normalizedStreamUrl)) {
+          return {
+            url: `${workerOrigin}/direct.mp4?url=${encodeURIComponent(
+              normalizedStreamUrl,
+            )}&ref=${encodeURIComponent(cleanRef)}`,
+            usedWorkerProxy: true,
+          };
+        }
       }
-      if (isStaticDirectMediaUrl(normalizedStreamUrl)) {
-        return {
-          url: `${workerOrigin}/direct.mp4?url=${encodeURIComponent(
-            normalizedStreamUrl,
-          )}&ref=${encodeURIComponent(cleanRef)}`,
-          usedWorkerProxy: true,
-        };
-      }
+      return {
+        url: `${normalizedStreamUrl}|Referer=${cleanRef}`,
+        usedWorkerProxy: false,
+      };
     }
   }
 
@@ -1863,7 +1958,7 @@ export function fetchCapturedMediaFromChromeBridge(): Promise<CapturedBrowserMed
       settled = true;
       window.removeEventListener('message', handleMsg);
       resolve([]);
-    }, 1500);
+    }, 4500);
   });
 }
 
@@ -1945,4 +2040,188 @@ export async function fetchOpenSubtitlesForImdb(params: {
   } catch {
     return [];
   }
+}
+
+export type ResolvedWebVideoResult = {
+  ok: boolean;
+  title: string;
+  poster: string;
+  embedUrl: string;
+  streams: Array<{ label: string; url: string; kind: 'hls' | 'mp4' | 'embed' }>;
+  error?: string;
+};
+
+function resolveWebVideoViaExtensionBridge(rawUrl: string): Promise<ResolvedWebVideoResult | null> {
+  return new Promise((resolve) => {
+    if (typeof window === 'undefined' || !isChromeHuhuBridgeAvailable()) {
+      resolve(null);
+      return;
+    }
+    const reqId = `webvid-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let settled = false;
+
+    const handleMsg = (event: MessageEvent) => {
+      if (settled || event.source !== window) return;
+      const data = event.data as {
+        type?: string;
+        reqId?: string;
+        ok?: boolean;
+        title?: string;
+        poster?: string;
+        embedUrl?: string;
+        streams?: Array<{ label: string; url: string; kind: 'hls' | 'mp4' | 'embed' }>;
+      } | null;
+      if (!data || data.type !== 'IZLE_RESOLVE_WEB_VIDEO_RES' || data.reqId !== reqId) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      if (data.ok && Array.isArray(data.streams) && data.streams.length > 0) {
+        resolve({
+          ok: true,
+          title: String(data.title || '').trim(),
+          poster: String(data.poster || '').trim(),
+          embedUrl: String(data.embedUrl || '').trim(),
+          streams: data.streams,
+        });
+      } else {
+        resolve(null);
+      }
+    };
+
+    window.addEventListener('message', handleMsg);
+    window.postMessage({ type: 'IZLE_RESOLVE_WEB_VIDEO_REQ', reqId, url: rawUrl.trim() }, '*');
+    window.setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      window.removeEventListener('message', handleMsg);
+      resolve(null);
+    }, 5500);
+  });
+}
+
+export async function resolveWebVideoWatchUrl(rawUrl: string): Promise<ResolvedWebVideoResult> {
+  const trimmed = rawUrl.trim().split('|')[0].trim();
+  if (!trimmed) {
+    return { ok: false, title: '', poster: '', embedUrl: '', streams: [], error: 'Bos URL.' };
+  }
+
+  const viaExt = await resolveWebVideoViaExtensionBridge(trimmed);
+  if (viaExt && viaExt.streams.length > 0) {
+    return viaExt;
+  }
+
+  try {
+    const res = await fetch(
+      `/api/cinema?action=resolve_web_video&url=${encodeURIComponent(trimmed)}`,
+      { method: 'GET', cache: 'no-store' },
+    );
+    if (res.ok) {
+      const data = (await res.json()) as ResolvedWebVideoResult;
+      if (data?.ok && Array.isArray(data.streams) && data.streams.length > 0) {
+        return data;
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+
+  const normalizedEmbed = normalizeUrl(trimmed);
+  return {
+    ok: true,
+    title: '',
+    poster: '',
+    embedUrl: normalizedEmbed,
+    streams: [{ label: 'Embed Oynatici', url: normalizedEmbed, kind: 'embed' }],
+  };
+}
+
+const vodResolvedSubsRamCache = new Map<
+  string,
+  { imdbId: string; subtitles: CinemaSubtitleTrack[] }
+>();
+
+export async function resolveAutoSubtitlesForVodSource(params: {
+  title: string;
+  imdbId?: string;
+  tmdbId?: string;
+  year?: string;
+  mediaType?: CinemaMediaType;
+  season?: number;
+  episode?: number;
+}): Promise<{ imdbId: string; subtitles: CinemaSubtitleTrack[] }> {
+  const rawTitle = (params.title || '').trim();
+  const directImdb = (params.imdbId || '').trim().toLowerCase();
+  const directTmdb = (params.tmdbId || '').trim();
+  const seTag =
+    params.season && params.episode
+      ? { season: params.season, episode: params.episode }
+      : parseSeasonEpisodeTag(rawTitle);
+  const effectiveType: CinemaMediaType =
+    params.mediaType === 'series' || Boolean(seTag) ? 'series' : 'movie';
+
+  if (/^tt\d+$/i.test(directImdb)) {
+    const subs = await fetchOpenSubtitlesForImdb({
+      imdbId: directImdb,
+      mediaType: effectiveType,
+      season: seTag?.season,
+      episode: seTag?.episode,
+    });
+    return { imdbId: directImdb, subtitles: subs };
+  }
+
+  if (!rawTitle && !directTmdb) {
+    return { imdbId: '', subtitles: [] };
+  }
+
+  const cacheKey = `${effectiveType}|${directTmdb}|${rawTitle.toLowerCase()}|${params.year || ''}|${
+    seTag?.season || 0
+  }:${seTag?.episode || 0}`;
+  const cached = vodResolvedSubsRamCache.get(cacheKey);
+  if (cached) return cached;
+
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 8500);
+  try {
+    const qs = new URLSearchParams({
+      action: 'resolve_vod_subtitles',
+      type: effectiveType,
+      title: rawTitle,
+    });
+    if (directTmdb) qs.set('tmdbId', directTmdb);
+    if (params.year) qs.set('year', params.year.slice(0, 4));
+    if (seTag?.season) qs.set('season', String(seTag.season));
+    if (seTag?.episode) qs.set('episode', String(seTag.episode));
+    const savedTmdb = getSavedTmdbApiKey();
+    if (savedTmdb) qs.set('tmdbKey', savedTmdb);
+
+    const res = await fetch(`/api/cinema?${qs.toString()}`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (res.ok && (res.headers.get('content-type') || '').includes('application/json')) {
+      const data = (await res.json()) as {
+        ok?: boolean;
+        imdbId?: string;
+        subtitles?: CinemaSubtitleTrack[];
+      };
+      if (data?.ok && Array.isArray(data.subtitles)) {
+        const out = {
+          imdbId: typeof data.imdbId === 'string' ? data.imdbId : '',
+          subtitles: data.subtitles,
+        };
+        if (vodResolvedSubsRamCache.size > 600) {
+          const oldest = vodResolvedSubsRamCache.keys().next().value;
+          if (oldest) vodResolvedSubsRamCache.delete(oldest);
+        }
+        vodResolvedSubsRamCache.set(cacheKey, out);
+        return out;
+      }
+    }
+  } catch {
+    // Fallback below
+  } finally {
+    window.clearTimeout(timer);
+  }
+
+  return { imdbId: '', subtitles: [] };
 }

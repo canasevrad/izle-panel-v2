@@ -23,11 +23,14 @@ import type {
 import {
   convertSrtOrVttTextToVttBlobUrl,
   decodeSubtitleBytesWithTurkishFallback,
-  fetchOpenSubtitlesForImdb,
   formatDurationClock,
+  getVodSubtitleDefaultMode,
   isCinemaVirtualSourceId,
-  loadRemoteSubtitleAsVttBlobUrl,
+  loadRemoteSubtitleDecodedText,
   parseSeasonEpisodeTag,
+  resolveAutoSubtitlesForVodSource,
+  setVodSubtitleDefaultMode,
+  type VodSubtitleDefaultMode,
 } from '../utils/cinemaHelpers';
 import {
   detectClientOsPlatform,
@@ -54,7 +57,7 @@ import {
 } from '../utils/localStreamEngine';
 import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
-import { isIptvVirtualSourceId } from '../utils/iptvHelpers';
+import { isIptvVirtualSourceId, isTurkishDubbedVariantLabel } from '../utils/iptvHelpers';
 import {
   exitVideoPipIfActive,
   isPipSupported,
@@ -78,6 +81,7 @@ import {
   VOD_SEEK_PRESET_SECONDS,
   type PlayerModeOverride,
   type StreamInfoOsdMode,
+  normalizeSocialVideoWatchToEmbedUrl,
 } from '../utils/streamHelpers';
 import {
   attachStreamToVideo,
@@ -328,11 +332,18 @@ export function PlayerSection({
   const [activeSubtitleKey, setActiveSubtitleKey] = useState<string>('off');
   const [activeSubtitleLabel, setActiveSubtitleLabel] = useState<string>('Turkce');
   const [subtitleBlobUrl, setSubtitleBlobUrl] = useState<string>('');
+  const [subtitleRawText, setSubtitleRawText] = useState<string>('');
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState<number>(0);
+  const [isResolvingAutoSubs, setIsResolvingAutoSubs] = useState<boolean>(false);
+  const [vodSubDefaultMode, setVodSubDefaultModeState] = useState<VodSubtitleDefaultMode>(() =>
+    getVodSubtitleDefaultMode(),
+  );
   const [customSubUrlInput, setCustomSubUrlInput] = useState<string>('');
   const [isLoadingSubtitle, setIsLoadingSubtitle] = useState(false);
   const [subtitleFeedback, setSubtitleFeedback] = useState<string>('');
   const subtitleMenuRef = useRef<HTMLDivElement | null>(null);
   const subtitleBlobUrlRef = useRef<string>('');
+  const userManuallyTouchedSubForSourceRef = useRef<string>('');
   const appliedResumeKeyRef = useRef<string>('');
   const lastProgressSavedAtRef = useRef<number>(0);
   const lastValidVodPosRef = useRef<{ pos: number; dur: number }>({ pos: 0, dur: 0 });
@@ -923,11 +934,20 @@ export function PlayerSection({
   ]);
 
   const activateRemoteSubtitleTrack = useCallback(
-    async (subUrl: string, label: string, key: string) => {
+    async (subUrl: string, label: string, key: string, isManualUserAction = false) => {
+      if (isManualUserAction && activeSource?.id) {
+        userManuallyTouchedSubForSourceRef.current = activeSource.id;
+      }
       setSubtitleFeedback('');
       setIsLoadingSubtitle(true);
       try {
-        const blobUrl = await loadRemoteSubtitleAsVttBlobUrl(subUrl);
+        const decodedText = await loadRemoteSubtitleDecodedText(subUrl);
+        const blobUrl = convertSrtOrVttTextToVttBlobUrl(decodedText, 0);
+        if (!blobUrl) {
+          throw new Error('Altyazi icerigi bos.');
+        }
+        setSubtitleRawText(decodedText);
+        setSubtitleOffsetSec(0);
         replaceSubtitleBlob(blobUrl);
         setActiveSubtitleLabel(label || 'Turkce');
         setActiveSubtitleKey(key);
@@ -940,29 +960,106 @@ export function PlayerSection({
         setIsLoadingSubtitle(false);
       }
     },
-    [replaceSubtitleBlob],
+    [activeSource?.id, replaceSubtitleBlob],
   );
 
-  const disableSubtitles = useCallback(() => {
-    replaceSubtitleBlob('');
-    setActiveSubtitleKey('off');
-    setSubtitleFeedback('Altyazi kapatildi.');
-  }, [replaceSubtitleBlob]);
+  const disableSubtitles = useCallback(
+    (isManualUserAction = true) => {
+      if (isManualUserAction && activeSource?.id) {
+        userManuallyTouchedSubForSourceRef.current = activeSource.id;
+      }
+      setSubtitleRawText('');
+      setSubtitleOffsetSec(0);
+      replaceSubtitleBlob('');
+      setActiveSubtitleKey('off');
+      if (isManualUserAction) {
+        setSubtitleFeedback('Altyazi kapatildi.');
+      }
+    },
+    [activeSource?.id, replaceSubtitleBlob],
+  );
+
+  const handleAdjustSubtitleOffset = useCallback(
+    (deltaSec: number, resetToZero = false) => {
+      if (!subtitleRawText) return;
+      const nextOffset = resetToZero
+        ? 0
+        : Math.max(-30, Math.min(30, Math.round((subtitleOffsetSec + deltaSec) * 10) / 10));
+      const nextBlob = convertSrtOrVttTextToVttBlobUrl(subtitleRawText, nextOffset);
+      if (!nextBlob) return;
+      setSubtitleOffsetSec(nextOffset);
+      replaceSubtitleBlob(nextBlob);
+      const sign = nextOffset > 0 ? '+' : '';
+      setSubtitleFeedback(
+        nextOffset === 0
+          ? '⏱️ Altyazi senkronu sifirlandi (0.0 sn).'
+          : `⏱️ Altyazi senkronu: ${sign}${nextOffset.toFixed(1)} sn`,
+      );
+    },
+    [replaceSubtitleBlob, subtitleOffsetSec, subtitleRawText],
+  );
+
+  const handleChangeVodSubDefaultMode = useCallback(
+    (nextMode: VodSubtitleDefaultMode) => {
+      setVodSubtitleDefaultMode(nextMode);
+      setVodSubDefaultModeState(nextMode);
+      if (nextMode === 'manual') {
+        setSubtitleFeedback('Varsayilan: Altyazilar menude hazir bekler, sen secince acilir.');
+        return;
+      }
+      const activeVarLabel =
+        activeSource?.cinemaMeta?.variantLabels?.[activeVariantIndex] || activeSource?.name || '';
+      const isDubbedNow = isTurkishDubbedVariantLabel(activeVarLabel);
+      if (nextMode === 'smart_tr' && isDubbedNow) {
+        setSubtitleFeedback('Varsayilan: Akilli TR (Dublajli kopyada kapali, orijinalde otomatik TR).');
+        return;
+      }
+      if (activeSubtitleKey === 'off') {
+        const savedSubs = activeSource?.cinemaMeta?.subtitles ?? [];
+        const combined = [...savedSubs, ...autoOpenSubtitles];
+        const firstTrIdx = combined.findIndex((s) => s.lang.toLowerCase().startsWith('tr'));
+        if (firstTrIdx >= 0) {
+          const target = combined[firstTrIdx];
+          void activateRemoteSubtitleTrack(target.url, target.label, `saved-${firstTrIdx}`, false);
+          return;
+        }
+      }
+      setSubtitleFeedback(
+        nextMode === 'always_tr'
+          ? 'Varsayilan: Her VOD acilisinda ilk Turkce altyazi otomatik acilir.'
+          : 'Varsayilan: Akilli TR (Dublajsiz VOD acilisinda Turkce altyazi otomatik acilir).',
+      );
+    },
+    [
+      activateRemoteSubtitleTrack,
+      activeSource?.cinemaMeta?.subtitles,
+      activeSource?.cinemaMeta?.variantLabels,
+      activeSource?.name,
+      activeSubtitleKey,
+      activeVariantIndex,
+      autoOpenSubtitles,
+    ],
+  );
 
   const handleLocalSubtitleFileChange = useCallback(
     async (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       if (!file) return;
+      if (activeSource?.id) {
+        userManuallyTouchedSubForSourceRef.current = activeSource.id;
+      }
       setSubtitleFeedback('');
       try {
         const buf = await file.arrayBuffer();
         const decoded = decodeSubtitleBytesWithTurkishFallback(buf);
-        const blobUrl = convertSrtOrVttTextToVttBlobUrl(decoded);
+        const blobUrl = convertSrtOrVttTextToVttBlobUrl(decoded, 0);
         if (!blobUrl) {
           setSubtitleFeedback('Secilen altyazi dosyasi bos veya gecersiz.');
           return;
         }
         const cleanName = file.name.replace(/\.(srt|vtt|txt)$/i, '').slice(0, 28) || 'Yerel Altyazi';
+        setSubtitleRawText(decoded);
+        setSubtitleOffsetSec(0);
         replaceSubtitleBlob(blobUrl);
         setActiveSubtitleLabel(cleanName);
         setActiveSubtitleKey('local-file');
@@ -971,22 +1068,30 @@ export function PlayerSection({
         setSubtitleFeedback('Altyazi dosyasi okunamadi.');
       }
     },
-    [replaceSubtitleBlob],
+    [activeSource?.id, replaceSubtitleBlob],
   );
 
   useEffect(() => {
+    userManuallyTouchedSubForSourceRef.current = '';
+    setSubtitleRawText('');
+    setSubtitleOffsetSec(0);
     replaceSubtitleBlob('');
     setActiveSubtitleKey('off');
     setSubtitleFeedback('');
     setAutoOpenSubtitles([]);
+    setIsResolvingAutoSubs(false);
 
-    const firstSavedSub = activeSource?.cinemaMeta?.subtitles?.[0];
-    if (firstSavedSub && activeSource?.enabled && effectivePlaybackMode === 'video') {
-      void activateRemoteSubtitleTrack(firstSavedSub.url, firstSavedSub.label, 'saved-0');
+    if (!activeSource?.enabled || effectivePlaybackMode !== 'video') {
+      return;
     }
 
-    const imdbId = activeSource?.cinemaMeta?.imdbId?.trim() || '';
-    if (!imdbId || !activeSource?.enabled || effectivePlaybackMode !== 'video') {
+    const isVodCapableSource =
+      activeSource.category === 'cinema_vod' ||
+      activeSource.category === 'film' ||
+      Boolean(activeSource.cinemaMeta?.imdbId) ||
+      Boolean(activeSource.cinemaMeta?.tmdbId);
+
+    if (!isVodCapableSource) {
       return;
     }
 
@@ -995,15 +1100,20 @@ export function PlayerSection({
     const mediaType =
       activeSource.cinemaMeta?.mediaType === 'series' || seFromTitle ? 'series' : 'movie';
 
+    setIsResolvingAutoSubs(true);
     void (async () => {
-      const fetched = await fetchOpenSubtitlesForImdb({
-        imdbId,
+      const resolved = await resolveAutoSubtitlesForVodSource({
+        title: activeSource.name,
+        imdbId: activeSource.cinemaMeta?.imdbId,
+        tmdbId: activeSource.cinemaMeta?.tmdbId,
+        year: activeSource.cinemaMeta?.year,
         mediaType,
         season: seFromTitle?.season,
         episode: seFromTitle?.episode,
       });
       if (cancelled) return;
-      setAutoOpenSubtitles(fetched);
+      setIsResolvingAutoSubs(false);
+      setAutoOpenSubtitles(resolved.subtitles);
     })();
 
     return () => {
@@ -1011,15 +1121,66 @@ export function PlayerSection({
     };
   }, [
     activeSource?.id,
-    activeSource?.url,
     activeSource?.name,
     activeSource?.enabled,
+    activeSource?.category,
     activeSource?.cinemaMeta?.imdbId,
+    activeSource?.cinemaMeta?.tmdbId,
+    activeSource?.cinemaMeta?.year,
     activeSource?.cinemaMeta?.mediaType,
-    activeSource?.cinemaMeta?.subtitles,
     effectivePlaybackMode,
-    activateRemoteSubtitleTrack,
     replaceSubtitleBlob,
+  ]);
+
+  useEffect(() => {
+    if (!activeSource?.id || !activeSource.enabled || effectivePlaybackMode !== 'video') {
+      return;
+    }
+    if (userManuallyTouchedSubForSourceRef.current === activeSource.id) {
+      return;
+    }
+
+    const savedSubs = activeSource.cinemaMeta?.subtitles ?? [];
+    const combinedSubs = [...savedSubs, ...autoOpenSubtitles];
+    if (combinedSubs.length === 0) return;
+
+    const currentPref = getVodSubtitleDefaultMode();
+    if (currentPref === 'manual') {
+      return;
+    }
+
+    const activeVarLabel =
+      activeSource.cinemaMeta?.variantLabels?.[activeVariantIndex] || activeSource.name || '';
+    const isDubbedVariant = isTurkishDubbedVariantLabel(activeVarLabel);
+
+    if (currentPref === 'smart_tr' && isDubbedVariant) {
+      if (activeSubtitleKey !== 'off') {
+        disableSubtitles(false);
+      }
+      return;
+    }
+
+    if (activeSubtitleKey === 'off') {
+      const trIdx = combinedSubs.findIndex((s) => s.lang.toLowerCase().startsWith('tr'));
+      const pickIdx = trIdx >= 0 ? trIdx : savedSubs.length > 0 ? 0 : -1;
+      if (pickIdx >= 0) {
+        const chosen = combinedSubs[pickIdx];
+        void activateRemoteSubtitleTrack(chosen.url, chosen.label, `saved-${pickIdx}`, false);
+      }
+    }
+  }, [
+    activateRemoteSubtitleTrack,
+    activeSource?.cinemaMeta?.subtitles,
+    activeSource?.cinemaMeta?.variantLabels,
+    activeSource?.enabled,
+    activeSource?.id,
+    activeSource?.name,
+    activeSubtitleKey,
+    activeVariantIndex,
+    autoOpenSubtitles,
+    disableSubtitles,
+    effectivePlaybackMode,
+    vodSubDefaultMode,
   ]);
 
   useEffect(() => {
@@ -1055,7 +1216,7 @@ export function PlayerSection({
     lastValidVodPosRef.current = { pos: 0, dur: 0 };
     const sourceIdSnap = activeSource.id;
     const variantIdxSnap = activeVariantIndex;
-    const resumeKey = `${sourceIdSnap}:${reloadNonce}:${initialResumePositionSec}`;
+    const resumeKey = `${sourceIdSnap}:${variantIdxSnap}:${reloadNonce}:${initialResumePositionSec}`;
 
     const tryApplyResumeSeek = () => {
       if (initialResumePositionSec <= 5) return;
@@ -2587,7 +2748,7 @@ export function PlayerSection({
                 className="flex shrink-0 flex-wrap items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/5 p-0.5"
                 title="Alternatif sunucular arasinda tek tikla gecis yap (Kisayol: Y)"
               >
-                {isIptvWorkspace && activeVariantCount <= 4 ? (
+                {isIptvWorkspace && activeVariantCount <= 6 ? (
                   Array.from({ length: activeVariantCount }).map((_, vIdx) => {
                     const selected = activeVariantIndex === vIdx;
                     const fullLabel = getSourceVariantLabel(vIdx, customVariantLabels);
@@ -3265,17 +3426,30 @@ export function PlayerSection({
                     className={`rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
                       subtitleBlobUrl
                         ? 'border-purple-400 bg-purple-500/20 text-purple-100'
+                        : allAvailableSubtitles.length > 0
+                        ? 'border-purple-400/50 bg-zinc-900/80 text-purple-100 hover:border-purple-300'
                         : 'border-zinc-700/90 bg-zinc-900/70 text-zinc-200 hover:border-purple-400 hover:text-purple-200'
                     }`}
-                    title="Turkce .SRT / .VTT altyazi sec veya yukle"
+                    title="Otomatik Turkce / Ingilizce altyazi sec, varsayilani degistir veya senkron ayarla"
                   >
-                    💬 {subtitleBlobUrl ? 'Altyazi: Acik' : 'Altyazi'}
+                    💬{' '}
+                    {subtitleBlobUrl
+                      ? `Altyazi: Acik${
+                          subtitleOffsetSec !== 0
+                            ? ` (${subtitleOffsetSec > 0 ? '+' : ''}${subtitleOffsetSec.toFixed(1)}s)`
+                            : ''
+                        }`
+                      : isResolvingAutoSubs
+                      ? 'Altyazi...'
+                      : allAvailableSubtitles.length > 0
+                      ? `Altyazi (${allAvailableSubtitles.length})`
+                      : 'Altyazi'}
                   </button>
 
                   {isSubtitleMenuOpen && (
-                    <div className="absolute right-0 top-full z-50 mt-2 w-72 space-y-2.5 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-xl">
+                    <div className="absolute right-0 top-full z-50 mt-2 w-80 space-y-2.5 rounded-xl border border-zinc-700/90 bg-zinc-950/95 p-3.5 text-xs text-zinc-200 shadow-xl">
                       <div className="flex items-center justify-between border-b border-zinc-800 pb-2">
-                        <span className="font-semibold text-white">💬 Altyazi (.SRT / .VTT)</span>
+                        <span className="font-semibold text-white">💬 Altyazi &amp; Varsayilan</span>
                         <button
                           type="button"
                           onClick={() => setIsSubtitleMenuOpen(false)}
@@ -3285,10 +3459,98 @@ export function PlayerSection({
                         </button>
                       </div>
 
-                      <div className="space-y-1">
+                      <div className="space-y-1 rounded-lg border border-zinc-800/90 bg-black/70 p-2">
+                        <div className="flex items-center justify-between text-[10.5px] text-zinc-400">
+                          <span>Varsayilan Acilis Tercihi:</span>
+                          <span className="font-semibold text-purple-300">
+                            {vodSubDefaultMode === 'manual'
+                              ? 'Ben Seceyim'
+                              : vodSubDefaultMode === 'smart_tr'
+                              ? 'Dublajsizda TR'
+                              : 'Her Zaman TR'}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-3 gap-1 pt-0.5">
+                          {(
+                            [
+                              {
+                                key: 'manual',
+                                label: 'Kapali',
+                                hint: 'Altyazilari hazir bulur ama sen tiklamadan acmaz',
+                              },
+                              {
+                                key: 'smart_tr',
+                                label: 'Akilli TR',
+                                hint: 'Orijinal / Altyazili kopyada TR acar, TR Dublajda kapatir',
+                              },
+                              {
+                                key: 'always_tr',
+                                label: 'Hep TR',
+                                hint: 'Her VOD film ve dizide ilk Turkce altyaziyi otomatik acar',
+                              },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              title={opt.hint}
+                              onClick={() => handleChangeVodSubDefaultMode(opt.key)}
+                              className={`rounded py-1 text-[11px] font-bold transition ${
+                                vodSubDefaultMode === opt.key
+                                  ? 'bg-purple-400 text-zinc-950'
+                                  : 'bg-zinc-900 text-zinc-300 hover:bg-zinc-800 hover:text-white'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {subtitleBlobUrl && Boolean(subtitleRawText) && (
+                        <div className="flex items-center justify-between gap-1.5 rounded-lg border border-purple-500/35 bg-purple-500/10 px-2.5 py-1.5">
+                          <span className="text-[11px] font-medium text-purple-100">
+                            ⏱️ Senkron:{' '}
+                            <strong>
+                              {subtitleOffsetSec > 0 ? '+' : ''}
+                              {subtitleOffsetSec.toFixed(1)} sn
+                            </strong>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustSubtitleOffset(-0.5)}
+                              className="rounded border border-purple-400/50 bg-black/70 px-1.5 py-0.5 text-[11px] font-bold text-purple-100 hover:border-purple-300"
+                              title="Altyaziyi 0.5 saniye erkene al"
+                            >
+                              -0.5s
+                            </button>
+                            {subtitleOffsetSec !== 0 && (
+                              <button
+                                type="button"
+                                onClick={() => handleAdjustSubtitleOffset(0, true)}
+                                className="rounded border border-zinc-700 bg-black/70 px-1.5 py-0.5 text-[10.5px] text-zinc-300 hover:text-white"
+                                title="Senkron kaymasini sifirla"
+                              >
+                                0
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleAdjustSubtitleOffset(0.5)}
+                              className="rounded border border-purple-400/50 bg-black/70 px-1.5 py-0.5 text-[11px] font-bold text-purple-100 hover:border-purple-300"
+                              title="Altyaziyi 0.5 saniye geciktir"
+                            >
+                              +0.5s
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="max-h-52 space-y-1 overflow-y-auto pr-0.5">
                         <button
                           type="button"
-                          onClick={disableSubtitles}
+                          onClick={() => disableSubtitles(true)}
                           className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
                             activeSubtitleKey === 'off'
                               ? 'border-cyan-400 bg-cyan-500/15 text-cyan-100'
@@ -3299,6 +3561,12 @@ export function PlayerSection({
                           {activeSubtitleKey === 'off' && <span>✓</span>}
                         </button>
 
+                        {isResolvingAutoSubs && allAvailableSubtitles.length === 0 && (
+                          <p className="rounded-lg border border-zinc-800 bg-black/50 px-2.5 py-2 text-[11px] text-zinc-400">
+                            🔍 OpenSubtitles uzerinden Turkce / Ingilizce altyazilar araniyor...
+                          </p>
+                        )}
+
                         {allAvailableSubtitles.map((sub, idx) => {
                           const key = `saved-${idx}`;
                           const isSelected = activeSubtitleKey === key;
@@ -3308,7 +3576,7 @@ export function PlayerSection({
                               type="button"
                               disabled={isLoadingSubtitle}
                               onClick={() =>
-                                void activateRemoteSubtitleTrack(sub.url, sub.label, key)
+                                void activateRemoteSubtitleTrack(sub.url, sub.label, key, true)
                               }
                               className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-left transition ${
                                 isSelected
@@ -3350,6 +3618,7 @@ export function PlayerSection({
                                 customSubUrlInput,
                                 'Harici Altyazi',
                                 'custom-url',
+                                true,
                               )
                             }
                             className="shrink-0 rounded bg-purple-400 px-2.5 py-1 text-[11px] font-bold text-zinc-950 hover:bg-purple-300 disabled:opacity-50"
@@ -4219,7 +4488,7 @@ export function PlayerSection({
               <iframe
                 key={`${iframeKey}-${localIframeRevision}-${reloadNonce}-${activeVariantIndex}`}
                 ref={iframeRef}
-                src={activeSource.url}
+                src={normalizeSocialVideoWatchToEmbedUrl(activeSource.url.split('|')[0])}
                 title="Canli Yayin"
                 className="h-full w-full"
                 referrerPolicy="origin"

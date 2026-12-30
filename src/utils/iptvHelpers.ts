@@ -5966,6 +5966,42 @@ function cleanVodTitleAndTokensForMatch(rawTitle: string): {
   };
 }
 
+export type VodAudioEditionKind = 'tr_dub' | 'dual' | 'tr_sub' | 'original';
+
+export function detectVodAudioEditionTag(
+  rawName: string,
+  groupName = '',
+): { kind: VodAudioEditionKind; badge: string } {
+  const combined = foldAsciiChannelText(`${rawName || ''} ${groupName || ''}`);
+  if (/\b(dual|multi)\b/i.test(combined)) {
+    return { kind: 'dual', badge: '🎧 DUAL' };
+  }
+  if (/\b(dublaj|dublajli|tr\s*dub|turkce\s*dub|yerli\s*film|yerli\s*dizi)\b/i.test(combined)) {
+    return { kind: 'tr_dub', badge: '🇹🇷 TR Dublaj' };
+  }
+  if (/\b(altyazi|altyazili|tr\s*sub|turkce\s*alt)\b/i.test(combined)) {
+    return { kind: 'tr_sub', badge: '💬 TR Altyazili' };
+  }
+  return { kind: 'original', badge: '🌐 Orijinal' };
+}
+
+export function buildPrimaryVodEditionLabel(
+  rawName: string,
+  groupName = '',
+  serverName = '',
+): string {
+  const edition = detectVodAudioEditionTag(rawName, groupName);
+  const qualM = (rawName || '').match(/\b(4K|UHD|2160p|1080p|FHD|720p)\b/i);
+  const qualSuffix = qualM ? ` (${qualM[1].toUpperCase()})` : '';
+  const srvShort = serverName.trim() ? ` • ${serverName.trim().slice(0, 18)}` : '';
+  return `${edition.badge}${srvShort}${qualSuffix}`;
+}
+
+export function isTurkishDubbedVariantLabel(label: string): boolean {
+  const folded = foldAsciiChannelText(label);
+  return /\b(dublaj|yerli)\b/i.test(folded) && !/\b(dual|multi|altyazi)\b/i.test(folded);
+}
+
 function scoreCrossServerVodCandidate(
   targetAliases: ReadonlyArray<ReturnType<typeof cleanVodTitleAndTokensForMatch>>,
   targetYear: string,
@@ -6057,7 +6093,7 @@ export async function discoverCrossServerVodBackups(params: {
   matchedServerCount: number;
 }> {
   const rawTitle = (params.rawTitle || '').trim();
-  if (!rawTitle || SERIES_EPISODE_GUARD_RE.test(rawTitle) || params.allServers.length <= 1) {
+  if (!rawTitle || SERIES_EPISODE_GUARD_RE.test(rawTitle) || params.allServers.length === 0) {
     return { backupUrls: [], backupLabels: [], matchedServerCount: 0 };
   }
 
@@ -6149,8 +6185,6 @@ export async function discoverCrossServerVodBackups(params: {
   const primarySrvAccountKey = primarySrvObj ? buildIptvServerKey(primarySrvObj) : '';
 
   const eligibleVodServers = params.allServers.filter((s) => {
-    if (s.id === params.primaryServerId) return false;
-    if (primarySrvAccountKey && buildIptvServerKey(s) === primarySrvAccountKey) return false;
     if (s.health?.active === false || isServerConfirmedLocked(s.health)) return false;
     if (s.kind === 'm3u' && s.m3uUrl && evergreenLiveM3uUrls.has(s.m3uUrl.trim().toLowerCase())) {
       return false;
@@ -6160,6 +6194,9 @@ export async function discoverCrossServerVodBackups(params: {
 
   const candidateServers = [...eligibleVodServers]
     .sort((a, b) => {
+      const aPrimary = a.id === params.primaryServerId ? 1 : 0;
+      const bPrimary = b.id === params.primaryServerId ? 1 : 0;
+      if (aPrimary !== bPrimary) return bPrimary - aPrimary;
       const aApi = isApiCatalogIptvServer(a) ? 1 : 0;
       const bApi = isApiCatalogIptvServer(b) ? 1 : 0;
       if (aApi !== bApi) return bApi - aApi;
@@ -6178,37 +6215,46 @@ export async function discoverCrossServerVodBackups(params: {
   }> = [];
 
   const computeCurrentBackupSnapshot = () => {
-    const sorted = [...scoredHits].sort((a, b) => b.score - a.score);
+    const primaryEdition = detectVodAudioEditionTag(rawTitle);
+    const sorted = [...scoredHits].sort((a, b) => {
+      const edA = detectVodAudioEditionTag(a.item.name, a.item.group);
+      const edB = detectVodAudioEditionTag(b.item.name, b.item.group);
+      const compBonusA = edA.kind !== primaryEdition.kind ? 45 : 0;
+      const compBonusB = edB.kind !== primaryEdition.kind ? 45 : 0;
+      return b.score + compBonusB - (a.score + compBonusA);
+    });
+
     const existingUrlSet = new Set<string>(params.primaryStreamUrls.map((u) => u.trim()));
-    const seenServerAccounts = new Set<string>();
-    if (params.primaryServerId) seenServerAccounts.add(params.primaryServerId);
-    if (primarySrvAccountKey) seenServerAccounts.add(primarySrvAccountKey);
+    const seenServerEditionSlots = new Set<string>();
+    const perServerCountMap = new Map<string, number>();
 
     const backupUrls: string[] = [];
     const backupLabels: string[] = [];
-    let distinctServersAdded = 0;
+    let distinctOptionsAdded = 0;
 
     for (const hit of sorted) {
-      if (distinctServersAdded >= 8 || backupUrls.length >= 14) break;
+      if (distinctOptionsAdded >= 8 || backupUrls.length >= 14) break;
       const srvAccountKey = buildIptvServerKey(hit.server) || hit.server.id;
-      if (seenServerAccounts.has(srvAccountKey)) continue;
+      const edition = detectVodAudioEditionTag(hit.item.name, hit.item.group);
+      const slotKey = `${srvAccountKey}::${edition.kind}`;
+
+      if (seenServerEditionSlots.has(slotKey)) continue;
+      const curSrvCnt = perServerCountMap.get(srvAccountKey) ?? 0;
+      if (curSrvCnt >= 2) continue;
 
       const srvClean = formatCleanIptvServerDisplay(hit.server).cleanTitle || hit.server.name;
       const prepared = prepareIptvStreamUrlsForPlayer(hit.item.streamUrl, hit.item.fallbackTsUrl);
       const freshPrepared = prepared.filter((u) => u && !existingUrlSet.has(u.trim()));
       if (freshPrepared.length === 0) continue;
 
-      seenServerAccounts.add(srvAccountKey);
-      distinctServersAdded += 1;
+      seenServerEditionSlots.add(slotKey);
+      perServerCountMap.set(srvAccountKey, curSrvCnt + 1);
+      distinctOptionsAdded += 1;
 
-      const langTag = /\b(dublaj|dual|multi)\b/i.test(hit.item.name)
-        ? '🇹🇷 Dublaj • '
-        : /\b(altyazi|altyazili)\b/i.test(hit.item.name)
-        ? '🇹🇷 Altyazi • '
-        : '';
-      const qualM = hit.item.name.match(/\b(4K|UHD|1080p|FHD|720p)\b/i);
+      const qualM = hit.item.name.match(/\b(4K|UHD|2160p|1080p|FHD|720p)\b/i);
       const qualSuffix = qualM ? ` (${qualM[1].toUpperCase()})` : '';
-      const baseLabel = `${langTag}Yedek ${distinctServersAdded} • ${srvClean.slice(0, 22)}${qualSuffix}`;
+      const srvTag = srvClean.slice(0, 18);
+      const baseLabel = `${edition.badge} • ${srvTag}${qualSuffix}`;
 
       freshPrepared.forEach((u, idx) => {
         existingUrlSet.add(u.trim());
@@ -6220,7 +6266,7 @@ export async function discoverCrossServerVodBackups(params: {
     return {
       backupUrls,
       backupLabels,
-      matchedServerCount: distinctServersAdded,
+      matchedServerCount: distinctOptionsAdded,
     };
   };
 

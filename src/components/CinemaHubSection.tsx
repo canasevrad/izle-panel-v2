@@ -333,6 +333,7 @@ export function CinemaHubSection({
     onLaunchCinemaPlayback({
       itemKey,
       imdbId: source.cinemaMeta?.imdbId,
+      tmdbId: source.cinemaMeta?.tmdbId,
       customSourceId: source.id,
       mediaType: source.cinemaMeta?.mediaType ?? 'movie',
       title: source.name,

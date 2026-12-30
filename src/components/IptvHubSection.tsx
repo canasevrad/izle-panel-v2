@@ -21,6 +21,7 @@ import {
   buildFavoriteCanonicalIdentityKey,
   buildIptvServerKey,
   buildIptvVodProgressKey,
+  buildPrimaryVodEditionLabel,
   buildXtreamM3uDownloadUrl,
   checkXtreamServerHealth,
   consumeStagedExtensionIptvBatch,
@@ -3468,9 +3469,17 @@ export function IptvHubSection({
       const mappedIdx = siblingQueue.findIndex((entry) => entry.itemId === targetItemId);
 
       setActiveSeriesCard(null);
+      const epPrimaryLabel = buildPrimaryVodEditionLabel(
+        `${seriesCard.name} ${targetEp.title || ''}`,
+        seriesCard.group || activeSelectedFolderName,
+        activeSeriesServerName,
+      );
       onLaunchIptvPlayback({
         title: buildEpTitle(targetEp),
         urls,
+        variantLabels: urls.map((_, idx) =>
+          idx === 0 ? epPrimaryLabel : `${epPrimaryLabel} [ Yedek ]`,
+        ),
         progressKey: buildIptvVodProgressKey({
           rawTitle: seriesCard.name,
           year: seriesCard.year,
@@ -3480,6 +3489,11 @@ export function IptvHubSection({
         }),
         isVod: true,
         poster,
+        vodCrossServerSearch: {
+          rawTitle: seriesCard.name,
+          year: seriesCard.year,
+          tmdbId: seriesCard.tmdbId,
+        },
         siblingQueue: siblingQueue.length > 0 ? siblingQueue : undefined,
         siblingIndex: mappedIdx >= 0 ? mappedIdx : 0,
       });
@@ -3630,13 +3644,27 @@ export function IptvHubSection({
           : null;
 
       snapshotScrollAndItemBeforePlay(item.id);
+      const autoVodPrimaryLabels =
+        !playableVariantLabels && item.kind === 'vod'
+          ? playableUrls.map((_, idx) => {
+              const baseLbl = buildPrimaryVodEditionLabel(
+                item.name,
+                item.group || activeSelectedFolderName,
+                owningServer
+                  ? formatCleanIptvServerDisplay(owningServer).cleanTitle || owningServer.name
+                  : item.serverName || '',
+              );
+              return idx === 0 ? baseLbl : `${baseLbl} [ Tunel ]`;
+            })
+          : playableVariantLabels;
+
       onLaunchIptvPlayback({
         title:
           item.serverName && isGlobalSearchActive
             ? `${item.name} (${item.serverName})`
             : item.name,
         urls: playableUrls,
-        ...(playableVariantLabels ? { variantLabels: playableVariantLabels } : {}),
+        ...(autoVodPrimaryLabels ? { variantLabels: autoVodPrimaryLabels } : {}),
         ...(matchedFavForPlay ? { favoriteKey: matchedFavForPlay.favKey } : {}),
         ...(item.kind === 'vod'
           ? {

@@ -10,7 +10,9 @@ import {
   fetchCinemaMetadataDetails,
   getPosterFallbackGradient,
   getSavedTmdbApiKey,
+  isResolvableSocialVideoPageUrl,
   normalizeCinemaStreamInputWithWorker,
+  resolveWebVideoWatchUrl,
   saveTmdbApiKey,
   searchCinemaCatalog,
   type CapturedBrowserMediaItem,
@@ -67,6 +69,10 @@ export function CinemaEditorModal({
   const [imdbId, setImdbId] = useState(
     existingMeta?.imdbId ?? prefillCatalogItem?.imdbId ?? '',
   );
+  const [tmdbId, setTmdbId] = useState(
+    existingMeta?.tmdbId ?? prefillCatalogItem?.tmdbId ?? '',
+  );
+  const [resolvingRowIdx, setResolvingRowIdx] = useState<number | null>(null);
   const [year, setYear] = useState(existingMeta?.year ?? prefillCatalogItem?.year ?? '');
   const [rating, setRating] = useState(
     existingMeta?.rating ?? prefillCatalogItem?.rating ?? '',
@@ -137,6 +143,13 @@ export function CinemaEditorModal({
     void refreshCapturedMedia();
   }, []);
 
+  function cleanCapturedTabTitle(rawTabTitle: string): string {
+    return String(rawTabTitle || '')
+      .replace(/\s*[—|\-]\s*(?:VK\s*Video|VK|OK\.ru|Odnoklassniki|YouTube|Dailymotion|Izle).*$/i, '')
+      .replace(/^▶\s*/, '')
+      .trim();
+  }
+
   function handleAttachCapturedItem(item: CapturedBrowserMediaItem, asLabel: string) {
     if (item.kind === 'subtitle') {
       setSubtitleRows((prev) => [
@@ -147,17 +160,74 @@ export function CinemaEditorModal({
     }
 
     const rawWithRef =
-      item.referer && (item.kind === 'hls' || item.kind === 'mp4')
+      item.referer && (item.kind === 'hls' || item.kind === 'mp4') && !item.url.includes('|Referer=')
         ? `${item.url}|Referer=${item.referer}`
         : item.url;
     const converted = normalizeCinemaStreamInputWithWorker(rawWithRef);
 
+    const newEntries: StreamRowDraft[] = [
+      { label: item.qualityLabel ? `${asLabel} (${item.qualityLabel})` : asLabel, url: converted.url },
+    ];
+    if (item.embedBackupUrl && item.embedBackupUrl !== converted.url) {
+      newEntries.push({
+        label: 'Kalici Embed Yedek',
+        url: normalizeUrl(item.embedBackupUrl),
+      });
+    }
+
     setStreamRows((prev) => {
-      if (prev.length === 1 && !prev[0].url.trim()) {
-        return [{ label: asLabel, url: converted.url }];
-      }
-      return [...prev, { label: asLabel, url: converted.url }];
+      const nonEmpty = prev.filter((r) => r.url.trim());
+      const existingLower = new Set(nonEmpty.map((r) => r.url.trim().toLowerCase()));
+      const filteredNew = newEntries.filter((e) => !existingLower.has(e.url.trim().toLowerCase()));
+      const merged = [...nonEmpty, ...filteredNew];
+      return merged.length > 0 ? merged : [{ label: asLabel, url: converted.url }];
     });
+
+    const cleanedTab = cleanCapturedTabTitle(item.tabTitle);
+    if (cleanedTab) {
+      if (!searchQuery.trim()) setSearchQuery(cleanedTab);
+      if (!title.trim()) setTitle(cleanedTab);
+    }
+    if (item.poster && !poster.trim()) {
+      setPoster(item.poster);
+    }
+  }
+
+  async function handleResolveSocialRowUrl(index: number) {
+    const targetUrl = streamRows[index]?.url?.trim() || '';
+    if (!targetUrl) return;
+    setResolvingRowIdx(index);
+    setFormError('');
+    try {
+      const resolved = await resolveWebVideoWatchUrl(targetUrl);
+      if (resolved.ok && resolved.streams.length > 0) {
+        if (resolved.title) {
+          if (!searchQuery.trim()) setSearchQuery(resolved.title);
+          if (!title.trim()) setTitle(resolved.title);
+        }
+        if (resolved.poster && !poster.trim()) {
+          setPoster(resolved.poster);
+        }
+        setStreamRows((prev) => {
+          const copy = [...prev];
+          const mapped: StreamRowDraft[] = resolved.streams.map((s) => ({
+            label: s.label,
+            url: normalizeCinemaStreamInputWithWorker(s.url).url,
+          }));
+          copy.splice(index, 1, ...mapped);
+          const seen = new Set<string>();
+          return copy.filter((r) => {
+            const k = r.url.trim().toLowerCase();
+            if (!k) return true;
+            if (seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+        });
+      }
+    } finally {
+      setResolvingRowIdx(null);
+    }
   }
 
   useEffect(() => {
@@ -197,6 +267,7 @@ export function CinemaEditorModal({
     setTitle(enriched.title);
     setMediaType(enriched.mediaType);
     setImdbId(enriched.imdbId || '');
+    setTmdbId(enriched.tmdbId || '');
     setYear(enriched.year || '');
     setRating(enriched.rating || '');
     setRuntime(enriched.runtime || '');
@@ -293,8 +364,24 @@ export function CinemaEditorModal({
     const validLabels: string[] = [];
     const seenUrls = new Set<string>();
 
-    for (let i = 0; i < streamRows.length; i += 1) {
-      const rawUrl = streamRows[i].url.trim();
+    const expandedRows: StreamRowDraft[] = [];
+    for (const row of streamRows) {
+      const rawU = row.url.trim();
+      if (!rawU) continue;
+      if (isResolvableSocialVideoPageUrl(rawU) && !rawU.includes('video_ext.php') && !rawU.includes('videoembed')) {
+        const autoRes = await resolveWebVideoWatchUrl(rawU);
+        if (autoRes.ok && autoRes.streams.length > 0) {
+          for (const st of autoRes.streams) {
+            expandedRows.push({ label: st.label, url: st.url });
+          }
+          continue;
+        }
+      }
+      expandedRows.push(row);
+    }
+
+    for (let i = 0; i < expandedRows.length; i += 1) {
+      const rawUrl = expandedRows[i].url.trim();
       if (!rawUrl) continue;
       const normalized = normalizeCinemaStreamInputWithWorker(rawUrl).url;
       if (!isValidUrl(normalized)) {
@@ -306,7 +393,7 @@ export function CinemaEditorModal({
       seenUrls.add(lower);
       validUrls.push(normalized);
       validLabels.push(
-        streamRows[i].label.trim() ||
+        expandedRows[i].label.trim() ||
           (validUrls.length === 1 ? 'Ana Kaynak' : `Kaynak ${validUrls.length}`),
       );
     }
@@ -342,6 +429,7 @@ export function CinemaEditorModal({
     const cinemaMeta: CinemaMetadata = {
       mediaType,
       imdbId: imdbId.trim() || undefined,
+      tmdbId: tmdbId.trim() || undefined,
       poster: poster.trim() ? normalizeUrl(poster.trim()) : undefined,
       backdrop: backdrop.trim() ? normalizeUrl(backdrop.trim()) : undefined,
       year: year.trim() || undefined,
@@ -695,11 +783,21 @@ export function CinemaEditorModal({
                               <button
                                 type="button"
                                 onClick={() =>
+                                  handleAttachCapturedItem(cap, '1080p Ana Kaynak')
+                                }
+                                className="rounded bg-amber-400 px-2 py-1 text-[10px] font-bold text-zinc-950 hover:bg-amber-300"
+                                title="Yakalanan yayini (ve varsa kalici VK/OK embed yedegini) dogrudan ekler"
+                              >
+                                + Ana Kaynak
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
                                   handleAttachCapturedItem(cap, 'TR Dublaj 1080p')
                                 }
                                 className="rounded bg-emerald-400 px-2 py-1 text-[10px] font-bold text-zinc-950 hover:bg-emerald-300"
                               >
-                                + TR Dublaj Ekle
+                                + TR Dublaj
                               </button>
                               <button
                                 type="button"
@@ -761,9 +859,20 @@ export function CinemaEditorModal({
                       type="text"
                       value={row.url}
                       onChange={(e) => handleStreamRowChange(idx, 'url', e.target.value)}
-                      placeholder="https://... (.m3u8, .mp4, URL|Referer=... veya <iframe src=...> kodu)"
+                      placeholder="https://... (.m3u8, .mp4, vkvideo.ru/video-..., ok.ru veya <iframe src=...>)"
                       className="min-w-[180px] flex-1 rounded border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-100 outline-none focus:border-cyan-400"
                     />
+                    {isResolvableSocialVideoPageUrl(row.url) && (
+                      <button
+                        type="button"
+                        disabled={resolvingRowIdx === idx}
+                        onClick={() => void handleResolveSocialRowUrl(idx)}
+                        className="shrink-0 rounded border border-amber-400/60 bg-amber-500/15 px-2 py-1 text-[11px] font-bold text-amber-200 hover:border-amber-300 disabled:opacity-50"
+                        title="VK Video / OK.ru sayfasindaki dogrudan HLS/MP4 akisini ve kalici Embed linkini cikar"
+                      >
+                        {resolvingRowIdx === idx ? 'Cozuluyor...' : '⚡ Coz'}
+                      </button>
+                    )}
                     {idx > 0 && (
                       <button
                         type="button"

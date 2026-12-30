@@ -97,6 +97,7 @@ import {
   buildIptvVodProgressKey,
   discoverCrossServerLiveBackups,
   discoverCrossServerVodBackups,
+  buildPrimaryVodEditionLabel,
   buildShardedCompressedIptvCloudVaultPayloads,
   iptvRuntimeCache,
   IPTV_VAULT_SHARD_DELIMITER,
@@ -1058,6 +1059,26 @@ function AppWorkspace() {
       failedAutoOpenAttemptRef.current = '';
       sourceLoadStartedAtRef.current = Date.now();
 
+      const vid = videoRef.current;
+      if (vid && rawActiveSource.category === 'cinema_vod') {
+        const curPos = vid.currentTime;
+        const curDur = vid.duration;
+        if (
+          Number.isFinite(curPos) &&
+          Number.isFinite(curDur) &&
+          curPos > 5 &&
+          curDur >= 30 &&
+          curDur <= 86400 * 2
+        ) {
+          const snapSec = Math.floor(curPos);
+          if (isIptvVirtualSourceId(rawActiveSource.id)) {
+            setIptvVodResumeSec(snapSec);
+          } else if (isCinemaVirtualSourceId(rawActiveSource.id)) {
+            setCinemaResumeSec(snapSec);
+          }
+        }
+      }
+
       if (variantIdx === safeActiveVariantIndex) {
         reloadActiveSource();
         return;
@@ -1290,7 +1311,7 @@ function AppWorkspace() {
       isHarvestingCrossVodRef.current = false;
 
       const savedPool = loadSavedIptvServers();
-      if (savedPool.length <= 1) {
+      if (savedPool.length === 0 || (!isVodStream && savedPool.length <= 1)) {
         setIsSearchingCrossBackups(false);
         return;
       }
@@ -1360,7 +1381,9 @@ function AppWorkspace() {
           );
         } else if (isFinalPass || snap.matchedServerCount === 1) {
           showIptvZapBanner(
-            `📡 +${snap.matchedServerCount} farkli sunucudan yedek baglandi (Ust menuden / Y ile gecis)`,
+            isVodStream
+              ? `🎧 +${snap.matchedServerCount} Dublaj / Altyazili / Yedek secenegi hazir (Ust bardan veya Y ile gecis)`
+              : `📡 +${snap.matchedServerCount} farkli sunucudan yedek baglandi (Ust menuden / Y ile gecis)`,
           );
         }
       };
@@ -2527,9 +2550,14 @@ function AppWorkspace() {
         request.variantLabels && request.variantLabels.length === cleanUrls.length
           ? request.variantLabels
           : cleanUrls.map((u, idx) => {
-              if (request.isVod) return idx === 0 ? 'Ana Akis' : `Yedek ${idx}`;
+              if (request.isVod) {
+                const edLbl = buildPrimaryVodEditionLabel(request.title);
+                return idx === 0 ? edLbl : `${edLbl} [ Yedek ${idx} ]`;
+              }
               return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
             });
+
+      const detectedVodSe = request.isVod ? parseSeasonEpisodeTag(request.title) : null;
 
       const virtualSource: StreamSource = {
         id: virtualId,
@@ -2540,6 +2568,17 @@ function AppWorkspace() {
         enabled: true,
         cinemaMeta: {
           ...(request.poster ? { poster: request.poster } : {}),
+          ...(request.isVod
+            ? {
+                mediaType: detectedVodSe ? 'series' : 'movie',
+                ...(request.vodCrossServerSearch?.year
+                  ? { year: request.vodCrossServerSearch.year }
+                  : {}),
+                ...(request.vodCrossServerSearch?.tmdbId
+                  ? { tmdbId: request.vodCrossServerSearch.tmdbId }
+                  : {}),
+              }
+            : {}),
           variantLabels: computedLabels,
         },
       };
@@ -3499,6 +3538,7 @@ function AppWorkspace() {
         cinemaMeta: {
           mediaType: request.mediaType,
           imdbId: request.imdbId,
+          tmdbId: request.tmdbId,
           poster: request.poster,
           backdrop: request.backdrop,
           year: request.year,

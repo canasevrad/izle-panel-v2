@@ -595,20 +595,34 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     }
   }
 
+  const explicitMp4Hint = /[?&#]izle_fmt=mp4\b/i.test(text);
+  const explicitM3u8Hint = /[?&#]izle_fmt=m3u8\b/i.test(text);
+  text = text.replace(/#izle_fmt=(?:mp4|m3u8)\b/gi, '');
+
   const isHttpsPage =
     typeof window !== 'undefined' && window.location?.protocol === 'https:';
   const isPlainHttp = /^http:\/\//i.test(text);
   const isSunshine = isSunshineStreamUrl(text);
-  const isIpLocked = /[?&](asn|ip|client_ip|uip)=[^&]+/i.test(text);
+  const isIpLocked = /[?&](asn|ip|srcip|client_ip|uip)=[^&]+/i.test(text);
+  const activeLocalForRaw = getActiveLocalStreamEngineOrigin();
 
   if (
+    !activeLocalForRaw &&
     !options?.forceProxy &&
     !options?.forceVercelTunnel &&
     !isPlainHttp &&
     isChromeHuhuBridgeAvailable() &&
     (isSunshine || (inlineReferer && isIpLocked))
   ) {
-    registerStreamHostWithChromeBridge(text, defaultRefDom || 'huhu.to');
+    let refHost = defaultRefDom || 'huhu.to';
+    if (inlineReferer) {
+      try {
+        refHost = new URL(inlineReferer).hostname.replace(/^www\./i, '') || refHost;
+      } catch {
+        // Keep default
+      }
+    }
+    registerStreamHostWithChromeBridge(text, refHost);
     return { finalUrl: text, via: 'chrome-bridge' };
   }
 
@@ -625,14 +639,22 @@ export function upgradeRawStreamUrlForHttpsPlayback(
 
   const cleanPath = text.split('?')[0].toLowerCase();
   const isExplicitHlsOrTs =
+    explicitM3u8Hint ||
     cleanPath.endsWith('.m3u8') ||
     cleanPath.endsWith('.m3u') ||
     cleanPath.endsWith('.ts') ||
     /[?&](output|extension|type)=(m3u8|hls|ts|mpegts)(?:&|$)/i.test(text);
 
+  const isVkOkProgressiveMp4 =
+    /(?:mycdn\.me|okcdn\.ru|vkuser\.net|vkuservideo\.net)/i.test(text) &&
+    !cleanPath.includes('.m3u8') &&
+    /(?:[?&])ct=0(?:&|$)/i.test(text);
+
   const looksStaticVod =
     !isExplicitHlsOrTs &&
-    (cleanPath.endsWith('.mp4') ||
+    (explicitMp4Hint ||
+      isVkOkProgressiveMp4 ||
+      cleanPath.endsWith('.mp4') ||
       cleanPath.endsWith('.mkv') ||
       cleanPath.endsWith('.m4v') ||
       cleanPath.endsWith('.mov') ||

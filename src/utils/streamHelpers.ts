@@ -41,6 +41,9 @@ const KNOWN_EMBED_HOST_PATTERNS = [
   /(^|\.)instagram\.com$/i,
   /(^|\.)twitter\.com$/i,
   /(^|\.)x\.com$/i,
+  /(^|\.)vkvideo\.ru$/i,
+  /(^|\.)vk\.com$/i,
+  /(^|\.)ok\.ru$/i,
 ];
 
 const IPTV_STREAM_PORTS = new Set([
@@ -68,9 +71,64 @@ export const defaultSources: StreamSource[] = [
   },
 ];
 
-export function isValidUrl(url: string): boolean {
+export function splitUrlAndInlinePipeMeta(raw: string): {
+  cleanUrl: string;
+  pipeMeta: string;
+} {
+  const trimmed = String(raw || '').trim();
+  const pipeIdx = trimmed.indexOf('|');
+  if (pipeIdx <= 0) {
+    return { cleanUrl: trimmed, pipeMeta: '' };
+  }
+  return {
+    cleanUrl: trimmed.slice(0, pipeIdx).trim(),
+    pipeMeta: trimmed.slice(pipeIdx + 1).trim(),
+  };
+}
+
+export function normalizeSocialVideoWatchToEmbedUrl(rawUrl: string): string {
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
+
+    if (
+      host === 'vkvideo.ru' ||
+      host === 'm.vkvideo.ru' ||
+      host === 'vk.com' ||
+      host === 'm.vk.com'
+    ) {
+      if (parsed.pathname === '/video_ext.php') {
+        if (!parsed.searchParams.has('hd')) parsed.searchParams.set('hd', '2');
+        return `https://vkvideo.ru/video_ext.php?${parsed.searchParams.toString()}`;
+      }
+      const combined = `${parsed.pathname} ${parsed.searchParams.get('z') || ''}`;
+      const vkMatch = combined.match(/(?:video|clip)(-?\d+)_(\d+)/i);
+      if (vkMatch) {
+        const oid = vkMatch[1];
+        const vid = vkMatch[2];
+        const hash = parsed.searchParams.get('hash') || parsed.searchParams.get('list') || '';
+        const hashParam = /^[a-f0-9]{8,32}$/i.test(hash) ? `&hash=${encodeURIComponent(hash)}` : '';
+        return `https://vkvideo.ru/video_ext.php?oid=${oid}&id=${vid}&hd=2${hashParam}`;
+      }
+    }
+
+    if (host === 'ok.ru' || host === 'm.ok.ru' || host === 'odnoklassniki.ru') {
+      const okMatch = parsed.pathname.match(/^\/video\/(\d+)/i);
+      if (okMatch?.[1]) {
+        return `https://ok.ru/videoembed/${okMatch[1]}`;
+      }
+    }
+  } catch {
+    // Keep original
+  }
+  return rawUrl;
+}
+
+export function isValidUrl(url: string): boolean {
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
+  if (!cleanUrl) return false;
+  try {
+    const parsed = new URL(cleanUrl);
     return parsed.protocol === 'http:' || parsed.protocol === 'https:';
   } catch {
     return false;
@@ -80,17 +138,22 @@ export function isValidUrl(url: string): boolean {
 export function normalizeUrl(input: string): string {
   const trimmed = input.trim();
   if (!trimmed) return '';
-  if (trimmed.startsWith('/api/stream?')) {
+  const { cleanUrl, pipeMeta } = splitUrlAndInlinePipeMeta(trimmed);
+  if (!cleanUrl) return '';
+
+  const rebuild = (base: string) => (pipeMeta ? `${base}|${pipeMeta}` : base);
+
+  if (cleanUrl.startsWith('/api/stream?')) {
     const origin =
       typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
         : 'https://localhost';
-    return `${origin}${trimmed}`;
+    return rebuild(`${origin}${cleanUrl}`);
   }
-  const directHuhu = parseHuhuPlayTarget(trimmed);
+  const directHuhu = parseHuhuPlayTarget(cleanUrl);
   if (directHuhu) return directHuhu.canonicalPlayUrl;
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  return `https://${trimmed}`;
+  const withProto = /^https?:\/\//i.test(cleanUrl) ? cleanUrl : `https://${cleanUrl}`;
+  return rebuild(normalizeSocialVideoWatchToEmbedUrl(withProto));
 }
 
 export function sanitizeCinemaMetadata(input: unknown): CinemaMetadata | undefined {
@@ -103,6 +166,7 @@ export function sanitizeCinemaMetadata(input: unknown): CinemaMetadata | undefin
   }
   const strFields = [
     'imdbId',
+    'tmdbId',
     'poster',
     'backdrop',
     'year',
@@ -381,8 +445,9 @@ export function toStoredSourcePayload(
 }
 
 export function getUrlPathExtension(url: string): string {
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(cleanUrl);
     const cleanPath = parsed.pathname.toLowerCase();
     const match = cleanPath.match(/\.([a-z0-9]+)$/i);
     return match?.[1] ?? '';
@@ -392,8 +457,17 @@ export function getUrlPathExtension(url: string): string {
 }
 
 export function isKnownEmbedHost(url: string): boolean {
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
   try {
-    const host = new URL(url).hostname.toLowerCase();
+    const parsed = new URL(cleanUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (
+      /\.m3u8($|\?)/i.test(parsed.pathname) ||
+      /\.(mp4|mkv|webm)($|\?)/i.test(parsed.pathname) ||
+      /[?&#]izle_fmt=(m3u8|mp4)\b/i.test(cleanUrl)
+    ) {
+      return false;
+    }
     return KNOWN_EMBED_HOST_PATTERNS.some((pattern) => pattern.test(host));
   } catch {
     return false;
@@ -401,7 +475,9 @@ export function isKnownEmbedHost(url: string): boolean {
 }
 
 export function isStaticDirectMediaUrl(url: string): boolean {
-  const ext = getUrlPathExtension(url);
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
+  if (/[?&#]izle_fmt=mp4\b/i.test(cleanUrl)) return true;
+  const ext = getUrlPathExtension(cleanUrl);
   if (
     ['mp4', 'mkv', 'm4v', 'mov', 'webm', 'avi', 'mpg', 'mpeg', 'flv', 'ogg', 'mp3', 'aac'].includes(
       ext,
@@ -409,16 +485,24 @@ export function isStaticDirectMediaUrl(url: string): boolean {
   ) {
     return true;
   }
-  if (/\/direct\.mp4(\?|$)/i.test(url)) return true;
+  if (/\/direct\.mp4(\?|$)/i.test(cleanUrl)) return true;
   if (
-    /\/api\/stream\?[^#]*\bmode=(?:seg|portal)\b/i.test(url) &&
-    /\bext=(mp4|mkv|m4v|mov|webm|avi)\b/i.test(url)
+    /\/api\/stream\?[^#]*\bmode=(?:seg|portal)\b/i.test(cleanUrl) &&
+    /\bext=(mp4|mkv|m4v|mov|webm|avi)\b/i.test(cleanUrl)
   ) {
     return true;
   }
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(cleanUrl);
     if (/^\/(?:movie|series)\/[^/]+\/[^/]+\/[^/?#]+$/i.test(parsed.pathname)) {
+      return true;
+    }
+    if (
+      /(?:mycdn\.me|okcdn\.ru|vkuser\.net|vkuservideo\.net)$/i.test(parsed.hostname) &&
+      !parsed.pathname.toLowerCase().includes('.m3u8') &&
+      /(?:^|[?&])ct=0(?:&|$)/i.test(parsed.search) &&
+      !/(?:^|[?&])bytes=\d+-\d+/i.test(parsed.search)
+    ) {
       return true;
     }
   } catch {
@@ -428,17 +512,19 @@ export function isStaticDirectMediaUrl(url: string): boolean {
 }
 
 export function isHlsUrl(url: string): boolean {
-  if (getUrlPathExtension(url) === 'm3u8') return true;
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
+  if (/[?&#]izle_fmt=m3u8\b/i.test(cleanUrl)) return true;
+  if (getUrlPathExtension(cleanUrl) === 'm3u8') return true;
   if (
-    url.includes('/proxy.m3u8?') ||
-    url.includes('/m3u8?u=') ||
-    url.includes('mode=m3u8') ||
-    (url.includes('mode=portal') && url.includes('type=m3u8'))
+    cleanUrl.includes('/proxy.m3u8?') ||
+    cleanUrl.includes('/m3u8?u=') ||
+    cleanUrl.includes('mode=m3u8') ||
+    (cleanUrl.includes('mode=portal') && cleanUrl.includes('type=m3u8'))
   ) {
     return true;
   }
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(cleanUrl);
     return (
       /\.m3u8($|\/|[?&])/i.test(`${parsed.pathname}${parsed.search}`) ||
       /(?:^|[?&])(output|type|format|extension)=(m3u8|hls)(?:&|$)/i.test(parsed.search)
@@ -458,8 +544,9 @@ export function isMpegTsUrl(url: string): boolean {
     return true;
   }
 
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
   try {
-    const parsed = new URL(url);
+    const parsed = new URL(cleanUrl);
     const path = parsed.pathname;
     const search = parsed.search;
 
@@ -491,9 +578,10 @@ export function isExtensionlessIptvUrl(url: string): boolean {
   if (isKnownEmbedHost(url)) return false;
   if (isMpegTsUrl(url)) return true;
 
+  const { cleanUrl } = splitUrlAndInlinePipeMeta(url);
   try {
-    const parsed = new URL(url);
-    const ext = getUrlPathExtension(url);
+    const parsed = new URL(cleanUrl);
+    const ext = getUrlPathExtension(cleanUrl);
     const path = parsed.pathname.toLowerCase();
     const search = parsed.search;
 
