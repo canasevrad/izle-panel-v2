@@ -97,7 +97,9 @@ import {
   buildIptvVodProgressKey,
   discoverCrossServerLiveBackups,
   discoverCrossServerVodBackups,
+  buildShardedCompressedIptvCloudVaultPayloads,
   iptvRuntimeCache,
+  IPTV_VAULT_SHARD_DELIMITER,
   IPTV_VIRTUAL_SOURCE_PREFIX,
   isIptvVirtualSourceId,
   loadIptvVodProgressMap,
@@ -370,10 +372,19 @@ function AppWorkspace() {
     [sources],
   );
 
-  const iptvVaultSource = useMemo(
-    () => sources.find((source) => source.category === 'iptv_vault') ?? null,
-    [sources],
-  );
+  const combinedIptvVaultRaw = useMemo(() => {
+    const vaultRows = sources.filter(
+      (source) => source.category === 'iptv_vault' && Boolean(source.iptvVaultRaw),
+    );
+    if (vaultRows.length === 0) return undefined;
+    const sortedRows = [...vaultRows].sort((a, b) => {
+      const aIsShard = a.name.includes('Ek-') ? 1 : 0;
+      const bIsShard = b.name.includes('Ek-') ? 1 : 0;
+      if (aIsShard !== bIsShard) return aIsShard - bIsShard;
+      return a.name.localeCompare(b.name);
+    });
+    return sortedRows.map((r) => r.iptvVaultRaw!.trim()).join(IPTV_VAULT_SHARD_DELIMITER);
+  }, [sources]);
 
   const accessibleSources = useMemo(
     () =>
@@ -2562,40 +2573,91 @@ function AppWorkspace() {
     async (rawVaultJson: string): Promise<boolean> => {
       if (!isAdmin || storageMode !== 'cloud' || !supabase) return false;
 
-      const existingVault = sourcesRef.current.find((s) => s.category === 'iptv_vault');
-      if (existingVault) {
-        const res = await updateCloudSource(existingVault.id, {
-          name: 'IPTV Bulut Kasasi',
-          urls: [IPTV_VAULT_PLACEHOLDER_URL],
-          category: 'iptv_vault',
-          enabled: false,
-          iptvVaultRaw: rawVaultJson,
-        });
-        if (res.errorMessage) return false;
-        setSources((prev) =>
-          prev.map((item) =>
-            item.id === existingVault.id ? { ...item, iptvVaultRaw: rawVaultJson } : item,
-          ),
-        );
-        return true;
+      const compressedPayloads = await buildShardedCompressedIptvCloudVaultPayloads(rawVaultJson);
+      if (compressedPayloads.length === 0) return false;
+
+      const allExistingVaultRows = sourcesRef.current.filter((s) => s.category === 'iptv_vault');
+      const primaryExisting =
+        allExistingVaultRows.find((s) => !s.name.includes('Ek-')) ?? allExistingVaultRows[0] ?? null;
+      const shardExistingByName = new Map<string, StreamSource>();
+      for (const row of allExistingVaultRows) {
+        if (primaryExisting && row.id === primaryExisting.id) continue;
+        shardExistingByName.set(row.name.trim(), row);
       }
 
-      const sortOrder = supportsCloudOrdering ? sourcesRef.current.length + 1 : undefined;
-      const inserted = await insertCloudSource(
-        {
-          name: 'IPTV Bulut Kasasi',
-          urls: [IPTV_VAULT_PLACEHOLDER_URL],
-          category: 'iptv_vault',
-          enabled: false,
-          iptvVaultRaw: rawVaultJson,
-        },
-        sortOrder,
-      );
-      if (inserted.errorMessage || !inserted.source) return false;
-      setSources((prev) => {
-        if (prev.some((s) => s.id === inserted.source!.id)) return prev;
-        return [...prev, inserted.source!];
-      });
+      const updatedById = new Map<string, string>();
+      const newlyInserted: StreamSource[] = [];
+      const usedRowIds = new Set<string>();
+
+      for (let idx = 0; idx < compressedPayloads.length; idx += 1) {
+        const rowName = idx === 0 ? 'IPTV Bulut Kasasi' : `IPTV Bulut Kasasi Ek-${idx}`;
+        const rowPayload = compressedPayloads[idx];
+        const existingTarget = idx === 0 ? primaryExisting : shardExistingByName.get(rowName) ?? null;
+
+        if (existingTarget) {
+          usedRowIds.add(existingTarget.id);
+          if (existingTarget.iptvVaultRaw === rowPayload && existingTarget.name === rowName) {
+            continue;
+          }
+          const res = await updateCloudSource(existingTarget.id, {
+            name: rowName,
+            urls: [IPTV_VAULT_PLACEHOLDER_URL],
+            category: 'iptv_vault',
+            enabled: false,
+            iptvVaultRaw: rowPayload,
+          });
+          if (res.errorMessage) {
+            if (idx === 0) return false;
+            continue;
+          }
+          updatedById.set(existingTarget.id, rowPayload);
+        } else {
+          const sortOrder = supportsCloudOrdering
+            ? sourcesRef.current.length + newlyInserted.length + 1
+            : undefined;
+          const inserted = await insertCloudSource(
+            {
+              name: rowName,
+              urls: [IPTV_VAULT_PLACEHOLDER_URL],
+              category: 'iptv_vault',
+              enabled: false,
+              iptvVaultRaw: rowPayload,
+            },
+            sortOrder,
+          );
+          if (inserted.errorMessage || !inserted.source) {
+            if (idx === 0) return false;
+            continue;
+          }
+          usedRowIds.add(inserted.source.id);
+          newlyInserted.push(inserted.source);
+        }
+      }
+
+      const obsoleteRows = allExistingVaultRows.filter((r) => !usedRowIds.has(r.id));
+      for (const oldRow of obsoleteRows) {
+        await deleteCloudSource(oldRow.id);
+      }
+      const obsoleteIdSet = new Set(obsoleteRows.map((r) => r.id));
+
+      if (updatedById.size > 0 || newlyInserted.length > 0 || obsoleteIdSet.size > 0) {
+        setSources((prev) => {
+          const kept = prev
+            .filter((item) => !obsoleteIdSet.has(item.id))
+            .map((item) =>
+              updatedById.has(item.id)
+                ? { ...item, iptvVaultRaw: updatedById.get(item.id) }
+                : item,
+            );
+          for (const ins of newlyInserted) {
+            if (!kept.some((s) => s.id === ins.id)) {
+              kept.push(ins);
+            }
+          }
+          return kept;
+        });
+      }
+
       return true;
     },
     [isAdmin, storageMode, supportsCloudOrdering],
@@ -3857,7 +3919,7 @@ function AppWorkspace() {
             isTvMode={isTvMode}
             onToggleTvMode={toggleTvMode}
             storageMode={storageMode}
-            cloudVaultRaw={iptvVaultSource?.iptvVaultRaw}
+            cloudVaultRaw={combinedIptvVaultRaw}
             onPersistCloudVault={handlePersistIptvCloudVault}
             hasActiveIptvSession={Boolean(lastIptvLaunch)}
             canCastToTv={canCastToTv}

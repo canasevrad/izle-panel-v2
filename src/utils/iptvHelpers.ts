@@ -10,6 +10,12 @@ import {
   toBase64UrlUtf8,
   upgradeRawStreamUrlForHttpsPlayback,
 } from './huhuHelpers';
+import {
+  compressVaultTextToGzipTag,
+  decompressVaultTextIfGzipTag,
+  idbGetJson,
+  idbSetJson,
+} from './nightVaultIdb';
 import { isValidUrl, normalizeUrl } from './streamHelpers';
 
 const IPTV_SERVERS_STORAGE_KEY = 'stream-hub-iptv-servers-v1';
@@ -21,7 +27,11 @@ const IPTV_UI_SESSION_STORAGE_KEY = 'stream-hub-iptv-ui-session-v1';
 
 export const IPTV_VIRTUAL_SOURCE_PREFIX = '__iptv_virtual__:';
 export const MAX_IPTV_SERVERS_POOL = 1000;
-export const MAX_IPTV_FAVORITES_POOL = 500;
+export const MAX_IPTV_FAVORITES_POOL = 5000;
+export const IPTV_VAULT_SHARD_DELIMITER = '\n@@IZLE_VAULT_SHARD@@\n';
+const IDB_IPTV_FAVORITES_KEY = 'iptv-favorites-pool-v2';
+const CLOUD_NIGHT_MEMORY_SHARD_SIZE = 5000;
+const MAX_CLOUD_NIGHT_MEMORY_SHARDS = 10;
 export const MAX_IPTV_HUNTER_SOURCES_POOL = 120;
 
 export function isIptvVirtualSourceId(sourceId: string): boolean {
@@ -1335,6 +1345,22 @@ export function extractCleanChannelIdentity(rawName: string): {
   };
 }
 
+const GENERIC_SINGLE_CHANNEL_TOKENS = new Set([
+  'tv',
+  'kanal',
+  'channel',
+  'radio',
+  'radyo',
+  'muzik',
+  'music',
+  'spor',
+  'sport',
+  'sinema',
+  'film',
+  'live',
+  'stream',
+]);
+
 export function buildFavoriteCanonicalIdentityKey(
   kind: 'live' | 'vod',
   rawName: string,
@@ -1342,23 +1368,41 @@ export function buildFavoriteCanonicalIdentityKey(
   const trimmed = String(rawName || '').trim();
   if (!trimmed || isFakeSeparatorItemTitle(trimmed)) return '';
 
+  if (kind === 'vod') {
+    let v = foldAsciiChannelText(trimmed);
+    v = v.replace(/^(?:(?:tr|en|de|fr|it|es|kr|jp|us|uk|vip|vod|film|sinema|yerli|yabanci)\s*[:|\-•┃\]>]+\s*)+/i, '');
+    v = v.replace(/\[(?:4k|uhd|fhd|hd|sd|hevc|1080p|720p|tr|turkce|dual|multi|altyaz[a-z]*|dublaj)\]/gi, ' ');
+    v = v.replace(/\b(?:4k|uhd|2160p|1080p|fhd|720p|480p|hevc|h265|h264|x264|x265|webrip|web\s*dl|bluray|tr\s*dublaj|turkce\s*dublaj|tr\s*altyazili|turkce\s*altyazili|dublaj|altyazili)\b/gi, ' ');
+    const vodCore = v.replace(/[^a-z0-9]+/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!vodCore) return '';
+    return `vod::${vodCore}`;
+  }
+
   const { cleanQuery } = extractCleanChannelIdentity(trimmed);
   if (!cleanQuery) return '';
 
   let tokens = cleanQuery.split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return '';
 
-  if (kind === 'live') {
-    if (tokens.length >= 3 && tokens[tokens.length - 1] === 'tv') {
-      tokens = tokens.slice(0, -1);
-    } else if (
-      tokens.length === 2 &&
-      tokens[1] === 'tv' &&
-      ACRONYM_STRIP_TRAILING_TV_SET.has(tokens[0])
-    ) {
-      tokens = [tokens[0]];
-    } else if (tokens.length === 2 && tokens[0] === 'now' && tokens[1] === 'tv') {
-      tokens = ['now'];
+  if (tokens.length >= 3 && tokens[tokens.length - 1] === 'tv') {
+    tokens = tokens.slice(0, -1);
+  } else if (
+    tokens.length === 2 &&
+    tokens[1] === 'tv' &&
+    ACRONYM_STRIP_TRAILING_TV_SET.has(tokens[0])
+  ) {
+    tokens = [tokens[0]];
+  } else if (tokens.length === 2 && tokens[0] === 'now' && tokens[1] === 'tv') {
+    tokens = ['now'];
+  }
+
+  if (tokens.length === 1 && GENERIC_SINGLE_CHANNEL_TOKENS.has(tokens[0])) {
+    const rawFolded = foldAsciiChannelText(trimmed)
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (rawFolded.length >= 2) {
+      return `${kind}::${rawFolded}`;
     }
   }
 
@@ -1458,23 +1502,82 @@ export function deduplicateFavoritesByCanonicalIdentity(
   return mergedList.slice(0, MAX_IPTV_FAVORITES_POOL);
 }
 
+let authoritativeFavoritesRam: IptvFavoriteItem[] | null = null;
+let favoritesIdbHydrationStarted = false;
+
+function writeFavoritesToBrowserStorages(list: IptvFavoriteItem[]): void {
+  const bounded = list.slice(0, MAX_IPTV_FAVORITES_POOL);
+  authoritativeFavoritesRam = bounded;
+  if (typeof window === 'undefined') return;
+
+  void idbSetJson(IDB_IPTV_FAVORITES_KEY, bounded);
+
+  const serialized = JSON.stringify(bounded);
+  try {
+    localStorage.setItem(IPTV_FAVORITES_STORAGE_KEY, serialized);
+  } catch {
+    try {
+      localStorage.removeItem('stream-hub-night-filter-badge-mem-v6');
+      localStorage.removeItem('stream-hub-night-filter-pool-cache-v1');
+      localStorage.removeItem('stream-hub-night-fastboot-v1');
+      localStorage.setItem(IPTV_FAVORITES_STORAGE_KEY, serialized);
+    } catch {
+      // IndexedDB and authoritativeFavoritesRam retain full 5,000 list
+    }
+  }
+}
+
 export function loadIptvFavorites(): IptvFavoriteItem[] {
+  if (authoritativeFavoritesRam !== null) {
+    return authoritativeFavoritesRam;
+  }
   if (typeof window === 'undefined') return [];
   try {
     const raw = localStorage.getItem(IPTV_FAVORITES_STORAGE_KEY);
-    if (!raw) return [];
+    if (!raw) {
+      authoritativeFavoritesRam = [];
+      return [];
+    }
     const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
+    if (!Array.isArray(parsed)) {
+      authoritativeFavoritesRam = [];
+      return [];
+    }
     const valid = parsed.filter(
       (x): x is IptvFavoriteItem =>
         Boolean(
           x && typeof x === 'object' && typeof (x as IptvFavoriteItem).favKey === 'string',
         ),
     );
-    return deduplicateFavoritesByCanonicalIdentity(valid);
+    const deduped = deduplicateFavoritesByCanonicalIdentity(valid);
+    authoritativeFavoritesRam = deduped;
+    return deduped;
   } catch {
+    authoritativeFavoritesRam = [];
     return [];
   }
+}
+
+export function hydrateIptvFavoritesFromIdb(
+  onUpdated?: (merged: IptvFavoriteItem[]) => void,
+): void {
+  if (typeof window === 'undefined' || favoritesIdbHydrationStarted) return;
+  favoritesIdbHydrationStarted = true;
+  void idbGetJson<IptvFavoriteItem[]>(IDB_IPTV_FAVORITES_KEY).then((idbList) => {
+    if (!Array.isArray(idbList) || idbList.length === 0) {
+      const cur = loadIptvFavorites();
+      if (cur.length > 0) {
+        void idbSetJson(IDB_IPTV_FAVORITES_KEY, cur);
+      }
+      return;
+    }
+    const cur = loadIptvFavorites();
+    if (idbList.length > cur.length) {
+      const merged = deduplicateFavoritesByCanonicalIdentity([...cur, ...idbList]);
+      writeFavoritesToBrowserStorages(merged);
+      onUpdated?.(merged);
+    }
+  });
 }
 
 export function doesFavoriteMatchCandidate(
@@ -1501,30 +1604,25 @@ export function doesFavoriteMatchCandidate(
 
 export function toggleIptvFavoriteItem(
   item: Omit<IptvFavoriteItem, 'addedAt'>,
+  currentListOverride?: ReadonlyArray<IptvFavoriteItem>,
 ): IptvFavoriteItem[] {
-  const current = loadIptvFavorites();
-  const exists = current.some((f) => doesFavoriteMatchCandidate(f, item));
+  const baseList = currentListOverride ? [...currentListOverride] : loadIptvFavorites();
+  const exists = baseList.some((f) => doesFavoriteMatchCandidate(f, item));
   const canonicalId = buildFavoriteCanonicalIdentityKey(item.kind, item.name);
   const stableFavKey = canonicalId ? `id:${canonicalId}` : item.favKey;
 
   const next = exists
-    ? current.filter((f) => !doesFavoriteMatchCandidate(f, item))
+    ? baseList.filter((f) => !doesFavoriteMatchCandidate(f, item))
     : [
         enrichIptvFavoriteItem({
           ...item,
           favKey: stableFavKey,
           ...(canonicalId ? { canonicalId } : {}),
         }),
-        ...current,
+        ...baseList,
       ].slice(0, MAX_IPTV_FAVORITES_POOL);
 
-  if (typeof window !== 'undefined') {
-    try {
-      localStorage.setItem(IPTV_FAVORITES_STORAGE_KEY, JSON.stringify(next));
-    } catch {
-      // Ignore
-    }
-  }
+  writeFavoritesToBrowserStorages(next);
   return next;
 }
 
@@ -5515,16 +5613,8 @@ export function absorbCatalogItemsIntoFavorites(
 }
 
 export function saveIptvFavorites(favorites: IptvFavoriteItem[]): void {
-  if (typeof window === 'undefined') return;
-  try {
-    const deduped = deduplicateFavoritesByCanonicalIdentity(favorites);
-    localStorage.setItem(
-      IPTV_FAVORITES_STORAGE_KEY,
-      JSON.stringify(deduped.slice(0, MAX_IPTV_FAVORITES_POOL)),
-    );
-  } catch {
-    // Ignore storage quota errors
-  }
+  const deduped = deduplicateFavoritesByCanonicalIdentity(favorites);
+  writeFavoritesToBrowserStorages(deduped);
 }
 
 export function serializeIptvCloudVault(input: {
@@ -5564,14 +5654,19 @@ export function serializeIptvCloudVault(input: {
     hunterSources: input.hunterSources.slice(0, MAX_IPTV_HUNTER_SOURCES_POOL),
     favorites: input.favorites.slice(0, MAX_IPTV_FAVORITES_POOL),
     ...(input.nightMemory && input.nightMemory.length > 0
-      ? { nightMemory: input.nightMemory.slice(0, 3500) }
+      ? {
+          nightMemory: input.nightMemory.slice(
+            0,
+            CLOUD_NIGHT_MEMORY_SHARD_SIZE * MAX_CLOUD_NIGHT_MEMORY_SHARDS,
+          ),
+        }
       : {}),
     ...(input.vodProgress && Object.keys(input.vodProgress).length > 0
       ? {
           vodProgress: Object.fromEntries(
             Object.entries(input.vodProgress)
               .sort((a, b) => (b[1]?.ts || 0) - (a[1]?.ts || 0))
-              .slice(0, 350),
+              .slice(0, 1000),
           ),
         }
       : {}),
@@ -5663,6 +5758,122 @@ export function parseIptvCloudVault(rawJson?: string | null): IptvCloudVaultPayl
   } catch {
     return null;
   }
+}
+
+type IptvCloudVaultNightShardPayload = {
+  version: 1;
+  isNightShard: true;
+  shardIndex: number;
+  updatedAt: number;
+  nightMemory: IptvCloudVaultNightEntry[];
+};
+
+export async function buildShardedCompressedIptvCloudVaultPayloads(
+  rawFullVaultJson: string,
+): Promise<string[]> {
+  const fullParsed = parseIptvCloudVault(rawFullVaultJson);
+  if (!fullParsed) {
+    return [await compressVaultTextToGzipTag(rawFullVaultJson)];
+  }
+
+  const allNight = fullParsed.nightMemory ?? [];
+  const primaryNight = allNight.slice(0, CLOUD_NIGHT_MEMORY_SHARD_SIZE);
+  const primaryObj: IptvCloudVaultPayload = {
+    ...fullParsed,
+    ...(primaryNight.length > 0 ? { nightMemory: primaryNight } : {}),
+  };
+  if (primaryNight.length === 0) {
+    delete primaryObj.nightMemory;
+  }
+
+  const outShards: string[] = [await compressVaultTextToGzipTag(JSON.stringify(primaryObj))];
+
+  for (
+    let offset = CLOUD_NIGHT_MEMORY_SHARD_SIZE, sIdx = 1;
+    offset < allNight.length && sIdx < MAX_CLOUD_NIGHT_MEMORY_SHARDS;
+    offset += CLOUD_NIGHT_MEMORY_SHARD_SIZE, sIdx += 1
+  ) {
+    const slice = allNight.slice(offset, offset + CLOUD_NIGHT_MEMORY_SHARD_SIZE);
+    if (slice.length === 0) break;
+    const shardObj: IptvCloudVaultNightShardPayload = {
+      version: 1,
+      isNightShard: true,
+      shardIndex: sIdx,
+      updatedAt: fullParsed.updatedAt,
+      nightMemory: slice,
+    };
+    outShards.push(await compressVaultTextToGzipTag(JSON.stringify(shardObj)));
+  }
+
+  return outShards;
+}
+
+export async function parseCombinedIptvCloudVaultAsync(
+  combinedRaw?: string | null,
+): Promise<IptvCloudVaultPayload | null> {
+  if (!combinedRaw || typeof combinedRaw !== 'string' || !combinedRaw.trim()) {
+    return null;
+  }
+
+  const rawParts = combinedRaw
+    .split(IPTV_VAULT_SHARD_DELIMITER)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (rawParts.length === 0) return null;
+
+  let primaryVault: IptvCloudVaultPayload | null = null;
+  const extraShards: Array<{ shardIndex: number; entries: IptvCloudVaultNightEntry[] }> = [];
+
+  for (const part of rawParts) {
+    const plainJson = await decompressVaultTextIfGzipTag(part);
+    if (!plainJson) continue;
+    try {
+      const rawObj = JSON.parse(plainJson) as {
+        isNightShard?: boolean;
+        shardIndex?: number;
+        nightMemory?: unknown[];
+      };
+      if (rawObj && rawObj.isNightShard && Array.isArray(rawObj.nightMemory)) {
+        const validEntries = rawObj.nightMemory.filter(
+          (x): x is IptvCloudVaultNightEntry =>
+            Boolean(
+              x &&
+                typeof x === 'object' &&
+                typeof (x as IptvCloudVaultNightEntry).ti === 'string' &&
+                ((x as IptvCloudVaultNightEntry).tr === 'intense' ||
+                  (x as IptvCloudVaultNightEntry).tr === 'explicit_scene' ||
+                  (x as IptvCloudVaultNightEntry).tr === 'seductive'),
+            ),
+        );
+        extraShards.push({
+          shardIndex: typeof rawObj.shardIndex === 'number' ? rawObj.shardIndex : 99,
+          entries: validEntries,
+        });
+        continue;
+      }
+    } catch {
+      continue;
+    }
+
+    const asPrimary = parseIptvCloudVault(plainJson);
+    if (asPrimary && (!primaryVault || asPrimary.updatedAt >= primaryVault.updatedAt)) {
+      primaryVault = asPrimary;
+    }
+  }
+
+  if (!primaryVault) return null;
+  if (extraShards.length === 0) return primaryVault;
+
+  extraShards.sort((a, b) => a.shardIndex - b.shardIndex);
+  const combinedNight: IptvCloudVaultNightEntry[] = [...(primaryVault.nightMemory ?? [])];
+  for (const sh of extraShards) {
+    combinedNight.push(...sh.entries);
+  }
+
+  return {
+    ...primaryVault,
+    ...(combinedNight.length > 0 ? { nightMemory: combinedNight } : {}),
+  };
 }
 
 const SERIES_EPISODE_GUARD_RE = /\bS\d{1,2}\s*E\d{1,3}\b|\b\d{1,2}\.\s*Bolum\b/i;

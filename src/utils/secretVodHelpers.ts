@@ -12,12 +12,20 @@ import {
   type IptvCatalogItem,
   type IptvServerEntry,
 } from './iptvHelpers';
+import { idbGetJson, idbSetJson } from './nightVaultIdb';
 
 // Yerel anahtar isimleri tamamen masum ve gizlidir ("night-filter"); hicbir yerde acik metin birakmaz!
 const SECRET_NIGHT_PIN_HASH_KEY = 'stream-hub-night-filter-guard-v1';
 const SECRET_NIGHT_SAVED_VODS_KEY = 'stream-hub-night-filter-items-v1';
 const SECRET_NIGHT_SCAN_CACHE_KEY = 'stream-hub-night-filter-pool-cache-v1';
-const SECRET_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v6';
+const LEGACY_NIGHT_BADGE_MEMORY_KEY = 'stream-hub-night-filter-badge-mem-v6';
+const FASTBOOT_NIGHT_BADGE_PREVIEW_KEY = 'stream-hub-night-fastboot-v1';
+const IDB_NIGHT_BADGE_MEMORY_KEY = 'night-badge-memory-v7';
+const IDB_SECRET_POOL_CACHE_KEY = 'secret-adult-pool-cache-v2';
+
+export const MAX_CLOUD_NIGHT_MEMORY_ENTRIES = 50_000;
+const MAX_LOCAL_POSITIVE_NIGHT_RECORDS = 75_000;
+const MAX_LOCAL_CLEAN_NIGHT_RECORDS = 175_000;
 const SECRET_NIGHT_PROGRESS_KEY = 'stream-hub-night-filter-prog-v1';
 const SECRET_NIGHT_AUTOLOCK_BLUR_KEY = 'stream-hub-night-filter-blur-lock-v1';
 const SECRET_TMDB_CUSTOM_KEY = 'stream-hub-tmdb-key-v1';
@@ -156,20 +164,58 @@ export type SecretSavedVodEntry = {
   addedAt: number;
 };
 
-// IPTV sunucularindaki +18 / Adult / Erotik / XXX klasor ve iceriklerini yakalayan kapsamli desen:
-const EXPLICIT_ADULT_FOLDER_REGEX =
-  /(?:\b(?:adult|adults|xxx|18\+|\+18|erotik|erotic|erotica|nsfw|porn|porno|mature|for\s*adults|yetiskin|onlyfans|playboy|penthouse|brazzers|dorcel|private|vixen|tushy|blacked|wicked|vivid|bangbros|naughty\s*america|reality\s*kings|evil\s*angel)\b)/i;
+// IPTV sunucularindaki +18 / Adult / Erotik / XXX / Yetiskin klasorlerini (Turkce İ/Ş harf katlamali ve +18 sinir hatasiz!) yakalayan desen:
+const EXPLICIT_ADULT_PLUS18_TOKEN_RE = /(?:^|[^a-z0-9])(?:\+\s*18|18\s*\+)(?:$|[^a-z0-9])/i;
+const EXPLICIT_ADULT_FOLDER_WORDS_RE =
+  /\b(?:adult|adults|xxx|erotik|erotic|erotica|nsfw|porn|porno|for\s*adults|yetiskin|yetiskinler|onlyfans|playboy|penthouse|brazzers|dorcel|vixen|tushy|blacked|vivid|bangbros|naughty\s*america|reality\s*kings|evil\s*angel|jav|hentai)\b/i;
+const EXPLICIT_ADULT_ITEM_TITLE_WORDS_RE =
+  /\b(?:xxx|porn|porno|onlyfans|brazzers|dorcel|vixen|tushy|blacked|bangbros|naughty\s*america|reality\s*kings|evil\s*angel|jav\s*uncensored)\b/i;
 
-export function isExplicitAdultFolderName(folderName: string): boolean {
-  const s = String(folderName || '').trim();
-  if (!s) return false;
-  return EXPLICIT_ADULT_FOLDER_REGEX.test(s);
+function foldAdultCheckAscii(raw: string): string {
+  return String(raw || '')
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
 }
 
-export function isExplicitAdultCatalogItem(item: Pick<IptvCatalogItem, 'name' | 'group'>): boolean {
+export function isExplicitAdultFolderName(folderName: string): boolean {
+  const folded = foldAdultCheckAscii(folderName).trim();
+  if (!folded) return false;
   return (
-    isExplicitAdultFolderName(item.group || '') || isExplicitAdultFolderName(item.name || '')
+    EXPLICIT_ADULT_PLUS18_TOKEN_RE.test(folded) || EXPLICIT_ADULT_FOLDER_WORDS_RE.test(folded)
   );
+}
+
+export function isExplicitAdultCatalogItem(
+  item: Pick<IptvCatalogItem, 'name' | 'group'> & { isAdult?: boolean },
+): boolean {
+  if (item.isAdult) return true;
+  if (isExplicitAdultFolderName(item.group || '')) return true;
+  const foldedTitle = foldAdultCheckAscii(item.name || '').trim();
+  if (!foldedTitle) return false;
+  return (
+    EXPLICIT_ADULT_PLUS18_TOKEN_RE.test(foldedTitle) ||
+    EXPLICIT_ADULT_ITEM_TITLE_WORDS_RE.test(foldedTitle)
+  );
+}
+
+function isLegacySyntheticAdultFolderRecord(rec: {
+  shieldTags?: string[];
+  overviewTr?: string;
+}): boolean {
+  if (Array.isArray(rec.shieldTags) && rec.shieldTags.includes('Yetiskin (+18) Yapim')) {
+    return true;
+  }
+  const ov = String(rec.overviewTr || '');
+  return ov.includes('koleksiyonunda yer alan yetiskin (+18) yapim');
 }
 
 async function sha256HexBrowser(rawInput: string): Promise<string> {
@@ -354,13 +400,19 @@ export function saveCachedSecretVodPool(
   matchedServerCount: number,
 ): void {
   if (typeof window === 'undefined' || items.length === 0) return;
+  const fullPayload: CachedSecretVodPoolSnapshot = {
+    items: items.slice(0, 2500),
+    matchedServerCount,
+    scannedAt: Date.now(),
+  };
+  void idbSetJson(IDB_SECRET_POOL_CACHE_KEY, fullPayload);
   try {
-    const payload: CachedSecretVodPoolSnapshot = {
-      items: items.slice(0, 1200),
+    const lightPayload: CachedSecretVodPoolSnapshot = {
+      items: items.slice(0, 80),
       matchedServerCount,
-      scannedAt: Date.now(),
+      scannedAt: fullPayload.scannedAt,
     };
-    const jsonText = JSON.stringify(payload);
+    const jsonText = JSON.stringify(lightPayload);
     const bytes = new TextEncoder().encode(jsonText);
     let binary = '';
     for (let i = 0; i < bytes.length; i += 1) {
@@ -368,7 +420,11 @@ export function saveCachedSecretVodPool(
     }
     localStorage.setItem(SECRET_NIGHT_SCAN_CACHE_KEY, btoa(binary));
   } catch {
-    // Ignore storage quota errors
+    try {
+      localStorage.removeItem(SECRET_NIGHT_SCAN_CACHE_KEY);
+    } catch {
+      // Ignore
+    }
   }
 }
 
@@ -654,10 +710,33 @@ function tierToBadgeText(tier: NeIzlesemNightTier): string {
 }
 
 let nightMemoryLoadedOnce = false;
+let nightMemoryIdbHydrated = false;
+let persistNightTimerId: number | null = null;
+const nightMemoryListeners = new Set<() => void>();
 const nightMemoryRecordsById = new Map<string, StoredVodNightMemoryRecord>();
 const nightMemoryIndexByToken = new Map<string, StoredVodNightMemoryRecord>();
 
+function emitNightMemoryHydrated(): void {
+  for (const fn of nightMemoryListeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function subscribeNightBadgeMemoryHydrated(listener: () => void): () => void {
+  nightMemoryListeners.add(listener);
+  return () => {
+    nightMemoryListeners.delete(listener);
+  };
+}
+
 function indexSingleNightRecordInRam(rec: StoredVodNightMemoryRecord): void {
+  if (isLegacySyntheticAdultFolderRecord(rec)) {
+    return;
+  }
   const k = rec.kind;
   const isPositive = rec.tier !== 'clean';
 
@@ -708,54 +787,130 @@ function indexSingleNightRecordInRam(rec: StoredVodNightMemoryRecord): void {
   }
 }
 
+function flushNightMemoryToStorageNow(): void {
+  if (typeof window === 'undefined') return;
+  const positives: StoredVodNightMemoryRecord[] = [];
+  const cleans: StoredVodNightMemoryRecord[] = [];
+
+  for (const rec of nightMemoryRecordsById.values()) {
+    if (isLegacySyntheticAdultFolderRecord(rec)) continue;
+    if (rec.tier !== 'clean') positives.push(rec);
+    else cleans.push(rec);
+  }
+
+  positives.sort((a, b) => b.updatedAt - a.updatedAt);
+  cleans.sort((a, b) => b.updatedAt - a.updatedAt);
+
+  const boundedForIdb = [
+    ...positives.slice(0, MAX_LOCAL_POSITIVE_NIGHT_RECORDS),
+    ...cleans.slice(0, MAX_LOCAL_CLEAN_NIGHT_RECORDS),
+  ];
+
+  void idbSetJson(IDB_NIGHT_BADGE_MEMORY_KEY, boundedForIdb);
+
+  try {
+    localStorage.removeItem(LEGACY_NIGHT_BADGE_MEMORY_KEY);
+    const previewSlice = positives.slice(0, 900);
+    localStorage.setItem(FASTBOOT_NIGHT_BADGE_PREVIEW_KEY, JSON.stringify(previewSlice));
+  } catch {
+    try {
+      localStorage.removeItem(FASTBOOT_NIGHT_BADGE_PREVIEW_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
 function persistNightMemoryToLocalStorage(): void {
   if (typeof window === 'undefined') return;
-  try {
-    const allRecords = Array.from(nightMemoryRecordsById.values())
-      .sort((a, b) => {
-        const posA = a.tier !== 'clean' ? 1 : 0;
-        const posB = b.tier !== 'clean' ? 1 : 0;
-        if (posA !== posB) return posB - posA;
-        return b.updatedAt - a.updatedAt;
-      })
-      .slice(0, 30000);
-
-    const jsonText = JSON.stringify(allRecords);
-    const bytes = new TextEncoder().encode(jsonText);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    localStorage.setItem(SECRET_NIGHT_BADGE_MEMORY_KEY, btoa(binary));
-  } catch {
-    // Ignore storage quota errors
+  if (persistNightTimerId !== null) {
+    window.clearTimeout(persistNightTimerId);
   }
+  persistNightTimerId = window.setTimeout(() => {
+    persistNightTimerId = null;
+    flushNightMemoryToStorageNow();
+  }, 420);
 }
 
 export function ensureNightBadgeMemoryHydrated(): void {
   if (nightMemoryLoadedOnce || typeof window === 'undefined') return;
   nightMemoryLoadedOnce = true;
+
+  let migratedFromLegacyLocalStorage = false;
+
   try {
-    const encoded = localStorage.getItem(SECRET_NIGHT_BADGE_MEMORY_KEY);
-    if (!encoded) return;
-    const binary = atob(encoded);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i += 1) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-    if (!Array.isArray(parsed)) return;
-    for (const raw of parsed) {
-      if (
-        raw &&
-        typeof raw === 'object' &&
-        typeof (raw as StoredVodNightMemoryRecord).id === 'string'
-      ) {
-        indexSingleNightRecordInRam(raw as StoredVodNightMemoryRecord);
+    const fastRaw = localStorage.getItem(FASTBOOT_NIGHT_BADGE_PREVIEW_KEY);
+    if (fastRaw) {
+      const fastParsed: unknown = JSON.parse(fastRaw);
+      if (Array.isArray(fastParsed)) {
+        for (const raw of fastParsed) {
+          if (
+            raw &&
+            typeof raw === 'object' &&
+            typeof (raw as StoredVodNightMemoryRecord).id === 'string'
+          ) {
+            indexSingleNightRecordInRam(raw as StoredVodNightMemoryRecord);
+          }
+        }
       }
     }
   } catch {
-    // Ignore corrupted cache
+    // Ignore
+  }
+
+  try {
+    const legacyEncoded = localStorage.getItem(LEGACY_NIGHT_BADGE_MEMORY_KEY);
+    if (legacyEncoded) {
+      const binary = atob(legacyEncoded);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (Array.isArray(parsed)) {
+        for (const raw of parsed) {
+          if (
+            raw &&
+            typeof raw === 'object' &&
+            typeof (raw as StoredVodNightMemoryRecord).id === 'string'
+          ) {
+            indexSingleNightRecordInRam(raw as StoredVodNightMemoryRecord);
+            migratedFromLegacyLocalStorage = true;
+          }
+        }
+      }
+      localStorage.removeItem(LEGACY_NIGHT_BADGE_MEMORY_KEY);
+    }
+  } catch {
+    try {
+      localStorage.removeItem(LEGACY_NIGHT_BADGE_MEMORY_KEY);
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (!nightMemoryIdbHydrated) {
+    void idbGetJson<StoredVodNightMemoryRecord[]>(IDB_NIGHT_BADGE_MEMORY_KEY).then((idbList) => {
+      nightMemoryIdbHydrated = true;
+      let addedCount = 0;
+      if (Array.isArray(idbList)) {
+        for (const rec of idbList) {
+          if (rec && typeof rec === 'object' && typeof rec.id === 'string') {
+            const prevSize = nightMemoryRecordsById.size;
+            indexSingleNightRecordInRam(rec);
+            if (nightMemoryRecordsById.size > prevSize || rec.tier !== 'clean') {
+              addedCount += 1;
+            }
+          }
+        }
+      }
+      if (migratedFromLegacyLocalStorage) {
+        flushNightMemoryToStorageNow();
+      }
+      if (addedCount > 0 || migratedFromLegacyLocalStorage) {
+        emitNightMemoryHydrated();
+      }
+    });
   }
 }
 
@@ -851,10 +1006,11 @@ export function exportNightMemoryForCloudVault(): CompactCloudNightBadgeEntry[] 
   ensureNightBadgeMemoryHydrated();
   const positive = Array.from(nightMemoryRecordsById.values())
     .filter(
-      (r): r is StoredVodNightMemoryRecord & { tier: NeIzlesemNightTier } => r.tier !== 'clean',
+      (r): r is StoredVodNightMemoryRecord & { tier: NeIzlesemNightTier } =>
+        r.tier !== 'clean' && !isLegacySyntheticAdultFolderRecord(r),
     )
     .sort((a, b) => b.updatedAt - a.updatedAt)
-    .slice(0, 3500);
+    .slice(0, MAX_CLOUD_NIGHT_MEMORY_ENTRIES);
 
   return positive.map((r) => ({
     k: r.kind === 'series' ? 's' : 'v',
@@ -880,6 +1036,9 @@ export function mergeCloudNightMemoryEntries(
 
   for (const c of entries) {
     if (!c || !c.ti || (c.tr !== 'intense' && c.tr !== 'explicit_scene' && c.tr !== 'seductive')) {
+      continue;
+    }
+    if (isLegacySyntheticAdultFolderRecord({ shieldTags: c.st, overviewTr: c.ov })) {
       continue;
     }
     const kind: 'vod' | 'series' = c.k === 's' ? 'series' : 'vod';

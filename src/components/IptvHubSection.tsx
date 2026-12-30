@@ -60,7 +60,9 @@ import {
   mergeCloudIptvVodProgress,
   organizeIptvServerPool,
   parseBulkHunterTargetsInput,
-  parseIptvCloudVault,
+  deduplicateFavoritesByCanonicalIdentity,
+  hydrateIptvFavoritesFromIdb,
+  parseCombinedIptvCloudVaultAsync,
   parsePastedIptvInput,
   parseRawM3uToFoldersAndItems,
   prepareIptvStreamUrlsForPlayer,
@@ -105,6 +107,9 @@ import {
   exportNightMemoryForCloudVault,
   fetchVodNightBadgesBatchClient,
   getNightBadgeVisualClasses,
+  isExplicitAdultCatalogItem,
+  isExplicitAdultFolderName,
+  subscribeNightBadgeMemoryHydrated,
   isExplicitAdultCatalogItem,
   isExplicitAdultFolderName,
   lockSecretVodRuntimeSession,
@@ -475,23 +480,6 @@ export function IptvHubSection({
     setIsSecretModalOpenState(false);
   }, []);
 
-  const readNightBadgeForCatalogItem = useCallback(
-    (item: IptvCatalogItem): VodNightBadgeInfo | null => {
-      if (!isSecretSessionUnlocked || (item.kind !== 'vod' && item.kind !== 'series')) {
-        return null;
-      }
-      if (isFakeSeparatorItemTitle(item.name)) return null;
-      if (nightBadgeVersion < 0) return null;
-      const status = lookupVodNightMemoryStatus({
-        kind: item.kind,
-        name: item.name,
-        year: item.year,
-        tmdbId: item.tmdbId,
-      });
-      return status ?? null;
-    },
-    [isSecretSessionUnlocked, nightBadgeVersion],
-  );
   const isBackgroundRebindingFavsRef = useRef<boolean>(false);
   const [folderSearch, setFolderSearchState] = useState<string>(iptvRuntimeCache.folderSearch);
   const [itemSearch, setItemSearchState] = useState<string>(iptvRuntimeCache.itemSearch);
@@ -516,6 +504,45 @@ export function IptvHubSection({
   // Tum Sunucularda Ortak Arama (Global Search) Durumlari (Konum & Sonuc Hafizali)
   const [isGlobalSearchActive, setIsGlobalSearchActive] = useState<boolean>(
     () => iptvRuntimeCache.globalSearch.isActive,
+  );
+
+  const activeSelectedFolderName = useMemo(() => {
+    if (!selectedFolderId || selectedFolderId === '__all__') return '';
+    return folders.find((f) => f.id === selectedFolderId)?.name || '';
+  }, [folders, selectedFolderId]);
+
+  const isCurrentFolderExplicitAdult = useMemo(
+    () => Boolean(activeSelectedFolderName && isExplicitAdultFolderName(activeSelectedFolderName)),
+    [activeSelectedFolderName],
+  );
+
+  const readNightBadgeForCatalogItem = useCallback(
+    (item: IptvCatalogItem): VodNightBadgeInfo | null => {
+      if (!isSecretSessionUnlocked || (item.kind !== 'vod' && item.kind !== 'series')) {
+        return null;
+      }
+      if (!isGlobalSearchActive && isCurrentFolderExplicitAdult) {
+        return null;
+      }
+      if (isExplicitAdultCatalogItem(item)) {
+        return null;
+      }
+      if (isFakeSeparatorItemTitle(item.name)) return null;
+      if (nightBadgeVersion < 0) return null;
+      const status = lookupVodNightMemoryStatus({
+        kind: item.kind,
+        name: item.name,
+        year: item.year,
+        tmdbId: item.tmdbId,
+      });
+      return status ?? null;
+    },
+    [
+      isCurrentFolderExplicitAdult,
+      isGlobalSearchActive,
+      isSecretSessionUnlocked,
+      nightBadgeVersion,
+    ],
   );
   const [globalSearchInput, setGlobalSearchInput] = useState<string>(
     () => iptvRuntimeCache.globalSearch.inputQuery,
@@ -688,6 +715,13 @@ export function IptvHubSection({
 
   useEffect(() => {
     ensureNightBadgeMemoryHydrated();
+    const unsubNight = subscribeNightBadgeMemoryHydrated(() => {
+      setNightBadgeVersion((v) => v + 1);
+    });
+    hydrateIptvFavoritesFromIdb((mergedFavs) => {
+      setIptvFavorites(mergedFavs);
+    });
+    return unsubNight;
   }, []);
 
   useEffect(() => {
@@ -710,93 +744,117 @@ export function IptvHubSection({
     };
   }, []);
 
-  // PC / S23 Ultra <-> LG OLED55C34LA Bulut IPTV Kasasi Senkronu
+  // PC / S23 Ultra <-> LG OLED55C34LA Bulut IPTV Kasasi Senkronu (v55: Gzip + 10-Parcali 50.000 Gece Hafizasi + 5.000 Favori!)
   useEffect(() => {
     if (storageMode !== 'cloud') return;
+    let cancelled = false;
 
-    const incomingVault = parseIptvCloudVault(cloudVaultRaw);
-    if (!incomingVault) {
-      // Bulutta henuz kasa yoksa ve bu cihazda (PC) kayitli uzak sunucu / kaynak varsa bir kez otomatik buluta yukle!
-      if (!initialCloudSeedDoneRef.current && persistCloudVaultRef.current) {
-        const hasLocalRemoteData =
-          serversLatestRef.current.some((s) => s.kind !== 'local-m3u') ||
-          hunterLatestRef.current.length > 0 ||
-          favoritesLatestRef.current.length > 0;
-        if (hasLocalRemoteData) {
-          initialCloudSeedDoneRef.current = true;
-          scheduleCloudVaultPush();
+    void (async () => {
+      const incomingVault = await parseCombinedIptvCloudVaultAsync(cloudVaultRaw);
+      if (cancelled) return;
+
+      if (!incomingVault) {
+        if (!initialCloudSeedDoneRef.current && persistCloudVaultRef.current) {
+          const hasLocalRemoteData =
+            serversLatestRef.current.some((s) => s.kind !== 'local-m3u') ||
+            hunterLatestRef.current.length > 0 ||
+            favoritesLatestRef.current.length > 0;
+          if (hasLocalRemoteData) {
+            initialCloudSeedDoneRef.current = true;
+            scheduleCloudVaultPush();
+          }
         }
-      }
-      return;
-    }
-
-    const localRemoteServers = serversLatestRef.current.filter((s) => s.kind !== 'local-m3u');
-    const localHasNoRemoteServers = localRemoteServers.length === 0;
-    const isNewerVault =
-      incomingVault.updatedAt > lastAppliedVaultTsRef.current ||
-      (localHasNoRemoteServers && incomingVault.servers.length > 0);
-
-    if (incomingVault.nightMemory && incomingVault.nightMemory.length > 0) {
-      const mergedNight = mergeCloudNightMemoryEntries(incomingVault.nightMemory);
-      if (mergedNight) {
-        setNightBadgeVersion((v) => v + 1);
-      }
-    }
-    if (incomingVault.vodProgress) {
-      const progRes = mergeCloudIptvVodProgress(incomingVault.vodProgress);
-      if (progRes.changed) {
-        setVodProgressMap(progRes.merged);
-      }
-    }
-
-    if (!isNewerVault) {
-      const localNightCount = exportNightMemoryForCloudVault().length;
-      const cloudNightCount = incomingVault.nightMemory?.length ?? 0;
-      if (
-        !initialCloudSeedDoneRef.current &&
-        persistCloudVaultRef.current &&
-        (localRemoteServers.length > incomingVault.servers.length ||
-          localNightCount > cloudNightCount)
-      ) {
-        initialCloudSeedDoneRef.current = true;
-        scheduleCloudVaultPush();
         return;
       }
-      setCloudSyncState('synced');
-      return;
-    }
 
-    lastAppliedVaultTsRef.current = incomingVault.updatedAt;
-    setLocalIptvVaultUpdatedAt(incomingVault.updatedAt);
+      const localRemoteServers = serversLatestRef.current.filter((s) => s.kind !== 'local-m3u');
+      const localHasNoRemoteServers = localRemoteServers.length === 0;
+      const isNewerVault =
+        incomingVault.updatedAt > lastAppliedVaultTsRef.current ||
+        (localHasNoRemoteServers && incomingVault.servers.length > 0);
 
-    // Yerel .m3u dosyalarini koruyarak buluttaki tum sunuculari (1000 kapasiteli) uygula
-    const localOnlyFiles = serversLatestRef.current.filter((s) => s.kind === 'local-m3u');
-    const mergedServers = pruneIptvServersToCapacity(
-      sortIptvServersByQuality([...localOnlyFiles, ...incomingVault.servers]),
-      MAX_IPTV_SERVERS_POOL,
-    );
-
-    saveIptvServers(mergedServers);
-    saveIptvHunterSources(incomingVault.hunterSources);
-    saveIptvFavorites(incomingVault.favorites);
-
-    setServers(mergedServers);
-    setHunterSources(incomingVault.hunterSources);
-    setIptvFavorites(incomingVault.favorites);
-    setCloudSyncState('synced');
-
-    setSelectedServerIdState((prevId) => {
-      if (prevId && mergedServers.some((s) => s.id === prevId)) return prevId;
-      const bestFirst = mergedServers[0] ?? null;
-      if (bestFirst) {
-        saveIptvUiSession({
-          selectedServerId: bestFirst.id,
-          selectedServerKey: buildIptvServerKey(bestFirst),
-        });
-        return bestFirst.id;
+      if (incomingVault.nightMemory && incomingVault.nightMemory.length > 0) {
+        const mergedNight = mergeCloudNightMemoryEntries(incomingVault.nightMemory);
+        if (mergedNight) {
+          setNightBadgeVersion((v) => v + 1);
+        }
       }
-      return '';
-    });
+      if (incomingVault.vodProgress) {
+        const progRes = mergeCloudIptvVodProgress(incomingVault.vodProgress);
+        if (progRes.changed) {
+          setVodProgressMap(progRes.merged);
+        }
+      }
+
+      if (!isNewerVault) {
+        const localNightCount = exportNightMemoryForCloudVault().length;
+        const cloudNightCount = incomingVault.nightMemory?.length ?? 0;
+        const localFavCount = favoritesLatestRef.current.length;
+        const cloudFavCount = incomingVault.favorites.length;
+        if (
+          !initialCloudSeedDoneRef.current &&
+          persistCloudVaultRef.current &&
+          (localRemoteServers.length > incomingVault.servers.length ||
+            localNightCount > cloudNightCount ||
+            localFavCount > cloudFavCount)
+        ) {
+          initialCloudSeedDoneRef.current = true;
+          scheduleCloudVaultPush();
+          return;
+        }
+        setCloudSyncState('synced');
+        return;
+      }
+
+      lastAppliedVaultTsRef.current = incomingVault.updatedAt;
+      setLocalIptvVaultUpdatedAt(incomingVault.updatedAt);
+
+      const localOnlyFiles = serversLatestRef.current.filter((s) => s.kind === 'local-m3u');
+      const mergedServers = pruneIptvServersToCapacity(
+        sortIptvServersByQuality([...localOnlyFiles, ...incomingVault.servers]),
+        MAX_IPTV_SERVERS_POOL,
+      );
+
+      const mergedFavorites =
+        !initialCloudSeedDoneRef.current &&
+        favoritesLatestRef.current.length > incomingVault.favorites.length
+          ? deduplicateFavoritesByCanonicalIdentity([
+              ...incomingVault.favorites,
+              ...favoritesLatestRef.current,
+            ])
+          : incomingVault.favorites;
+
+      saveIptvServers(mergedServers);
+      saveIptvHunterSources(incomingVault.hunterSources);
+      saveIptvFavorites(mergedFavorites);
+
+      setServers(mergedServers);
+      setHunterSources(incomingVault.hunterSources);
+      setIptvFavorites(mergedFavorites);
+      setCloudSyncState('synced');
+
+      if (mergedFavorites.length > incomingVault.favorites.length) {
+        initialCloudSeedDoneRef.current = true;
+        scheduleCloudVaultPush({ favorites: mergedFavorites });
+      }
+
+      setSelectedServerIdState((prevId) => {
+        if (prevId && mergedServers.some((s) => s.id === prevId)) return prevId;
+        const bestFirst = mergedServers[0] ?? null;
+        if (bestFirst) {
+          saveIptvUiSession({
+            selectedServerId: bestFirst.id,
+            selectedServerKey: buildIptvServerKey(bestFirst),
+          });
+          return bestFirst.id;
+        }
+        return '';
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [cloudVaultRaw, scheduleCloudVaultPush, storageMode]);
 
   useEffect(() => {
@@ -1226,7 +1284,7 @@ export function IptvHubSection({
       const existedBefore = favoritesLatestRef.current.some((f) =>
         doesFavoriteMatchCandidate(f, item),
       );
-      const nextFavs = toggleIptvFavoriteItem(item);
+      const nextFavs = toggleIptvFavoriteItem(item, favoritesLatestRef.current);
       setIptvFavorites(nextFavs);
       scheduleCloudVaultPush({ favorites: nextFavs });
 
@@ -2764,7 +2822,7 @@ export function IptvHubSection({
       working = working.filter((item) => Boolean(findMatchingFavoriteForCatalogItem(item)));
     }
 
-    if (isSecretSessionUnlocked && onlyShowNightBadgedVods) {
+    if (isSecretSessionUnlocked && onlyShowNightBadgedVods && !isCurrentFolderExplicitAdult) {
       working = working.filter((item) => Boolean(readNightBadgeForCatalogItem(item)));
     }
 
@@ -2793,6 +2851,7 @@ export function IptvHubSection({
     itemSearch,
     items,
     onlyShowFavItems,
+    isCurrentFolderExplicitAdult,
     onlyShowNightBadgedVods,
     prioritizeFavItems,
     prioritizeTrFolders,
@@ -3078,6 +3137,7 @@ export function IptvHubSection({
   useEffect(() => {
     if (
       !isSecretSessionUnlocked ||
+      isCurrentFolderExplicitAdult ||
       isHidden ||
       isGlobalSearchActive ||
       isLoadingItems ||
@@ -3151,6 +3211,7 @@ export function IptvHubSection({
     browseKind,
     contextKey,
     folderPagination,
+    isCurrentFolderExplicitAdult,
     isGlobalSearchActive,
     isHidden,
     isLoadingItems,
@@ -3161,6 +3222,10 @@ export function IptvHubSection({
 
   useEffect(() => {
     if (!isSecretSessionUnlocked || isHidden) return;
+    if (!isGlobalSearchActive && isCurrentFolderExplicitAdult) {
+      setNightScanProgress(null);
+      return;
+    }
 
     const fullFolderSource = isGlobalSearchActive ? sortedGlobalResults : items;
     if (activeRenderedList.length === 0 && fullFolderSource.length === 0) return;
@@ -3174,6 +3239,7 @@ export function IptvHubSection({
     for (const item of combinedScanQueue) {
       if (item.kind !== 'vod' && item.kind !== 'series') continue;
       if (!item.name || isFakeSeparatorItemTitle(item.name)) continue;
+      if (isExplicitAdultCatalogItem(item)) continue;
 
       const memStatus = lookupVodNightMemoryStatus({
         kind: item.kind,
@@ -3310,6 +3376,7 @@ export function IptvHubSection({
   }, [
     activeRenderedList,
     folders,
+    isCurrentFolderExplicitAdult,
     isGlobalSearchActive,
     isHidden,
     isSecretSessionUnlocked,
@@ -5483,7 +5550,7 @@ export function IptvHubSection({
                   🇹🇷 TR Ustte: {prioritizeTrFolders ? 'Acik' : 'Orijinal Sira'}
                 </button>
 
-                {isSecretSessionUnlocked && (browseKind === 'vod' || browseKind === 'series') && (
+                {isSecretSessionUnlocked && !isCurrentFolderExplicitAdult && (browseKind === 'vod' || browseKind === 'series') && (
                   <button
                     type="button"
                     onClick={() => setOnlyShowNightBadgedVods((v) => !v)}

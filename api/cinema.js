@@ -1575,32 +1575,40 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
   const year = String(candidate?.year || parsed.extractedYear || '').slice(0, 4);
   const rawTmdbId = String(parsed.explicitTmdbSlugId || candidate?.tmdbId || '').trim();
 
-  if (
-    serverIsAdult ||
-    parsed.studio ||
-    EXPLICIT_FOLDER_OR_TITLE_RE.test(groupName) ||
-    EXPLICIT_FOLDER_OR_TITLE_RE.test(rawTitle) ||
-    VIVAMAX_SIGNATURE_CAST_RE.test(inlineCast) ||
-    KOREAN_EROTIC_VOD_CAST_RE.test(inlineCast)
-  ) {
+  const foldedGroup = groupName
+    .replace(/İ/g, 'i')
+    .replace(/I/g, 'i')
+    .replace(/ı/g, 'i')
+    .toLowerCase()
+    .replace(/ğ/g, 'g')
+    .replace(/ü/g, 'u')
+    .replace(/ş/g, 's')
+    .replace(/ö/g, 'o')
+    .replace(/ç/g, 'c');
+  const isExplicitAdultFolder =
+    /(?:^|[^a-z0-9])(?:\+\s*18|18\s*\+)(?:$|[^a-z0-9])/i.test(foldedGroup) ||
+    /\b(?:adult|adults|xxx|erotik|erotic|erotica|nsfw|porn|porno|for\s*adults|yetiskin|yetiskinler|onlyfans|playboy|penthouse|brazzers|dorcel|vixen|tushy|blacked|vivid|bangbros|naughty\s*america|reality\s*kings|evil\s*angel|jav|hentai)\b/i.test(
+      foldedGroup,
+    );
+
+  // Adult (+18 / XXX / Erotik / Yetiskin) klasorlerindeki videolar adi ustunde oldugu icin Gece Etiketlemeye DAHIL EDILMEZ!
+  if (serverIsAdult || isExplicitAdultFolder || parsed.studio || EXPLICIT_FOLDER_OR_TITLE_RE.test(rawTitle)) {
+    return null;
+  }
+
+  // Normal film/dizi klasorlerinin icinde yer alan Vivamax veya Kore 19+ sinema filmleri etiketlenmeye devam eder:
+  if (VIVAMAX_SIGNATURE_CAST_RE.test(inlineCast) || KOREAN_EROTIC_VOD_CAST_RE.test(inlineCast)) {
     return {
       tier: 'intense',
       badge: '🔞 Yogun Erotizm',
       ageRating: '+18',
       shieldTags: [
         '+18',
-        parsed.studio
-          ? `Studyo: ${parsed.studio}`
-          : VIVAMAX_SIGNATURE_CAST_RE.test(inlineCast)
-          ? 'Vivamax (+18)'
-          : 'Yetiskin (+18) Yapim',
-        'Acik Erotizm',
+        VIVAMAX_SIGNATURE_CAST_RE.test(inlineCast) ? 'Vivamax (+18)' : 'Kore 19+ VOD',
+        'Yogun Erotizm',
       ],
       overviewTr:
-        inlinePlot ||
-        (parsed.studio
-          ? `${parsed.studio} yapimi yetiskin (+18) VOD icerigi.`
-          : `"${groupName || parsed.cleanTitle}" koleksiyonunda yer alan yetiskin (+18) yapim.`),
+        inlinePlot || 'Normal film katalogunda yer alan yetiskin (+18) sinema yapimi.',
       title: parsed.cleanTitle || rawTitle,
       year,
       rating: '',
@@ -1832,7 +1840,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
       year: resolvedYear,
       rating: resolvedRating,
     };
-    if (nightBadgeEvalCache.size > 10000) {
+    if (nightBadgeEvalCache.size > 35000) {
       const firstK = nightBadgeEvalCache.keys().next().value;
       if (firstK) nightBadgeEvalCache.delete(firstK);
     }
@@ -1866,7 +1874,7 @@ async function evaluateSingleVodNightBadge(candidate, tmdbKey) {
     rating: resolvedRating,
   };
 
-  if (nightBadgeEvalCache.size > 3500) {
+  if (nightBadgeEvalCache.size > 25000) {
     const firstK = nightBadgeEvalCache.keys().next().value;
     if (firstK) nightBadgeEvalCache.delete(firstK);
   }

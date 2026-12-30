@@ -15,10 +15,12 @@ import { normalizeSearchText } from '../utils/favorites';
 import { getSourceVariantLabel, isDirectMediaUrl } from '../utils/streamHelpers';
 import {
   buildVodNightLookupKey,
+  ensureNightBadgeMemoryHydrated,
   fetchVodNightBadgesBatchClient,
   getNightBadgeVisualClasses,
   lookupVodNightMemoryStatus,
   secretVodRuntimeCache,
+  subscribeNightBadgeMemoryHydrated,
   type VodNightBatchCandidate,
 } from '../utils/secretVodHelpers';
 import { isRemoteBackKey } from '../utils/tvEnvironment';
@@ -187,6 +189,14 @@ export function CinemaHubSection({
     () => new Map(customCinemaSources.map((s) => [s.id, s])),
     [customCinemaSources],
   );
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    ensureNightBadgeMemoryHydrated();
+    return subscribeNightBadgeMemoryHydrated(() => {
+      setCinemaNightTick((v) => v + 1);
+    });
+  }, [isAdmin]);
 
   useEffect(() => {
     if (!isAdmin || !secretVodRuntimeCache.isUnlocked || customCinemaSources.length === 0) {
