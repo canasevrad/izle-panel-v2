@@ -1,4 +1,9 @@
 import {
+  getActiveLocalStreamEngineOrigin,
+  isDirectPlainHttpPlaybackAllowed,
+  isVercelQuotaShieldEnabled,
+} from './localStreamEngine';
+import {
   getHuhuWorkerBaseUrl,
   getPanelSelfOrigin,
   isCloudflareSafeStreamPort,
@@ -1955,6 +1960,10 @@ function expandRelativeTunnelUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   if (!trimmed) return '';
   if (trimmed.startsWith('/api/stream?')) {
+    const localOrigin = getActiveLocalStreamEngineOrigin();
+    if (localOrigin) {
+      return `${localOrigin}${trimmed}`;
+    }
     const origin =
       typeof window !== 'undefined' && window.location?.origin
         ? window.location.origin
@@ -1966,6 +1975,8 @@ function expandRelativeTunnelUrl(rawUrl: string): string {
 
 function getIstanbulWorkerForUrl(targetUrl?: string): string {
   if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) return '';
+  const localOrigin = getActiveLocalStreamEngineOrigin();
+  if (localOrigin) return localOrigin;
   const workerOrigin = getHuhuWorkerBaseUrl();
   if (!workerOrigin) return '';
   return isCloudflareSafeStreamPort(targetUrl) ? workerOrigin : '';
@@ -1985,32 +1996,54 @@ export function prepareIptvStreamUrlsForPlayer(
   fallbackTsUrl?: string,
 ): string[] {
   const out: string[] = [];
+  const localOrigin = getActiveLocalStreamEngineOrigin();
+  const quotaShieldOn = isVercelQuotaShieldEnabled();
+
   if (primaryUrl) {
     const expanded = expandRelativeTunnelUrl(primaryUrl);
-    const istWorker = getIstanbulWorkerForUrl(expanded);
+    const isVod = isStaticVodStreamCandidate(expanded);
 
-    // TR IP korumali :8080 sunucularda VOD filmlerin ABD Vercel yerine once Istanbul Cloudflare Worker
-    // uzerinden acilmasi icin 1. siraya Worker /direct.mp4 (25461 port yonlendirmelerinde otomatik /api/stream'e devreder!),
-    // 2. siraya dogrudan Vercel Tuneli koy:
-    if (istWorker && isStaticVodStreamCandidate(expanded)) {
-      const panelOrigin = getPanelSelfOrigin();
-      const panelParam = panelOrigin ? `&panel=${encodeURIComponent(panelOrigin)}` : '';
-      const workerVodUrl = `${istWorker}/direct.mp4?u=${toBase64UrlUtf8(
-        expanded,
-      )}&ua=vlc${panelParam}`;
-      out.push(workerVodUrl);
-    }
+    if (localOrigin) {
+      if (isDirectPlainHttpPlaybackAllowed() && !expanded.includes('/api/stream?')) {
+        out.push(expanded);
+      }
+      const localTunneled = upgradeRawStreamUrlForHttpsPlayback(expanded, {
+        forceProxy: true,
+      }).finalUrl;
+      if (localTunneled && !out.includes(localTunneled)) {
+        out.push(localTunneled);
+      }
+    } else {
+      const cfWorker = getHuhuWorkerBaseUrl();
+      const cfOk = Boolean(cfWorker && isCloudflareSafeStreamPort(expanded));
 
-    const up = upgradeRawStreamUrlForHttpsPlayback(expanded).finalUrl || expanded;
-    if (!out.includes(up)) {
-      out.push(up);
+      if (cfOk && isVod) {
+        const panelOrigin = !quotaShieldOn ? getPanelSelfOrigin() : '';
+        const panelParam = panelOrigin ? `&panel=${encodeURIComponent(panelOrigin)}` : '';
+        const workerVodUrl = `${cfWorker}/direct.mp4?u=${toBase64UrlUtf8(
+          expanded,
+        )}&ua=vlc${panelParam}`;
+        out.push(workerVodUrl);
+      }
+
+      const up = upgradeRawStreamUrlForHttpsPlayback(expanded).finalUrl;
+      if (up && !out.includes(up)) {
+        out.push(up);
+      } else if (out.length === 0) {
+        out.push(expanded);
+      }
     }
   }
+
   if (fallbackTsUrl) {
     const expandedFb = expandRelativeTunnelUrl(fallbackTsUrl);
-    const upFallback =
-      upgradeRawStreamUrlForHttpsPlayback(expandedFb).finalUrl || expandedFb;
-    if (!out.includes(upFallback)) {
+    if (localOrigin && isDirectPlainHttpPlaybackAllowed() && !expandedFb.includes('/api/stream?')) {
+      if (!out.includes(expandedFb)) out.push(expandedFb);
+    }
+    const upFallback = upgradeRawStreamUrlForHttpsPlayback(expandedFb, {
+      forceProxy: Boolean(localOrigin),
+    }).finalUrl;
+    if (upFallback && !out.includes(upFallback)) {
       out.push(upFallback);
     }
   }
@@ -3586,7 +3619,11 @@ export async function fetchXtreamCategories(
     return null;
   };
 
-  if (server.health?.verifiedVia === 'istanbul-worker') {
+  if (
+    server.health?.verifiedVia === 'istanbul-worker' ||
+    Boolean(getActiveLocalStreamEngineOrigin()) ||
+    isVercelQuotaShieldEnabled()
+  ) {
     const directIst = await rescueCategoriesViaIstanbulWorker();
     if (directIst?.ok) return directIst;
   }
@@ -3843,7 +3880,11 @@ export async function fetchXtreamCategoryItems(
     return null;
   };
 
-  if (server.health?.verifiedVia === 'istanbul-worker') {
+  if (
+    server.health?.verifiedVia === 'istanbul-worker' ||
+    Boolean(getActiveLocalStreamEngineOrigin()) ||
+    isVercelQuotaShieldEnabled()
+  ) {
     const directIst = await rescueItemsViaIstanbulWorker();
     if (directIst?.ok) return directIst;
   }
@@ -4019,7 +4060,11 @@ export async function fetchXtreamSeriesEpisodes(
     };
   };
 
-  if (server.health?.verifiedVia === 'istanbul-worker') {
+  if (
+    server.health?.verifiedVia === 'istanbul-worker' ||
+    Boolean(getActiveLocalStreamEngineOrigin()) ||
+    isVercelQuotaShieldEnabled()
+  ) {
     const directIst = await rescueSeriesViaIstanbulWorker();
     if (directIst?.ok) return directIst;
   }
@@ -4059,6 +4104,13 @@ export async function fetchRemoteRawM3uText(m3uUrl: string): Promise<{
   error?: string;
 }> {
   const istWorker = getIstanbulWorkerForUrl(m3uUrl);
+
+  if (istWorker && (Boolean(getActiveLocalStreamEngineOrigin()) || isVercelQuotaShieldEnabled())) {
+    const wFirst = await fetchTextViaIstanbulWorker(istWorker, m3uUrl, 8500);
+    if (wFirst.ok && wFirst.text && wFirst.text.includes('#EXT')) {
+      return { ok: true, content: wFirst.text, truncated: false };
+    }
+  }
 
   try {
     const res = await fetch(`/api/iptv?action=fetch_m3u&url=${encodeURIComponent(m3uUrl)}`, {

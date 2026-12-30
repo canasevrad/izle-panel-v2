@@ -43,6 +43,14 @@ import {
   triggerEmergencyM3uDownload,
   type ExternalPlayerKind,
 } from '../utils/externalPlayerLauncher';
+import {
+  getActiveLocalEngineKind,
+  isVercelQuotaShieldEnabled,
+  probeLocalStreamEngines,
+  setVercelQuotaShieldEnabled,
+  subscribeLocalEngineState,
+  type LocalEngineKind,
+} from '../utils/localStreamEngine';
 import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import { isIptvVirtualSourceId } from '../utils/iptvHelpers';
@@ -271,6 +279,12 @@ export function PlayerSection({
     isWindowsVlcBridgeMarkedInstalled(),
   );
   const [isLocalVlcDaemonOnline, setIsLocalVlcDaemonOnline] = useState<boolean>(false);
+  const [localEngineKind, setLocalEngineKind] = useState<LocalEngineKind>(() =>
+    getActiveLocalEngineKind(),
+  );
+  const [quotaShieldEnabled, setQuotaShieldEnabled] = useState<boolean>(() =>
+    isVercelQuotaShieldEnabled(),
+  );
   const [externalHandoff, setExternalHandoff] = useState<{
     playerLabel: string;
     reason: 'manual' | 'failed' | 'black_video';
@@ -448,21 +462,35 @@ export function PlayerSection({
   }, [activeSource?.id, activeSource?.url, reloadNonce]);
 
   useEffect(() => {
-    if (clientOsPlatform !== 'windows') return;
+    const unsubscribe = subscribeLocalEngineState(() => {
+      setLocalEngineKind(getActiveLocalEngineKind());
+      setQuotaShieldEnabled(isVercelQuotaShieldEnabled());
+    });
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
     let cancelled = false;
 
-    const checkDaemon = async () => {
-      const alive = await probeLocalWindowsVlcDaemon(550);
-      if (cancelled) return;
-      setIsLocalVlcDaemonOnline(alive);
-      if (alive) {
-        setWinVlcBridgeReadyState(true);
+    const checkLocalEngines = async () => {
+      if (clientOsPlatform === 'windows') {
+        const alive = await probeLocalWindowsVlcDaemon(550);
+        if (!cancelled) {
+          setIsLocalVlcDaemonOnline(alive);
+          if (alive) {
+            setWinVlcBridgeReadyState(true);
+          }
+        }
+      }
+      const engineRes = await probeLocalStreamEngines(600);
+      if (!cancelled) {
+        setLocalEngineKind(engineRes.kind);
       }
     };
 
-    void checkDaemon();
+    void checkLocalEngines();
     const onFocus = () => {
-      void checkDaemon();
+      void checkLocalEngines();
     };
     window.addEventListener('focus', onFocus);
     return () => {
@@ -1319,7 +1347,18 @@ export function PlayerSection({
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
     showActionNotice(
-      '⚙️ izle-vlc-otomatik-baslatici-kur.bat (v2) indirildi; calistirdiginiz anda yerel VLC servisi aktif olur!',
+      '⚙️ izle-vlc-yerel-akis-kur-v3.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
+    );
+  }, [showActionNotice]);
+
+  const handleToggleQuotaShield = useCallback(() => {
+    const next = !isVercelQuotaShieldEnabled();
+    setVercelQuotaShieldEnabled(next);
+    setQuotaShieldEnabled(next);
+    showActionNotice(
+      next
+        ? '🛡️ Vercel Kota Kalkani ACILDI (Agir video baytlari Vercel kotasindan gecmez).'
+        : '⚠️ Vercel Kota Kalkani kapatildi (Ozel portlu yayinlar Vercel /api/stream kotasini kullanabilir).',
     );
   }, [showActionNotice]);
 
@@ -1956,12 +1995,13 @@ export function PlayerSection({
       return;
     }
 
+    const fastDelayMs = playerMessage.startsWith('🛡️') ? 280 : 1200;
     const timerId = window.setTimeout(() => {
       if (playerStateLiveRef.current !== 'failed') return;
       if (autoLaunchedAttemptKeyRef.current === attemptKey) return;
       autoLaunchedAttemptKeyRef.current = attemptKey;
       void executeExternalPlayerLaunch(undefined, 'failed');
-    }, 1250);
+    }, fastDelayMs);
 
     return () => window.clearTimeout(timerId);
   }, [
@@ -1979,6 +2019,7 @@ export function PlayerSection({
     playerState,
     rawExternalStreamUrl,
     reloadNonce,
+    playerMessage,
   ]);
 
   const isSatelliteInfoVisible =
@@ -2498,6 +2539,31 @@ export function PlayerSection({
                   )}
                 </button>
               )}
+
+            {!isMultiView && canViewContent && (
+              localEngineKind === 'webos-ipk' ? (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
+                  title="LG webOS TV Yerel Akis Motoru (127.0.0.1:47832) aktif"
+                >
+                  📺 TV Yerel Motor
+                </span>
+              ) : localEngineKind === 'windows-v3' ? (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
+                  title="Windows PC Yerel Akis Motoru v3 (127.0.0.1:47831) aktif"
+                >
+                  🟢 PC Yerel Motor v3
+                </span>
+              ) : quotaShieldEnabled ? (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-cyan-400/45 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-bold text-cyan-200"
+                  title="Vercel Kota Kalkani aktif: Vercel /api/stream video trafigi kapali"
+                >
+                  🛡️ Kota Kalkani
+                </span>
+              ) : null
+            )}
 
             {!isMultiView && canViewContent && activeSource && isSearchingCrossBackups && (
               <span
@@ -3106,19 +3172,37 @@ export function PlayerSection({
                           <span className="text-[10px] text-zinc-400">Ctrl+N</span>
                         </button>
 
+                        <button
+                          type="button"
+                          onClick={handleToggleQuotaShield}
+                          className={`flex w-full items-center justify-between rounded-lg border px-3 py-1.5 text-[11px] font-bold transition ${
+                            quotaShieldEnabled
+                              ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100 hover:border-cyan-300'
+                              : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200'
+                          }`}
+                          title="Acikken agir VOD/TS videolari Vercel /api/stream uzerinden gecirilmez"
+                        >
+                          <span>🛡️ Vercel 10 GB Kota Kalkani</span>
+                          <span>{quotaShieldEnabled ? 'ACIK' : 'KAPALI'}</span>
+                        </button>
+
                         {clientOsPlatform === 'windows' && (
                           <>
                             <div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-black/60 px-2.5 py-1.5 text-[11px]">
-                              <span className="text-zinc-400">PC VLC Servisi:</span>
+                              <span className="text-zinc-400">PC Yerel Motor &amp; VLC:</span>
                               <span
                                 className={
-                                  isLocalVlcDaemonOnline
+                                  localEngineKind === 'windows-v3'
                                     ? 'font-bold text-emerald-300'
+                                    : isLocalVlcDaemonOnline
+                                    ? 'font-semibold text-cyan-300'
                                     : 'font-semibold text-amber-300'
                                 }
                               >
-                                {isLocalVlcDaemonOnline
-                                  ? '🟢 Aktif (127.0.0.1:47831)'
+                                {localEngineKind === 'windows-v3'
+                                  ? '🟢 v3 Aktif (Yerel Akis + VLC)'
+                                  : isLocalVlcDaemonOnline
+                                  ? '🟡 v2 Aktif (v3 Guncelleme Hazir)'
                                   : '⚪ Kurulu Degil / Kapali'}
                               </span>
                             </div>
@@ -3127,15 +3211,15 @@ export function PlayerSection({
                               type="button"
                               onClick={handleDownloadWinVlcBridge}
                               className="flex w-full items-center justify-between rounded-lg border border-emerald-500/45 bg-emerald-500/10 px-3 py-1.5 font-semibold text-emerald-200 transition hover:border-emerald-400 hover:bg-emerald-500/20"
-                              title="Windows 11'de 127.0.0.1:47831 yerel VLC servisini ve izlevlc:// protokolunu tek tikla kurar"
+                              title="Windows 11'de 127.0.0.1:47831 Yerel Akis Motorunu (v3) ve otomatik VLC baslaticiyi tek tikla kurar"
                             >
                               <span>
                                 ⚙️{' '}
-                                {isLocalVlcDaemonOnline || winVlcBridgeReady
-                                  ? 'PC VLC Servisini Yeniden Indir (v2)'
-                                  : 'PC Otomatik VLC Servisini Kur (v2)'}
+                                {localEngineKind === 'windows-v3'
+                                  ? 'PC Yerel Akis & VLC Servisini Indir (v3)'
+                                  : 'PC Yerel Akis & VLC Kur (v3)'}
                               </span>
-                              <span className="text-[10px] font-bold text-emerald-300">.BAT</span>
+                              <span className="text-[10px] font-bold text-emerald-300">v3 .BAT</span>
                             </button>
 
                             <button
@@ -3736,7 +3820,7 @@ export function PlayerSection({
                     {externalHandoff.needsMobileTapConfirm
                       ? `📱 Yayin ${externalHandoff.playerLabel} Icin Hazir`
                       : !externalHandoff.confirmedLaunched && clientOsPlatform === 'windows'
-                      ? '⚠️ PC Otomatik VLC Servisi (v2) Bekleniyor'
+                      ? '⚠️ PC Yerel Akis & VLC Servisi (v3) Bekleniyor'
                       : externalHandoff.reason === 'manual'
                       ? `🟢 Yayin ${externalHandoff.playerLabel} Penceresinde Acildi`
                       : `⚡ Yayin Otomatik Olarak ${externalHandoff.playerLabel} Uygulamasinda Baslatildi`}
@@ -3747,7 +3831,7 @@ export function PlayerSection({
                       : externalHandoff.needsMobileTapConfirm
                       ? 'Mobil tarayici guvenlik kurali geregi uygulamaya gecmek icin asagidaki dugmeye bir kez dokunun (dosya indirilmez, dogrudan acilir):'
                       : !externalHandoff.confirmedLaunched && clientOsPlatform === 'windows'
-                      ? 'VLC penceresi acilmadiysa asagidaki "⚙️ PC VLC Servisini Indir (.bat v2)" dosyasini bir kez calistirin; yerel 127.0.0.1:47831 servisi kurulduktan sonra Chrome onay sormadan VLC aninda acilir.'
+                      ? 'VLC penceresi acilmadiysa asagidaki "⚙️ PC Yerel Akis & VLC Servisini Indir (.bat v3)" dosyasini bir kez calistirin; yerel 127.0.0.1:47831 servisi kurulduktan sonra Chrome onay sormadan VLC aninda acilir.'
                       : '1/1 sunucu koltugu cakismamasi ve cift ses olusmamasi icin tarayici akisi duraklatildi.'}
                   </p>
                 </div>
@@ -3759,7 +3843,7 @@ export function PlayerSection({
                       onClick={handleDownloadWinVlcBridge}
                       className="rounded-xl bg-emerald-400 px-3.5 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-emerald-300"
                     >
-                      ⚙️ PC VLC Servisini Indir (.bat v2)
+                      ⚙️ PC Yerel Akis & VLC Servisini Indir (.bat v3)
                     </button>
                   )}
 

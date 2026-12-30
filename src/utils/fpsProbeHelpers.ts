@@ -1,4 +1,8 @@
 import {
+  canUseStreamTunnelNow,
+  getActiveLocalStreamEngineOrigin,
+} from './localStreamEngine';
+import {
   getHuhuWorkerBaseUrl,
   isHuhuPlayUrl,
   parseVercelTunnelHuhuUrl,
@@ -730,13 +734,35 @@ export async function probeSingleStreamUrlTelemetry(
     }
   }
 
-  // 2. Katman: Dahili Vercel Node.js /api/stream?mode=probe (:8008 portlu kanallari ve SPS cozunurlugu olcer!)
+  // 2. Katman: Yerel Akis Motoru (127.0.0.1:47831/47832) veya Kota Kalkani kapaliysa /api/stream?mode=probe
+  if (!canUseStreamTunnelNow()) {
+    if (partialWorkerOk) {
+      return {
+        ...partialWorkerOk,
+        detail: buildProbeDetailText(
+          partialWorkerOk.fps,
+          partialWorkerOk.resolution,
+          'Worker probe aktif (Kota Kalkani)',
+        ),
+      };
+    }
+    return {
+      ok: false,
+      isIframe: false,
+      fps: null,
+      resolution: '',
+      detail: 'Kota Kalkani aktif (Vercel probe devre disi)',
+    };
+  }
+
   try {
+    const localEngineOrigin = getActiveLocalStreamEngineOrigin();
+    const probePrefix = localEngineOrigin ? `${localEngineOrigin}/api/stream` : '/api/stream';
     const controller = new AbortController();
     const timer = window.setTimeout(() => controller.abort(), 7200);
     try {
       const vercelProbeRes = await fetch(
-        `/api/stream?mode=probe&url=${encodeURIComponent(trimmed)}${
+        `${probePrefix}?mode=probe&url=${encodeURIComponent(trimmed)}${
           options.bypassCache ? '&fresh=1' : ''
         }`,
         { method: 'GET', cache: 'no-store', signal: controller.signal },

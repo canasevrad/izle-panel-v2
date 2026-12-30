@@ -19,6 +19,7 @@ import {
   withFreshStreamAttemptParams,
   type HuhuResolveVia,
 } from './huhuHelpers';
+import { canUseStreamTunnelNow } from './localStreamEngine';
 import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
@@ -514,7 +515,8 @@ export function attachStreamToVideo(
   let activeStreamUrl = initialPrepared.finalUrl;
   let huhuResolvedVia: HuhuResolveVia | null = initialPrepared.via;
   let triedWorkerProxyFailover = isAlreadyProxiedStreamUrl(activeStreamUrl);
-  let triedVercelTunnelFailover = activeStreamUrl.includes('/api/stream?');
+  let triedVercelTunnelFailover =
+    !canUseStreamTunnelNow() || activeStreamUrl.includes('/api/stream?');
   let huhuPreRefreshTimerId: number | null = null;
 
   const computeEngineOrderForUrl = (targetUrl: string, formatHint = ''): EngineKind[] => {
@@ -1704,6 +1706,13 @@ export function attachStreamToVideo(
       const preparedResolved = preparePlayableStreamUrl(resolved.streamUrl);
       activeStreamUrl = preparedResolved.finalUrl;
       huhuResolvedVia = preparedResolved.via ?? resolved.via;
+      if (!activeStreamUrl) {
+        fallbackPending = false;
+        callbacks.onFatalError(
+          '🛡️ Vercel Kota Kalkani: :8008 portlu bu Huhu kanali 10 GB kotayi harcamamasi icin VLC veya Yerel Akis Motoruna (v3 / TV .ipk) yonlendirildi.',
+        );
+        return;
+      }
       engineOrder = computeEngineOrderForUrl(activeStreamUrl, resolved.format);
       currentStepIndex = 0;
 
@@ -1719,6 +1728,20 @@ export function attachStreamToVideo(
       if (disposed) return;
       void resolveHuhuPlayUrl(url, { bypassCache: true });
     }, 45 * 60 * 1000);
+  } else if (!activeStreamUrl) {
+    const quotaProtectedPlainHttp =
+      typeof window !== 'undefined' &&
+      window.location?.protocol === 'https:' &&
+      /^http:\/\//i.test(url.trim()) &&
+      !canUseStreamTunnelNow();
+    window.setTimeout(() => {
+      if (disposed) return;
+      callbacks.onFatalError(
+        quotaProtectedPlainHttp
+          ? '🛡️ Vercel Kota Kalkani: Ozel portlu yayin 10 GB kotayi harcamamasi icin dogrudan VLC / Yerel Akis Motoruna (v3) yonlendirildi.'
+          : 'Gecerli bir yayin URL adresi bulunamadi.',
+      );
+    }, 30);
   } else {
     startEngine(engineOrder[0], {
       isReconnect: false,

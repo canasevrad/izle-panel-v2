@@ -1,4 +1,9 @@
 import type { StreamSource } from '../types/stream';
+import {
+  getActiveLocalStreamEngineOrigin,
+  getPreferredStreamTunnelPrefix,
+  isVercelQuotaShieldEnabled,
+} from './localStreamEngine';
 
 const HUHU_DOMAINS = new Set(['huhu.to', 'oha.to', 'kool.to', 'vavoo.to']);
 const HUHU_WORKER_URL_STORAGE_KEY = 'stream-hub-huhu-worker-url-v1';
@@ -123,8 +128,15 @@ export function buildVercelTunnelPlayUrl(
   target: ParsedHuhuTarget,
   fresh = false,
 ): string {
+  const preferredPrefix = getPreferredStreamTunnelPrefix();
+  if (!preferredPrefix) {
+    const workerBase = getHuhuWorkerBaseUrl();
+    if (workerBase) {
+      return buildWorkerPlayUrl(workerBase, target);
+    }
+  }
   const origin = getPanelSelfOrigin();
-  const prefix = origin ? `${origin}/api/stream` : '/api/stream';
+  const prefix = preferredPrefix || (origin ? `${origin}/api/stream` : '/api/stream');
   return `${prefix}?mode=play&domain=${encodeURIComponent(
     target.baseDomain,
   )}&id=${encodeURIComponent(target.channelId)}&type=m3u8${
@@ -481,14 +493,32 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     /[?&](output|extension|type)=(ts|mpegts)(?:&|$)/i.test(text) ||
     looksExtensionlessXtreamTs;
 
+  const localEngineOrigin = getActiveLocalStreamEngineOrigin();
+  const quotaShieldOn = isVercelQuotaShieldEnabled();
   const workerBase = !options?.forceVercelTunnel ? getHuhuWorkerBaseUrl() : '';
   const cfPortOk = isCloudflareSafeStreamPort(text);
   const encoded = toBase64UrlUtf8(text);
+  const refQuery = inlineReferer
+    ? `&r=${toBase64UrlUtf8(inlineReferer)}`
+    : isSunshine || defaultRefDom
+    ? `&d=${encodeURIComponent(defaultRefDom || 'huhu.to')}`
+    : '';
 
-  // 1. Katman: Canli HLS/TS yayinlarda ve yalnizca Referer korumali web MP4'lerde Cloudflare Worker Koprusu!
-  // KRITIK (v16 uyumu): IPTV VOD dosyalari (.mkv, .mp4, /movie/, /series/) cogunlukla :25461 / :8000 / :8880
-  // depolama portlarina 302 yonlendirmesi yaptigi ve Matroska (.mkv) Accept-Ranges basligi istedigi icin
-  // inlineReferer olmayan tum VOD dosyalari dogrudan asagidaki Dahili Node.js Tuneline (/api/stream?mode=seg) gider!
+  if (localEngineOrigin) {
+    const localPrefix = `${localEngineOrigin}/api/stream`;
+    if (looksLiveTs || looksStaticVod) {
+      const extHint = looksLiveTs ? 'ts' : 'mp4';
+      return {
+        finalUrl: `${localPrefix}?mode=seg&ext=${extHint}&u=${encoded}${refQuery}`,
+        via: 'vercel-tunnel',
+      };
+    }
+    return {
+      finalUrl: `${localPrefix}?mode=m3u8&u=${encoded}${refQuery}&type=m3u8`,
+      via: 'vercel-tunnel',
+    };
+  }
+
   if (workerBase && cfPortOk && !isIpLocked) {
     const workerRefSuffix = inlineReferer
       ? `&r=${toBase64UrlUtf8(inlineReferer)}`
@@ -512,7 +542,12 @@ export function upgradeRawStreamUrlForHttpsPlayback(
           via: 'cloudflare-worker',
         };
       }
-      // inlineReferer yoksa Worker'a sokma; dogrudan 2. Katman (/api/stream?mode=seg&ext=mp4) acsin!
+      if (quotaShieldOn) {
+        return {
+          finalUrl: `${workerBase}/direct.mp4?u=${encoded}&ua=vlc`,
+          via: 'cloudflare-worker',
+        };
+      }
     } else if (inlineReferer) {
       return {
         finalUrl: `${workerBase}/proxy.m3u8?url=${encodeURIComponent(
@@ -532,14 +567,13 @@ export function upgradeRawStreamUrlForHttpsPlayback(
     }
   }
 
-  // 2. Katman: :8008 / :8000 / :25461 ozel portlar ve Worker yedegi olarak Dahili Vercel HTTPS Tuneli (/api/stream)
-  const origin = getPanelSelfOrigin();
-  const prefix = origin ? `${origin}/api/stream` : '/api/stream';
-  const refQuery = inlineReferer
-    ? `&r=${toBase64UrlUtf8(inlineReferer)}`
-    : isSunshine || defaultRefDom
-    ? `&d=${encodeURIComponent(defaultRefDom || 'huhu.to')}`
-    : '';
+  const prefix = getPreferredStreamTunnelPrefix();
+  if (!prefix) {
+    if (!isHttpsPage || !isPlainHttp) {
+      return { finalUrl: text, via: null };
+    }
+    return { finalUrl: '', via: null };
+  }
 
   if (looksLiveTs || looksStaticVod) {
     const extHint = looksLiveTs ? 'ts' : 'mp4';
