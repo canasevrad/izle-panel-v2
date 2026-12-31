@@ -141,6 +141,22 @@ export function CinemaEditorModal({
 
   useEffect(() => {
     void refreshCapturedMedia();
+    const onBridgeReady = () => {
+      void refreshCapturedMedia();
+    };
+    const onWinMsg = (event: MessageEvent) => {
+      if (event.source !== window) return;
+      const data = event.data as { type?: string } | null;
+      if (data?.type === 'IZLE_EXTENSION_MEDIA_UPDATED') {
+        void refreshCapturedMedia();
+      }
+    };
+    window.addEventListener('izle-huhu-bridge-ready', onBridgeReady);
+    window.addEventListener('message', onWinMsg);
+    return () => {
+      window.removeEventListener('izle-huhu-bridge-ready', onBridgeReady);
+      window.removeEventListener('message', onWinMsg);
+    };
   }, []);
 
   function cleanCapturedTabTitle(rawTabTitle: string): string {
@@ -752,19 +768,34 @@ export function CinemaEditorModal({
                 </div>
 
                 {capturedMedia.length > 0 && (
-                  <div className="max-h-40 space-y-1.5 overflow-y-auto pr-1">
-                    {capturedMedia.slice(0, 10).map((cap, cIdx) => (
-                      <div
-                        key={`${cap.url}-${cIdx}`}
-                        className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px]"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate font-semibold text-zinc-100">
-                            <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-200">
-                              {cap.kind}
-                            </span>
-                            {cap.tabTitle || 'Yakalanan Akis'}
-                          </p>
+                  <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1">
+                    {capturedMedia.slice(0, 25).map((cap, cIdx) => {
+                      let siteHost = '';
+                      try {
+                        siteHost = new URL(cap.pageUrl || cap.referer || cap.url).hostname.replace(
+                          /^www\./,
+                          '',
+                        );
+                      } catch {
+                        siteHost = '';
+                      }
+                      return (
+                        <div
+                          key={`${cap.url}-${cIdx}`}
+                          className="flex flex-wrap items-center justify-between gap-1.5 rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-[11px]"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate font-semibold text-zinc-100">
+                              <span className="mr-1.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold uppercase text-emerald-200">
+                                {cap.qualityLabel || cap.kind}
+                              </span>
+                              {siteHost && (
+                                <span className="mr-1.5 text-[10px] font-semibold text-cyan-300">
+                                  [{siteHost}]
+                                </span>
+                              )}
+                              {cap.tabTitle || 'Yakalanan Akis'}
+                            </p>
                           <p className="truncate font-mono text-[10px] text-zinc-500">
                             {cap.url}
                           </p>
@@ -811,8 +842,9 @@ export function CinemaEditorModal({
                             </>
                           )}
                         </div>
-                      </div>
-                    ))}
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </div>

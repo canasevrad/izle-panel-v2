@@ -1,6 +1,6 @@
 import type { CinemaMediaType, CinemaMetadata, CinemaSubtitleTrack } from '../types/stream';
-import { getHuhuWorkerBaseUrl, isChromeHuhuBridgeAvailable } from './huhuHelpers';
-import { isHlsUrl, isStaticDirectMediaUrl, isValidUrl, normalizeUrl } from './streamHelpers';
+import { isChromeHuhuBridgeAvailable } from './huhuHelpers';
+import { isValidUrl, normalizeUrl } from './streamHelpers';
 
 const CINEMA_PROGRESS_PREFIX_V2 = 'stream-hub-cinema-progress-v2:';
 const CINEMA_WATCHLIST_PREFIX_V1 = 'stream-hub-cinema-watchlist-v1:';
@@ -1887,34 +1887,9 @@ export function normalizeCinemaStreamInputWithWorker(
     return { url: normalizedStreamUrl, usedWorkerProxy: true };
   }
 
-  const isIpBoundOrVkStream =
-    /[?&](asn|ip|srcip|client_ip|uip)=[^&]+/i.test(normalizedStreamUrl) ||
-    /(?:mycdn\.me|okcdn\.ru|vkuser\.net|vkuservideo\.net|vkvideo\.ru|vk\.com)/i.test(
-      normalizedStreamUrl,
-    );
-
   if (inlineReferer) {
     const cleanRef = normalizeUrl(inlineReferer).split('|')[0];
     if (isValidUrl(cleanRef)) {
-      const workerOrigin = getHuhuWorkerBaseUrl();
-      if (workerOrigin && !isIpBoundOrVkStream) {
-        if (isHlsUrl(normalizedStreamUrl) || normalizedStreamUrl.includes('master.txt')) {
-          return {
-            url: `${workerOrigin}/proxy.m3u8?url=${encodeURIComponent(
-              normalizedStreamUrl,
-            )}&ref=${encodeURIComponent(cleanRef)}`,
-            usedWorkerProxy: true,
-          };
-        }
-        if (isStaticDirectMediaUrl(normalizedStreamUrl)) {
-          return {
-            url: `${workerOrigin}/direct.mp4?url=${encodeURIComponent(
-              normalizedStreamUrl,
-            )}&ref=${encodeURIComponent(cleanRef)}`,
-            usedWorkerProxy: true,
-          };
-        }
-      }
       return {
         url: `${normalizedStreamUrl}|Referer=${cleanRef}`,
         usedWorkerProxy: false,

@@ -3702,6 +3702,9 @@ function AppWorkspace() {
       }
     };
 
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.dataset.izlePanelApp = '1';
+    }
     void checkIncomingFromExtension('boot');
 
     const onMessage = (event: MessageEvent) => {

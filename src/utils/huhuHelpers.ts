@@ -606,23 +606,28 @@ export function upgradeRawStreamUrlForHttpsPlayback(
   const isIpLocked = /[?&](asn|ip|srcip|client_ip|uip)=[^&]+/i.test(text);
   const activeLocalForRaw = getActiveLocalStreamEngineOrigin();
 
+  // 1. Huhu (Sunshine) akislari: v55 ile birebir ayni dogrudan Chrome DNR yolu (Huhu ASLA bozulmaz!)
+  if (
+    !options?.forceProxy &&
+    !options?.forceVercelTunnel &&
+    !isPlainHttp &&
+    isChromeHuhuBridgeAvailable() &&
+    isSunshine
+  ) {
+    registerStreamHostWithChromeBridge(text, defaultRefDom || 'huhu.to');
+    return { finalUrl: text, via: 'chrome-bridge' };
+  }
+
+  // 2. Film sitelerinden yakalanan "|Referer=..." akislari: PC Yerel Motor kapaliysa Chrome Eklentisi v11 DNR + CORS ile ev IP'sinden oynat!
   if (
     !activeLocalForRaw &&
     !options?.forceProxy &&
     !options?.forceVercelTunnel &&
     !isPlainHttp &&
     isChromeHuhuBridgeAvailable() &&
-    (isSunshine || (inlineReferer && isIpLocked))
+    Boolean(inlineReferer)
   ) {
-    let refHost = defaultRefDom || 'huhu.to';
-    if (inlineReferer) {
-      try {
-        refHost = new URL(inlineReferer).hostname.replace(/^www\./i, '') || refHost;
-      } catch {
-        // Keep default
-      }
-    }
-    registerStreamHostWithChromeBridge(text, refHost);
+    registerStreamHostWithChromeBridge(text, inlineReferer);
     return { finalUrl: text, via: 'chrome-bridge' };
   }
 
