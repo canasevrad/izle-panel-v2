@@ -64,6 +64,12 @@ import type {
   WorkspaceMode,
 } from './types/stream';
 import {
+  getSecretAutoLockOnTabBlur,
+  lockSecretVodRuntimeSession,
+  secretVodRuntimeCache,
+  subscribeSecretSessionUnlocked,
+} from './utils/secretVodHelpers';
+import {
   CINEMA_VIRTUAL_SOURCE_PREFIX,
   clearCinemaLocalStateForKeys,
   customSourceToCatalogItem,
@@ -209,6 +215,15 @@ function AppWorkspace() {
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('live');
+  const [isSecretPinUnlocked, setIsSecretPinUnlocked] = useState<boolean>(
+    () => secretVodRuntimeCache.isUnlocked,
+  );
+
+  useEffect(() => {
+    return subscribeSecretSessionUnlocked((unlocked) => {
+      setIsSecretPinUnlocked(unlocked);
+    });
+  }, []);
   const [isCinemaPlaying, setIsCinemaPlaying] = useState(false);
   const [cinemaVirtualSource, setCinemaVirtualSource] = useState<StreamSource | null>(null);
   const [isIptvPlaying, setIsIptvPlaying] = useState(false);
@@ -403,13 +418,12 @@ function AppWorkspace() {
 
   const customCinemaSources = useMemo(
     () =>
-      sources.filter(
-        (source) =>
-          source.enabled &&
-          source.category === 'cinema_vod' &&
-          (isAdmin || source.cinemaMeta?.shared !== false),
-      ),
-    [isAdmin, sources],
+      !isAdmin || !isSecretPinUnlocked
+        ? []
+        : sources.filter(
+            (source) => source.enabled && source.category === 'cinema_vod',
+          ),
+    [isAdmin, isSecretPinUnlocked, sources],
   );
 
   const disabledSourcesCount = useMemo(
@@ -1276,7 +1290,11 @@ function AppWorkspace() {
   ]);
 
   const isCinemaTheaterActive =
-    canViewContent && isAdmin && workspaceMode === 'cinema' && isCinemaPlaying;
+    canViewContent &&
+    isAdmin &&
+    isSecretPinUnlocked &&
+    workspaceMode === 'cinema' &&
+    isCinemaPlaying;
   const isIptvTheaterActive =
     canViewContent && isAdmin && workspaceMode === 'iptv' && isIptvPlaying;
   const isDetachedTheaterActive = isCinemaTheaterActive || isIptvTheaterActive;
@@ -2192,7 +2210,19 @@ function AppWorkspace() {
         }
       }
 
-      const summary = describeSourceDiff(currentSources, result.sources);
+      const filterPublicDiff = (list: StreamSource[]) =>
+        secretVodRuntimeCache.isUnlocked
+          ? list.filter((s) => s.category !== 'iptv_vault')
+          : list.filter(
+              (s) =>
+                s.category !== 'cinema_vod' &&
+                s.category !== 'hidden' &&
+                s.category !== 'iptv_vault',
+            );
+      const summary = describeSourceDiff(
+        filterPublicDiff(currentSources),
+        filterPublicDiff(result.sources),
+      );
       setSources(result.sources);
       return kind === 'viewers' ? null : summary;
     },
@@ -2464,6 +2494,7 @@ function AppWorkspace() {
   ]);
 
   const handleOpenCinemaShowcase = useCallback(() => {
+    if (!secretVodRuntimeCache.isUnlocked) return;
     setIsOledStageMode(false);
     setIsIptvPlaying(false);
     setIptvVirtualSource(null);
@@ -3515,6 +3546,7 @@ function AppWorkspace() {
 
   const handleLaunchCinemaPlayback = useCallback(
     (request: CinemaPlaybackLaunchRequest) => {
+      if (!secretVodRuntimeCache.isUnlocked) return;
       const cleanUrls = parseSourceUrlList('', request.urls);
       if (cleanUrls.length === 0) return;
 
@@ -3587,6 +3619,81 @@ function AppWorkspace() {
     },
     [favoriteScope, isMultiView],
   );
+
+  const handleLockSecretSessionGlobal = useCallback(() => {
+    lockSecretVodRuntimeSession();
+    setIsCinemaPlaying(false);
+    setCinemaVirtualSource(null);
+    setCinemaResumeSec(0);
+    setActiveCinemaItemKey('');
+    setWorkspaceMode((prev) => (prev === 'cinema' ? 'live' : prev));
+    setActiveSourceId((prev) => (isCinemaVirtualSourceId(prev) ? '' : prev));
+  }, []);
+
+  // Gizli PIN kilitlendigi an Sinema vitrini veya Sinema oynaticisi aciksa aninda kapatip Canli TV'ye don!
+  useEffect(() => {
+    if (isSecretPinUnlocked) return;
+    if (workspaceMode === 'cinema' || isCinemaPlaying || cinemaVirtualSource) {
+      setIsCinemaPlaying(false);
+      setCinemaVirtualSource(null);
+      setCinemaResumeSec(0);
+      setActiveCinemaItemKey('');
+      if (workspaceMode === 'cinema') {
+        setWorkspaceMode('live');
+      }
+      setActiveSourceId((prev) => {
+        if (!isCinemaVirtualSourceId(prev)) return prev;
+        const fallbackLive =
+          accessibleSources.find((s) => s.enabled) ?? accessibleSources[0] ?? null;
+        return fallbackLive ? fallbackLive.id : '';
+      });
+    }
+  }, [
+    accessibleSources,
+    cinemaVirtualSource,
+    isCinemaPlaying,
+    isSecretPinUnlocked,
+    workspaceMode,
+  ]);
+
+  // "Sekme Degisince Otomatik Kilitle" aciksa Sinema ekranindayken de sekme gizlenince PIN'i kilitle!
+  useEffect(() => {
+    if (!isSecretPinUnlocked) return;
+    const onVis = () => {
+      if (document.visibilityState === 'hidden' && getSecretAutoLockOnTabBlur()) {
+        handleLockSecretSessionGlobal();
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [handleLockSecretSessionGlobal, isSecretPinUnlocked]);
+
+  // Canli TV veya Sinema ekranindayken Ctrl+Shift+L basilirsa:
+  // - PIN kapaliysa IPTV uzerindeki Gizli PIN giris penceresini acar
+  // - Sinema ekranindayken basilirsa aninda Gizli Modu kilitler ve Sinema'yi gizler!
+  useEffect(() => {
+    if (!canViewContent || !isAdmin) return;
+    const onGlobalSecretKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey && event.shiftKey && event.key.toLowerCase() === 'l')) return;
+      if (workspaceMode === 'iptv' && !isIptvPlaying) return; // IPTV kendi icinde modal toggle yapar
+      event.preventDefault();
+      if (workspaceMode === 'cinema') {
+        handleLockSecretSessionGlobal();
+        return;
+      }
+      secretVodRuntimeCache.isModalOpen = true;
+      handleOpenIptvHub();
+    };
+    window.addEventListener('keydown', onGlobalSecretKey);
+    return () => window.removeEventListener('keydown', onGlobalSecretKey);
+  }, [
+    canViewContent,
+    handleLockSecretSessionGlobal,
+    handleOpenIptvHub,
+    isAdmin,
+    isIptvPlaying,
+    workspaceMode,
+  ]);
 
   const handleSwitchToLiveTv = useCallback(() => {
     setIsOledStageMode(false);
@@ -3912,7 +4019,13 @@ function AppWorkspace() {
     }
   }
 
-  if (canViewContent && isAdmin && workspaceMode === 'cinema' && !isCinemaPlaying) {
+  if (
+    canViewContent &&
+    isAdmin &&
+    isSecretPinUnlocked &&
+    workspaceMode === 'cinema' &&
+    !isCinemaPlaying
+  ) {
     return (
       <CinemaHubSection
         customCinemaSources={customCinemaSources}
@@ -3942,6 +4055,7 @@ function AppWorkspace() {
         }
         onSwitchToLiveTv={handleSwitchToLiveTv}
         onSwitchToIptv={handleOpenIptvHub}
+        onLockSecretSession={handleLockSecretSessionGlobal}
         onSaveCinemaItem={handleSaveCinemaItem}
         onBulkImportCinemaItems={handleBulkImportCinemaItems}
         onDeleteCustomCinemaItem={handleRemoveSource}
@@ -4060,14 +4174,26 @@ function AppWorkspace() {
                 <div className="flex shrink-0 items-center gap-1.5">
                   {canViewContent && isAdmin && (
                     <>
-                      <button
-                        type="button"
-                        onClick={handleOpenCinemaShowcase}
-                        className="rounded-lg border border-purple-400/60 bg-purple-500/15 px-2 py-0.5 text-[11px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
-                        title="Sana ozel Film & Dizi Sinema Arsivini ac"
-                      >
-                        🎬 Sinema
-                      </button>
+                      {isSecretPinUnlocked && (
+                        <div className="inline-flex items-center">
+                          <button
+                            type="button"
+                            onClick={handleOpenCinemaShowcase}
+                            className="rounded-l-lg border border-purple-400/60 bg-purple-500/15 px-2 py-0.5 text-[11px] font-bold text-purple-100 transition hover:border-purple-300 hover:bg-purple-500/25"
+                            title="Sana ozel Film & Dizi Sinema Arsivini ac"
+                          >
+                            🎬 Sinema
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleLockSecretSessionGlobal}
+                            className="rounded-r-lg border border-l-0 border-rose-400/60 bg-rose-950/60 px-1.5 py-0.5 text-[10px] font-bold text-rose-200 transition hover:bg-rose-500 hover:text-white"
+                            title="Gizli PIN oturumunu kilitle ve Sinema bolumunu gizle"
+                          >
+                            🔒
+                          </button>
+                        </div>
+                      )}
                       <button
                         type="button"
                         onClick={handleOpenIptvHub}

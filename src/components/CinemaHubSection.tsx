@@ -76,6 +76,7 @@ type CinemaHubSectionProps = {
   onResumeActivePlayer?: () => void;
   onSwitchToLiveTv: () => void;
   onSwitchToIptv: () => void;
+  onLockSecretSession?: () => void;
   onSaveCinemaItem: (payload: CinemaEditorSubmitPayload) => Promise<boolean>;
   onBulkImportCinemaItems: (items: BulkCinemaImportItem[]) => Promise<number>;
   onDeleteCustomCinemaItem: (sourceId: string) => Promise<void>;
@@ -100,6 +101,7 @@ export function CinemaHubSection({
   onResumeActivePlayer,
   onSwitchToLiveTv,
   onSwitchToIptv,
+  onLockSecretSession,
   onSaveCinemaItem,
   onBulkImportCinemaItems,
   onDeleteCustomCinemaItem,
@@ -507,6 +509,17 @@ export function CinemaHubSection({
                 className="rounded-xl border border-cyan-400/60 bg-cyan-500/15 px-3 py-1.5 text-xs font-semibold text-cyan-100 transition hover:border-cyan-300"
               >
                 ▶ Oynaticiya Don
+              </button>
+            )}
+
+            {onLockSecretSession && (
+              <button
+                type="button"
+                onClick={onLockSecretSession}
+                className="rounded-xl border border-rose-400/75 bg-rose-500/20 px-2.5 py-1.5 text-xs font-bold text-rose-100 transition hover:bg-rose-500 hover:text-white"
+                title="Gizli PIN oturumunu hemen kilitle ve Sinema bolumunu gizle"
+              >
+                🔒 Gizliyi Kilitle
               </button>
             )}
           </div>

@@ -101,7 +101,7 @@ export function CinemaEditorModal({
     existingMeta?.overview ?? prefillCatalogItem?.overview ?? '',
   );
   const [sharedWithViewers, setSharedWithViewers] = useState<boolean>(
-    existingMeta?.shared ?? true,
+    existingMeta?.shared ?? false,
   );
 
   const [streamRows, setStreamRows] = useState<StreamRowDraft[]>(() => {

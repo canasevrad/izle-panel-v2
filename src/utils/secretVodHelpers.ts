@@ -474,7 +474,29 @@ export const secretVodRuntimeCache: {
   nightBadgesByKey: new Map<string, VodNightBadgeInfo | null>(),
 };
 
+const secretSessionUnlockListeners = new Set<(unlocked: boolean) => void>();
+
+function emitSecretSessionUnlockedChange(unlocked: boolean): void {
+  for (const fn of secretSessionUnlockListeners) {
+    try {
+      fn(unlocked);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function subscribeSecretSessionUnlocked(
+  listener: (unlocked: boolean) => void,
+): () => void {
+  secretSessionUnlockListeners.add(listener);
+  return () => {
+    secretSessionUnlockListeners.delete(listener);
+  };
+}
+
 export function lockSecretVodRuntimeSession(): void {
+  const wasUnlocked = secretVodRuntimeCache.isUnlocked;
   secretVodRuntimeCache.isUnlocked = false;
   secretVodRuntimeCache.isModalOpen = false;
   secretVodRuntimeCache.spotlightCandidate = null;
@@ -484,6 +506,22 @@ export function lockSecretVodRuntimeSession(): void {
   secretVodRuntimeCache.selectedDiscoverMovie = null;
   secretVodRuntimeCache.matchedDiscoverStreams = [];
   secretVodRuntimeCache.seenRandomUids.clear();
+  if (wasUnlocked || secretSessionUnlockListeners.size > 0) {
+    emitSecretSessionUnlockedChange(false);
+  }
+}
+
+export function setSecretVodRuntimeUnlocked(next: boolean): void {
+  if (!next) {
+    lockSecretVodRuntimeSession();
+    return;
+  }
+  const changed = !secretVodRuntimeCache.isUnlocked;
+  secretVodRuntimeCache.isUnlocked = true;
+  ensureNightBadgeMemoryHydrated();
+  if (changed || secretSessionUnlockListeners.size > 0) {
+    emitSecretSessionUnlockedChange(true);
+  }
 }
 
 function foldVodTitleAscii(raw: string): string {

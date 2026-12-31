@@ -114,6 +114,8 @@ import {
   isExplicitAdultCatalogItem,
   isExplicitAdultFolderName,
   lockSecretVodRuntimeSession,
+  setSecretVodRuntimeUnlocked,
+  subscribeSecretSessionUnlocked,
   lookupKnownVodBilingualAliases,
   lookupVodNightMemoryStatus,
   mergeCloudNightMemoryEntries,
@@ -433,11 +435,23 @@ export function IptvHubSection({
   }, []);
 
   const setIsSecretSessionUnlocked = useCallback((next: boolean) => {
-    secretVodRuntimeCache.isUnlocked = next;
-    if (next) {
-      ensureNightBadgeMemoryHydrated();
-    }
+    setSecretVodRuntimeUnlocked(next);
     setIsSecretSessionUnlockedState(next);
+  }, []);
+
+  useEffect(() => {
+    return subscribeSecretSessionUnlocked((unlocked) => {
+      setIsSecretSessionUnlockedState(unlocked);
+      if (!unlocked) {
+        iptvRuntimeCache.onlyShowNightBadgedVods = false;
+        inFlightNightKeysRef.current.clear();
+        setNightScanProgress(null);
+        setInspectedNightVod(null);
+        setOnlyShowNightBadgedVodsState(false);
+        setIsSecretModalOpenState(false);
+        setNightBadgeVersion((v) => v + 1);
+      }
+    });
   }, []);
 
   const [nightBadgeVersion, setNightBadgeVersion] = useState<number>(0);
@@ -3911,13 +3925,15 @@ export function IptvHubSection({
               >
                 📺 Canli TV
               </button>
-              <button
-                type="button"
-                onClick={onSwitchToCinema}
-                className="rounded-lg px-3 py-1.5 text-xs font-semibold text-purple-300 transition hover:bg-zinc-900 hover:text-purple-200"
-              >
-                🎬 Sinema
-              </button>
+              {isSecretSessionUnlocked && (
+                <button
+                  type="button"
+                  onClick={onSwitchToCinema}
+                  className="rounded-lg px-3 py-1.5 text-xs font-semibold text-purple-300 transition hover:bg-zinc-900 hover:text-purple-200"
+                >
+                  🎬 Sinema
+                </button>
+              )}
               <button
                 type="button"
                 className="rounded-lg bg-emerald-400 px-3 py-1.5 text-xs font-bold text-zinc-950 shadow-sm"
@@ -3972,7 +3988,7 @@ export function IptvHubSection({
                   type="button"
                   onClick={handleLockSecretSessionCompletely}
                   className="rounded-r-xl border border-l-0 border-rose-400/75 bg-rose-950/60 px-2 py-1.5 text-xs font-bold text-rose-200 transition hover:bg-rose-500 hover:text-white"
-                  title="Gizli Modu Hemen Kilitle & +18 Klasorleri Gizle"
+                  title="Gizli Modu Hemen Kilitle (Sinema & +18 Klasorleri Gizle)"
                 >
                   🔒
                 </button>
