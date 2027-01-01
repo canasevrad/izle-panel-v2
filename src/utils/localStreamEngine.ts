@@ -1,4 +1,4 @@
-import { isLgWebOsBrowser } from './tvEnvironment';
+import { isLgWebOsBrowser, isWebOsHomebrewChromium } from './tvEnvironment';
 
 export const WEBOS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47832';
 export const WINDOWS_LOCAL_ENGINE_ORIGIN = 'http://127.0.0.1:47831';
@@ -323,7 +323,10 @@ function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
   try {
     const saved = localStorage.getItem(LAST_VERIFIED_ENGINE_KEY);
     const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
-    if (saved === 'webos-ipk' && (isLgWebOsBrowser() || window.location?.protocol === 'file:')) {
+    if (
+      saved === 'webos-ipk' &&
+      (isLgWebOsBrowser() || isWebOsHomebrewChromium() || window.location?.protocol === 'file:')
+    ) {
       return { origin: WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-ipk' };
     }
     if (saved === 'lan-pc') {
@@ -764,10 +767,15 @@ export async function probeLocalStreamEngines(
     return { activeOrigin: detectedLanPcOrigin || WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-starfish' };
   }
 
+  const uaForProbe = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+  const isNonMobileDesktopOrTvLinux =
+    /Linux/i.test(uaForProbe) && !/Android/i.test(uaForProbe);
   const shouldCheckWebOs =
     window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN ||
     isRunningInsideNativeIpkContext() ||
-    isLgWebOsBrowser();
+    isLgWebOsBrowser() ||
+    isWebOsHomebrewChromium() ||
+    isNonMobileDesktopOrTvLinux;
 
   if (shouldCheckWebOs) {
     wakeWebOsLocalLunaService();

@@ -27,16 +27,32 @@ export function isLgWebOsBrowser(): boolean {
     webOS?: unknown;
     PalmSystem?: unknown;
     PalmServiceBridge?: unknown;
+    WebOSServiceBridge?: unknown;
   };
-  if (win.webOS || win.PalmSystem || win.PalmServiceBridge) {
+  if (win.webOS || win.PalmSystem || win.PalmServiceBridge || win.WebOSServiceBridge) {
     return true;
   }
   return /\b(Web0S|webOS|NetCast|LGE|LG\s*Browser|LGSmartTV)\b/i.test(ua);
 }
 
+// LG webOS Homebrew Channel uzerinden kurulan Chromium tarayicisini (Linux aarch64 / armv7l / armv8l) tani!
+export function isWebOsHomebrewChromium(): boolean {
+  if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
+  if (isLgWebOsBrowser()) return false;
+  const ua = navigator.userAgent || '';
+  if (/Android|Windows|Macintosh|iPhone|iPad/i.test(ua)) return false;
+  const isArmLinux =
+    /\bLinux\s+(?:aarch64|armv[78][a-z]*|arm64)\b/i.test(ua) ||
+    (/\bX11;\s*Linux\b/i.test(ua) &&
+      typeof navigator.platform === 'string' &&
+      /aarch64|armv/i.test(navigator.platform));
+  const noTouch = (navigator.maxTouchPoints ?? 0) === 0;
+  return isArmLinux && noTouch;
+}
+
 export function isSmartTvBrowser(): boolean {
   if (typeof window === 'undefined' || typeof navigator === 'undefined') return false;
-  if (isLgWebOsBrowser()) return true;
+  if (isLgWebOsBrowser() || isWebOsHomebrewChromium()) return true;
   const ua = navigator.userAgent || '';
   return /\b(SMART-TV|SmartTV|Tizen|BRAVIA|HbbTV|VIDAA|Viera|AFT[A-Z0-9]*|Android\s*TV|GoogleTV|AppleTV|CrKey|Hisense|PhilipsTV|Opera\s*TV)\b/i.test(
     ua,
@@ -49,6 +65,9 @@ export function detectDeviceDisplayName(): string {
 
   if (isLgWebOsBrowser()) {
     return 'LG OLED webOS TV';
+  }
+  if (isWebOsHomebrewChromium()) {
+    return 'LG TV Chromium';
   }
   if (/Tizen/i.test(ua)) return 'Samsung Smart TV';
   if (/BRAVIA/i.test(ua)) return 'Sony Bravia TV';

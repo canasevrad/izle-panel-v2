@@ -431,15 +431,7 @@ export function IptvHubSection({
     }
   }, []);
 
-  const handleScrollAllTheWayToTop = useCallback(() => {
-    iptvRuntimeCache.windowScrollY = 0;
-    applyHubScrollTop(0, true);
-    if (poolScrollRef.current) {
-      poolScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
-    }
-    setFocusedCardIndex(0);
-    setShowScrollTopBtn(false);
-  }, [applyHubScrollTop]);
+
 
   const [onlyShowFavItems, setOnlyShowFavItemsState] = useState<boolean>(
     () => iptvRuntimeCache.onlyShowFavItems,
@@ -472,20 +464,7 @@ export function IptvHubSection({
     setIsSecretSessionUnlockedState(next);
   }, []);
 
-  useEffect(() => {
-    return subscribeSecretSessionUnlocked((unlocked) => {
-      setIsSecretSessionUnlockedState(unlocked);
-      if (!unlocked) {
-        iptvRuntimeCache.onlyShowNightBadgedVods = false;
-        inFlightNightKeysRef.current.clear();
-        setNightScanProgress(null);
-        setInspectedNightVod(null);
-        setOnlyShowNightBadgedVodsState(false);
-        setIsSecretModalOpenState(false);
-        setNightBadgeVersion((v) => v + 1);
-      }
-    });
-  }, []);
+
 
   const [nightBadgeVersion, setNightBadgeVersion] = useState<number>(0);
   const [nightScanProgress, setNightScanProgress] = useState<{
@@ -515,6 +494,21 @@ export function IptvHubSection({
   const isAutoExpandingFolderRef = useRef<boolean>(false);
   const [nightRetryNonce, setNightRetryNonce] = useState<number>(0);
   const clientOsForNight = useMemo(() => detectClientOsPlatform(), []);
+
+  useEffect(() => {
+    return subscribeSecretSessionUnlocked((unlocked) => {
+      setIsSecretSessionUnlockedState(unlocked);
+      if (!unlocked) {
+        iptvRuntimeCache.onlyShowNightBadgedVods = false;
+        inFlightNightKeysRef.current.clear();
+        setNightScanProgress(null);
+        setInspectedNightVod(null);
+        setOnlyShowNightBadgedVodsState(false);
+        setIsSecretModalOpenState(false);
+        setNightBadgeVersion((v) => v + 1);
+      }
+    });
+  }, []);
 
   const handleLockSecretSessionCompletely = useCallback(() => {
     lockSecretVodRuntimeSession();
@@ -653,6 +647,16 @@ export function IptvHubSection({
   const serverCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const foldersScrollRef = useRef<HTMLDivElement | null>(null);
   const folderBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const handleScrollAllTheWayToTop = useCallback(() => {
+    iptvRuntimeCache.windowScrollY = 0;
+    applyHubScrollTop(0, true);
+    if (poolScrollRef.current) {
+      poolScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    setFocusedCardIndex(0);
+    setShowScrollTopBtn(false);
+  }, [applyHubScrollTop]);
 
   const scrollChildInsideContainerOnly = useCallback(
     (container: HTMLElement | null, child: HTMLElement | null) => {

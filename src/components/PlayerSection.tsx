@@ -645,30 +645,6 @@ export function PlayerSection({
   }, [isOledStageMode, wakeStageUi]);
 
   const isMultiView = multiViewMode !== 'single';
-  const isStarfishShellMode =
-    localEngineKind === 'webos-starfish' || isTvStarfishShellActive();
-  const isStarfishVideoActive =
-    isStarfishShellMode &&
-    !isMultiView &&
-    canViewContent &&
-    Boolean(activeSource?.enabled) &&
-    effectivePlaybackMode === 'video' &&
-    !isExternalHandoffActive;
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (isStarfishVideoActive) {
-      document.documentElement.style.backgroundColor = 'transparent';
-      document.body.style.backgroundColor = 'transparent';
-      return () => {
-        document.documentElement.style.backgroundColor = '#000000';
-        document.body.style.backgroundColor = '#000000';
-      };
-    }
-    document.documentElement.style.backgroundColor = '#000000';
-    document.body.style.backgroundColor = '#000000';
-    return undefined;
-  }, [isStarfishVideoActive]);
 
   const showActionNotice = useCallback((text: string) => {
     if (actionNoticeTimerRef.current !== null) {
@@ -865,6 +841,31 @@ export function PlayerSection({
     : modeOverride === 'video' || isIptvVirtualSourceId(activeSource.id) || isIptvWorkspace
     ? 'video'
     : detectAutoPlaybackMode(activeSource.url);
+
+  const isStarfishShellMode =
+    localEngineKind === 'webos-starfish' || isTvStarfishShellActive();
+  const isStarfishVideoActive =
+    isStarfishShellMode &&
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    effectivePlaybackMode === 'video' &&
+    !isExternalHandoffActive;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isStarfishVideoActive) {
+      document.documentElement.style.backgroundColor = 'transparent';
+      document.body.style.backgroundColor = 'transparent';
+      return () => {
+        document.documentElement.style.backgroundColor = '#000000';
+        document.body.style.backgroundColor = '#000000';
+      };
+    }
+    document.documentElement.style.backgroundColor = '#000000';
+    document.body.style.backgroundColor = '#000000';
+    return undefined;
+  }, [isStarfishVideoActive]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1242,6 +1243,7 @@ export function PlayerSection({
 
   useEffect(() => {
     if (
+      isStarfishVideoActive ||
       isMultiView ||
       !activeSource ||
       !activeSource.enabled ||
@@ -1723,6 +1725,9 @@ export function PlayerSection({
   );
 
   useEffect(() => {
+    if (isStarfishVideoActive) {
+      return;
+    }
     if (
       isMultiView ||
       !activeSource?.enabled ||
@@ -1757,6 +1762,7 @@ export function PlayerSection({
     canViewContent,
     effectivePlaybackMode,
     isMultiView,
+    isStarfishVideoActive,
     liveEdgeState.isLive,
     reloadNonce,
     videoRef,
@@ -2698,6 +2704,10 @@ export function PlayerSection({
       return;
     }
 
+    if (isStarfishVideoActive) {
+      return;
+    }
+
     const video = videoRef.current;
     if (!video) return;
 
@@ -2792,6 +2802,7 @@ export function PlayerSection({
     activeVariantIndex,
     canViewContent,
     isMultiView,
+    isStarfishVideoActive,
     reloadNonce,
     videoRef,
     onStatusChange,
@@ -2802,7 +2813,7 @@ export function PlayerSection({
   // TV Dostu Tembel (Lazy) FPS Olcumu: Sadece Uydu Bilgi Bari veya ⚙️ Ayarlar acikken calisir;
   // bar kapandigi anda setInterval tamamen durur (mac boyunca sifir arka plan islemci/re-render yuku).
   useEffect(() => {
-    if (!isTelemetrySamplingActive) return;
+    if (!isTelemetrySamplingActive || isStarfishVideoActive) return;
 
     const video = videoRef.current;
     if (!video) return;
