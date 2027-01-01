@@ -26,6 +26,7 @@ import {
 import {
   canUseStreamTunnelNow,
   getActiveLocalStreamEngineOrigin,
+  getActiveVlcPipeOrigin,
   isLocalVlcPipeAvailable,
   isQuotaShieldAdminUnlocked,
   isVercelQuotaShieldEnabled,
@@ -592,7 +593,7 @@ export function attachStreamToVideo(
   };
 
   const withExpectM3u8ForLocalHls = (candidate: string): string => {
-    if (!/^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/stream\?/i.test(candidate)) {
+    if (!/^http:\/\/(?:127\.0\.0\.1|localhost|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?\/api\/stream\?/i.test(candidate)) {
       return candidate;
     }
     try {
@@ -619,7 +620,7 @@ export function attachStreamToVideo(
       Boolean(parseVercelTunnelHuhuUrl(targetUrl)) ||
       isHlsUrl(targetUrl)
     ) {
-      const isLocalLoopback = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(targetUrl);
+      const isLocalLoopback = /^http:\/\/(?:127\.0\.0\.1|localhost|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?\//i.test(targetUrl);
       return appendVlcPipeIfSupported(isLocalLoopback ? ['hls', 'mpegts'] : ['hls']);
     }
     if (
@@ -1232,7 +1233,7 @@ export function attachStreamToVideo(
         callbacks.onEngineResolved?.(formatEngineDisplay('HLS'));
         const hlsLoadUrl = withExpectM3u8ForLocalHls(activeStreamUrl);
         const isLocalLoopbackStream =
-          /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(hlsLoadUrl);
+          /^http:\/\/(?:127\.0\.0\.1|localhost|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?\//i.test(hlsLoadUrl);
         const hasVlcPipeFallback = engineOrder.includes('vlcpipe');
         let hlsManifestParsed = false;
         let startupCodecSwapTried = false;
@@ -1437,10 +1438,10 @@ export function attachStreamToVideo(
 
     if ((kind === 'mpegts' || kind === 'vlcpipe') && mpegts.isSupported()) {
       const isVlcPipeMode = kind === 'vlcpipe';
-      const localOriginNow = getActiveLocalStreamEngineOrigin();
+      const vlcPipeOriginNow = getActiveVlcPipeOrigin() || getActiveLocalStreamEngineOrigin();
       const targetTsUrl = isVlcPipeMode
-        ? localOriginNow
-          ? buildLocalVlcPipeStreamUrl(localOriginNow, url)
+        ? vlcPipeOriginNow
+          ? buildLocalVlcPipeStreamUrl(vlcPipeOriginNow, url)
           : ''
         : toRawTsFallbackUrl(activeStreamUrl);
 
@@ -1454,7 +1455,7 @@ export function attachStreamToVideo(
       }
 
       const isLocalLoopbackTs =
-        /^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(targetTsUrl);
+        /^http:\/\/(?:127\.0\.0\.1|localhost|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)(?::\d+)?\//i.test(targetTsUrl);
 
       emitEmptyQuality();
       callbacks.onEngineResolved?.(

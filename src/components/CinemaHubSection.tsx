@@ -107,6 +107,8 @@ export function CinemaHubSection({
   onDeleteCustomCinemaItem,
   onBulkDeleteCinemaItems,
 }: CinemaHubSectionProps) {
+  const cinemaScrollRef = useRef<HTMLDivElement | null>(null);
+  const [showCinemaScrollTop, setShowCinemaScrollTop] = useState<boolean>(false);
   const [filterTab, setFilterTab] = useState<ArchiveFilterKey>('all');
   const [selectedGenre, setSelectedGenre] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -474,7 +476,13 @@ export function CinemaHubSection({
   }
 
   return (
-    <div className={`min-h-screen text-zinc-100 ${isTvMode ? 'bg-black' : 'bg-zinc-950'}`}>
+    <div
+      ref={cinemaScrollRef}
+      onScroll={(e) => setShowCinemaScrollTop(e.currentTarget.scrollTop > 220)}
+      className={`h-screen overflow-y-auto overflow-x-hidden text-zinc-100 ${
+        isTvMode ? 'bg-black' : 'bg-zinc-950'
+      }`}
+    >
       {/* Ust Navigasyon: Canli TV | Sinema (Kisisel Arsiv) | IPTV */}
       <header className={`sticky top-0 z-30 border-b border-zinc-800/90 px-3 py-2.5 sm:px-6 ${isTvMode ? 'bg-black/95' : 'bg-zinc-950/95'}`}>
         <div className="mx-auto flex max-w-[1600px] flex-wrap items-center justify-between gap-2.5">
@@ -1204,6 +1212,20 @@ export function CinemaHubSection({
           onClose={() => setIsEditorOpen(false)}
           onSubmit={handleEditorSubmit}
         />
+      )}
+
+      {showCinemaScrollTop && (
+        <button
+          type="button"
+          onClick={() => {
+            window.scrollTo(0, 0);
+            cinemaScrollRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+          className="fixed bottom-5 right-5 z-40 rounded-2xl border border-purple-400/80 bg-zinc-950/95 px-4 py-2.5 text-xs font-extrabold text-purple-200 shadow-2xl transition hover:border-purple-300 hover:bg-purple-500 hover:text-zinc-950"
+          title="Sinema vitrininin en ustune cik"
+        >
+          ⬆️ En Uste Cik
+        </button>
       )}
 
       {isVodImportOpen && (

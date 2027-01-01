@@ -319,8 +319,9 @@ export function useTvNavigation({
         if (video && playbackMode === 'video') {
           event.preventDefault();
           const isFiniteVod =
-            Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3;
-          const jumpSec = isFiniteVod ? 15 : 5;
+            isDetachedTheaterActive ||
+            (Number.isFinite(video.duration) && video.duration > 0 && video.duration < 86400 * 3);
+          const jumpSec = isFiniteVod ? Math.max(15, getVodSeekStepSeconds() * 2) : 5;
           if (transport === 'play') {
             void video.play().catch(() => undefined);
             showTemporaryOsd('▶ Oynatiliyor', 1300);

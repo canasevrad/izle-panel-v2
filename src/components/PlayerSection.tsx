@@ -48,8 +48,11 @@ import {
 } from '../utils/externalPlayerLauncher';
 import {
   getActiveLocalEngineKind,
+  getDetectedLanPcBridgeOrigin,
+  getSavedManualLanPcOrigin,
   isVercelQuotaShieldEnabled,
   probeLocalStreamEngines,
+  setSavedManualLanPcOrigin,
   setVercelQuotaShieldEnabled,
   subscribeLocalEngineState,
   syncQuotaShieldAdminAccess,
@@ -287,6 +290,12 @@ export function PlayerSection({
   const [localEngineKind, setLocalEngineKind] = useState<LocalEngineKind>(() =>
     getActiveLocalEngineKind(),
   );
+  const [lanPcBridgeOrigin, setLanPcBridgeOrigin] = useState<string>(() =>
+    getDetectedLanPcBridgeOrigin(),
+  );
+  const [manualLanPcDraft, setManualLanPcDraft] = useState<string>(() =>
+    getSavedManualLanPcOrigin().replace(/^https?:\/\//i, '').replace(/:47831$/, ''),
+  );
   const [quotaShieldEnabled, setQuotaShieldEnabled] = useState<boolean>(() =>
     isVercelQuotaShieldEnabled(),
   );
@@ -481,6 +490,7 @@ export function PlayerSection({
   useEffect(() => {
     const unsubscribe = subscribeLocalEngineState(() => {
       setLocalEngineKind(getActiveLocalEngineKind());
+      setLanPcBridgeOrigin(getDetectedLanPcBridgeOrigin());
       setQuotaShieldEnabled(isVercelQuotaShieldEnabled());
     });
     return unsubscribe;
@@ -1514,7 +1524,7 @@ export function PlayerSection({
   const handleDownloadWinVlcBridge = useCallback(() => {
     downloadWindowsVlcBridgeInstallerBat();
     showActionNotice(
-      '⚙️ izle-vlc-yerel-akis-kur-v3.6.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
+      '⚙️ izle-vlc-yerel-akis-kur-v3.7.bat indirildi; calistirdiginiz anda Yerel Akis Motoru v3 + VLC servisi aktif olur!',
     );
   }, [showActionNotice]);
 
@@ -1721,16 +1731,98 @@ export function PlayerSection({
     videoRef,
   ]);
 
+  const isExplicitVodSource =
+    isCinemaWorkspace ||
+    activeSource?.category === 'cinema_vod' ||
+    activeSource?.category === 'film';
+
   const showVodSeekControls =
     !isMultiView &&
     canViewContent &&
     Boolean(activeSource?.enabled) &&
     effectivePlaybackMode === 'video' &&
-    !liveEdgeState.isLive &&
-    (isFiniteSeekableVod ||
-      isCinemaWorkspace ||
-      activeSource?.category === 'cinema_vod' ||
-      activeSource?.category === 'film');
+    (isExplicitVodSource || (!liveEdgeState.isLive && isFiniteSeekableVod));
+
+  const [vodTimeline, setVodTimeline] = useState<{
+    currentSec: number;
+    durationSec: number;
+    bufferedSec: number;
+    isPaused: boolean;
+  }>({ currentSec: 0, durationSec: 0, bufferedSec: 0, isPaused: false });
+  const [isVodDeckVisible, setIsVodDeckVisible] = useState<boolean>(true);
+  const vodDeckTimerRef = useRef<number | null>(null);
+
+  const wakeVodDeck = useCallback(() => {
+    setIsVodDeckVisible(true);
+    if (vodDeckTimerRef.current !== null) {
+      window.clearTimeout(vodDeckTimerRef.current);
+    }
+    vodDeckTimerRef.current = window.setTimeout(() => {
+      const v = videoRef.current;
+      if (v && !v.paused) {
+        setIsVodDeckVisible(false);
+      }
+      vodDeckTimerRef.current = null;
+    }, 5200);
+  }, [videoRef]);
+
+  useEffect(() => {
+    if (!showVodSeekControls) {
+      setVodTimeline({ currentSec: 0, durationSec: 0, bufferedSec: 0, isPaused: false });
+      return;
+    }
+    wakeVodDeck();
+    const video = videoRef.current;
+    if (!video) return;
+
+    const syncTimeline = () => {
+      const cur = Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0;
+      const rawDur = video.duration;
+      const dur = Number.isFinite(rawDur) && rawDur > 0 && rawDur < 86400 * 3 ? rawDur : 0;
+      let buf = 0;
+      try {
+        if (video.buffered && video.buffered.length > 0) {
+          buf = video.buffered.end(video.buffered.length - 1);
+        }
+      } catch {
+        buf = 0;
+      }
+      setVodTimeline({
+        currentSec: cur,
+        durationSec: dur,
+        bufferedSec: Math.min(dur || buf, buf),
+        isPaused: video.paused,
+      });
+    };
+
+    syncTimeline();
+    const onUserWake = () => wakeVodDeck();
+    video.addEventListener('timeupdate', syncTimeline);
+    video.addEventListener('durationchange', syncTimeline);
+    video.addEventListener('progress', syncTimeline);
+    video.addEventListener('play', syncTimeline);
+    video.addEventListener('pause', syncTimeline);
+    window.addEventListener('mousemove', onUserWake, { passive: true });
+    window.addEventListener('wheel', onUserWake, { passive: true });
+    window.addEventListener('keydown', onUserWake, true);
+    window.addEventListener('touchstart', onUserWake, { passive: true });
+
+    return () => {
+      video.removeEventListener('timeupdate', syncTimeline);
+      video.removeEventListener('durationchange', syncTimeline);
+      video.removeEventListener('progress', syncTimeline);
+      video.removeEventListener('play', syncTimeline);
+      video.removeEventListener('pause', syncTimeline);
+      window.removeEventListener('mousemove', onUserWake);
+      window.removeEventListener('wheel', onUserWake);
+      window.removeEventListener('keydown', onUserWake, true);
+      window.removeEventListener('touchstart', onUserWake);
+      if (vodDeckTimerRef.current !== null) {
+        window.clearTimeout(vodDeckTimerRef.current);
+        vodDeckTimerRef.current = null;
+      }
+    };
+  }, [activeSource?.id, activeSource?.url, showVodSeekControls, videoRef, wakeVodDeck]);
 
   const handleChangeVodSeekStep = useCallback(
     (nextRaw: number | string) => {
@@ -1742,6 +1834,22 @@ export function PlayerSection({
     [showActionNotice],
   );
 
+  const handleSaveManualLanPcIp = useCallback(() => {
+    const saved = setSavedManualLanPcOrigin(manualLanPcDraft);
+    setManualLanPcDraft(saved.replace(/^https?:\/\//i, '').replace(/:47831$/, ''));
+    void probeLocalStreamEngines(950).then((res) => {
+      if (res.kind === 'webos-ipk' || res.kind === 'lan-pc') {
+        showActionNotice(
+          saved
+            ? `🖥️ Ev PC VLC Koprusu kaydedildi (${saved}).`
+            : '📺 Otomatik Ev PC tarama modu aktif.',
+        );
+      } else if (saved) {
+        showActionNotice(`⚠️ ${saved} su an yanit vermedi (PC'de v3.7 acik oldugundan emin olun).`);
+      }
+    });
+  }, [manualLanPcDraft, showActionNotice]);
+
   const performCoalescedVodSeek = useCallback(
     (deltaSeconds: number): boolean => {
       const video = videoRef.current;
@@ -1751,9 +1859,10 @@ export function PlayerSection({
 
       const dur = video.duration;
       const hasFiniteDur = Number.isFinite(dur) && dur > 15 && dur < 86400 * 3;
-      if (!hasFiniteDur && liveEdgeState.isLive) {
+      if (!hasFiniteDur && liveEdgeState.isLive && !isExplicitVodSource) {
         return false;
       }
+      wakeVodDeck();
 
       const basePos =
         coalescedSeekTargetRef.current !== null
@@ -1823,12 +1932,39 @@ export function PlayerSection({
     },
     [
       effectivePlaybackMode,
+      isExplicitVodSource,
       isExternalHandoffActive,
       liveEdgeState.isLive,
       showActionNotice,
       videoRef,
+      wakeVodDeck,
     ],
   );
+
+  const handleScrubVodTimelineRatio = useCallback(
+    (ratio: number) => {
+      const video = videoRef.current;
+      if (!video) return;
+      const dur = video.duration;
+      if (!Number.isFinite(dur) || dur <= 5 || dur >= 86400 * 3) return;
+      const clampedRatio = Math.max(0, Math.min(1, ratio));
+      const targetSec = Math.min(Math.max(0, dur - 1), Math.round(dur * clampedRatio));
+      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      performCoalescedVodSeek(targetSec - cur);
+    },
+    [performCoalescedVodSeek, videoRef],
+  );
+
+  const handleToggleVodPlayPause = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    wakeVodDeck();
+    if (video.paused) {
+      void video.play().catch(() => undefined);
+    } else {
+      video.pause();
+    }
+  }, [videoRef, wakeVodDeck]);
 
   // Capture-Phase Sol/Sag Ok Yakalayici:
   // Chrome'un yerlesik <video controls> cubugunun 1 dakikalik (%5) otomatik atlamasini engeller,
@@ -2712,17 +2848,28 @@ export function PlayerSection({
             {!isMultiView && canViewContent && (
               localEngineKind === 'webos-ipk' ? (
                 <span
-                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
-                  title="LG webOS TV Yerel Akis Motoru (127.0.0.1:47832) aktif"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/65 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
+                  title={
+                    lanPcBridgeOrigin
+                      ? `LG webOS TV Yerel Motor (127.0.0.1:47832) + Ev Agi PC VLC Koprusu (${lanPcBridgeOrigin}) aktif`
+                      : 'LG webOS TV Yerel Akis Motoru v3 (127.0.0.1:47832) aktif — Sifir Vercel video kotasi'
+                  }
                 >
-                  📺 TV Yerel Motor
+                  {lanPcBridgeOrigin ? '📺 TV Yerel + 🖥️ Ev PC VLC' : '📺 TV Yerel Motor v3'}
+                </span>
+              ) : localEngineKind === 'lan-pc' ? (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/65 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
+                  title={`Ev Agi Windows PC Yerel Motoru & VLC Koprusu (${lanPcBridgeOrigin}) aktif`}
+                >
+                  🖥️ Ev PC Motoru (LAN)
                 </span>
               ) : localEngineKind === 'windows-v3' ? (
                 <span
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/60 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
-                  title="Windows PC Yerel Akis Motoru v3 (127.0.0.1:47831) aktif"
+                  title="Windows PC Yerel Akis Motoru & Ev Agi LG TV VLC Koprusu v3.7 (47831) aktif"
                 >
-                  🟢 PC Yerel Motor v3.6
+                  🟢 PC Yerel Motor v3.7
                 </span>
               ) : isAdmin && quotaShieldEnabled ? (
                 <span
@@ -3402,6 +3549,39 @@ export function PlayerSection({
                               <span className="text-[10px] text-zinc-400">.M3U</span>
                             </button>
                           </>
+                        )}
+
+                        {clientOsPlatform !== 'windows' && (
+                          <div className="space-y-1.5 rounded-lg border border-zinc-800 bg-black/70 p-2.5 text-[11px]">
+                            <div className="flex items-center justify-between">
+                              <span className="font-semibold text-zinc-300">TV &amp; Ev PC VLC Durumu:</span>
+                              <span className="font-bold text-emerald-300">
+                                {localEngineKind === 'webos-ipk'
+                                  ? lanPcBridgeOrigin
+                                    ? '🟢 TV + Ev PC VLC Aktif'
+                                    : '🟢 TV Yerel Motor v3'
+                                  : localEngineKind === 'lan-pc'
+                                  ? '🟢 Ev PC LAN Bagli'
+                                  : '⚪ Bulut / Kota Kalkani'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="text"
+                                value={manualLanPcDraft}
+                                onChange={(e) => setManualLanPcDraft(e.target.value)}
+                                placeholder="Ev PC IP (orn: 192.168.1.5 - bos=otomatik)"
+                                className="min-w-0 flex-1 rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-[11px] text-zinc-100 outline-none focus:border-emerald-400"
+                              />
+                              <button
+                                type="button"
+                                onClick={handleSaveManualLanPcIp}
+                                className="shrink-0 rounded bg-emerald-400 px-2.5 py-1 text-[11px] font-extrabold text-zinc-950 hover:bg-emerald-300"
+                              >
+                                Bagla
+                              </button>
+                            </div>
+                          </div>
                         )}
                       </div>
                     </div>
@@ -4464,26 +4644,135 @@ export function PlayerSection({
             </div>
           ) : activeSource?.enabled ? (
             effectivePlaybackMode === 'video' ? (
-              <video
-                ref={videoRef}
-                className="h-full w-full object-contain"
-                controls
-                autoPlay
-                playsInline
-                onCanPlay={onVideoCanPlay}
-                onError={onVideoError}
+              <div
+                className="relative h-full w-full"
+                onClick={() => {
+                  if (showVodSeekControls && isTvMode) {
+                    wakeVodDeck();
+                  }
+                }}
               >
-                {subtitleBlobUrl && (
-                  <track
-                    key={subtitleBlobUrl}
-                    kind="subtitles"
-                    src={subtitleBlobUrl}
-                    srcLang="tr"
-                    label={activeSubtitleLabel}
-                    default
-                  />
+                <video
+                  ref={videoRef}
+                  className="h-full w-full object-contain"
+                  controls={!showVodSeekControls}
+                  autoPlay
+                  playsInline
+                  onCanPlay={onVideoCanPlay}
+                  onError={onVideoError}
+                >
+                  {subtitleBlobUrl && (
+                    <track
+                      key={subtitleBlobUrl}
+                      kind="subtitles"
+                      src={subtitleBlobUrl}
+                      srcLang="tr"
+                      label={activeSubtitleLabel}
+                      default
+                    />
+                  )}
+                </video>
+
+                {showVodSeekControls && (isVodDeckVisible || vodTimeline.isPaused) && (
+                  <div
+                    onClick={(e) => e.stopPropagation()}
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    className="absolute inset-x-3 bottom-3 z-30 mx-auto max-w-4xl rounded-2xl border border-zinc-700/90 bg-zinc-950/95 px-4 py-3 text-xs text-zinc-100 shadow-2xl"
+                  >
+                    {/* Tiklanabilir Buyuk TV Sihirli Kumanda VOD Zaman Cubugu */}
+                    {vodTimeline.durationSec > 0 && (
+                      <div className="mb-2.5 space-y-1.5">
+                        <div
+                          role="slider"
+                          tabIndex={0}
+                          aria-label="VOD Zaman Cubugu"
+                          aria-valuemin={0}
+                          aria-valuemax={Math.round(vodTimeline.durationSec)}
+                          aria-valuenow={Math.round(vodTimeline.currentSec)}
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            if (rect.width > 0) {
+                              handleScrubVodTimelineRatio((e.clientX - rect.left) / rect.width);
+                            }
+                          }}
+                          className="group relative h-3.5 w-full cursor-pointer overflow-hidden rounded-full border border-zinc-700 bg-zinc-900"
+                          title="Istediginiz dakikaya atlamak icin Sihirli Kumanda veya fare ile tiklayin"
+                        >
+                          <div
+                            className="absolute inset-y-0 left-0 bg-zinc-700/70"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                (vodTimeline.bufferedSec / vodTimeline.durationSec) * 100,
+                              )}%`,
+                            }}
+                          />
+                          <div
+                            className="absolute inset-y-0 left-0 bg-cyan-400 transition-[width] duration-150"
+                            style={{
+                              width: `${Math.min(
+                                100,
+                                (vodTimeline.currentSec / vodTimeline.durationSec) * 100,
+                              )}%`,
+                            }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between font-mono text-[11.5px] font-bold text-zinc-300">
+                          <span className="text-cyan-200">
+                            {formatDurationClock(vodTimeline.currentSec)}
+                          </span>
+                          <span className="truncate px-2 font-sans text-[11px] font-semibold text-zinc-400">
+                            {activeSource.name}
+                          </span>
+                          <span>
+                            -{formatDurationClock(Math.max(0, vodTimeline.durationSec - vodTimeline.currentSec))}{' '}
+                            / {formatDurationClock(vodTimeline.durationSec)}
+                          </span>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* TV Kumanda & Fare Dostu Buyuk Ileri / Geri Sarma Dugmeleri */}
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => performCoalescedVodSeek(-60)}
+                        className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-extrabold text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                      >
+                        ⏮ -1 dk
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => performCoalescedVodSeek(-vodSeekStepSec)}
+                        className="rounded-xl border border-cyan-500/50 bg-cyan-500/15 px-3.5 py-2 text-xs font-extrabold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25"
+                      >
+                        ⏪ -{vodSeekStepSec} sn
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleVodPlayPause}
+                        className="rounded-xl bg-cyan-400 px-4 py-2 text-xs font-extrabold text-zinc-950 transition hover:bg-cyan-300"
+                      >
+                        {vodTimeline.isPaused ? '▶ Oynat' : '⏸ Duraklat'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => performCoalescedVodSeek(vodSeekStepSec)}
+                        className="rounded-xl border border-cyan-500/50 bg-cyan-500/15 px-3.5 py-2 text-xs font-extrabold text-cyan-100 transition hover:border-cyan-300 hover:bg-cyan-500/25"
+                      >
+                        +{vodSeekStepSec} sn ⏩
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => performCoalescedVodSeek(60)}
+                        className="rounded-xl border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs font-extrabold text-zinc-200 transition hover:border-cyan-400 hover:text-cyan-200"
+                      >
+                        +1 dk ⏭
+                      </button>
+                    </div>
+                  </div>
                 )}
-              </video>
+              </div>
             ) : (
               <iframe
                 key={`${iframeKey}-${localIframeRevision}-${reloadNonce}-${activeVariantIndex}`}

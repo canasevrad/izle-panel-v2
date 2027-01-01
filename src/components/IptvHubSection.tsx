@@ -407,6 +407,39 @@ export function IptvHubSection({
   isHiddenRef.current = isHidden;
   const wasHiddenRef = useRef<boolean>(isHidden);
   const freezeScrollCaptureUntilRef = useRef<number>(0);
+  const hubMainScrollRef = useRef<HTMLDivElement | null>(null);
+  const [showScrollTopBtn, setShowScrollTopBtn] = useState<boolean>(false);
+
+  const readHubScrollTop = useCallback((): number => {
+    const el = hubMainScrollRef.current;
+    if (el) return el.scrollTop;
+    return typeof window !== 'undefined' ? window.scrollY : 0;
+  }, []);
+
+  const applyHubScrollTop = useCallback((topPx: number, smooth = false) => {
+    const behavior: ScrollBehavior = smooth ? 'smooth' : 'auto';
+    if (typeof window !== 'undefined' && topPx <= 0) {
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      if (document.documentElement) document.documentElement.scrollTop = 0;
+      if (document.body) document.body.scrollTop = 0;
+    }
+    const el = hubMainScrollRef.current;
+    if (el) {
+      el.scrollTo({ top: Math.max(0, topPx), behavior });
+    } else if (typeof window !== 'undefined') {
+      window.scrollTo({ top: Math.max(0, topPx), behavior });
+    }
+  }, []);
+
+  const handleScrollAllTheWayToTop = useCallback(() => {
+    iptvRuntimeCache.windowScrollY = 0;
+    applyHubScrollTop(0, true);
+    if (poolScrollRef.current) {
+      poolScrollRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+    setFocusedCardIndex(0);
+    setShowScrollTopBtn(false);
+  }, [applyHubScrollTop]);
 
   const [onlyShowFavItems, setOnlyShowFavItemsState] = useState<boolean>(
     () => iptvRuntimeCache.onlyShowFavItems,
@@ -1043,6 +1076,9 @@ export function IptvHubSection({
 
   // Oynaticidan "← IPTV Gezgini" ile donuldugunde hem sol sunucu havuzu hem de sayfa kaydirma konumunu geri yukle
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.scrollTo(0, 0);
+    }
     if (poolScrollRef.current && iptvRuntimeCache.poolScrollTop > 0) {
       poolScrollRef.current.scrollTop = iptvRuntimeCache.poolScrollTop;
     } else if (activeServerCardRef.current) {
@@ -1055,12 +1091,12 @@ export function IptvHubSection({
     let raf1 = 0;
     let raf2 = 0;
     if (targetY > 0) {
-      window.scrollTo({ top: targetY, behavior: 'auto' });
+      applyHubScrollTop(targetY, false);
       raf1 = window.requestAnimationFrame(() => {
-        window.scrollTo({ top: targetY, behavior: 'auto' });
+        applyHubScrollTop(targetY, false);
         raf2 = window.requestAnimationFrame(() => {
-          if (Math.abs(window.scrollY - targetY) > 120) {
-            window.scrollTo({ top: targetY, behavior: 'auto' });
+          if (Math.abs(readHubScrollTop() - targetY) > 120) {
+            applyHubScrollTop(targetY, false);
           }
         });
       });
@@ -1073,23 +1109,17 @@ export function IptvHubSection({
       });
     }
 
-    const handleWindowScroll = () => {
-      if (isHiddenRef.current || Date.now() < freezeScrollCaptureUntilRef.current) {
-        return;
-      }
-      iptvRuntimeCache.windowScrollY = window.scrollY;
-    };
-    window.addEventListener('scroll', handleWindowScroll, { passive: true });
-
     return () => {
       if (raf1) window.cancelAnimationFrame(raf1);
       if (raf2) window.cancelAnimationFrame(raf2);
-      window.removeEventListener('scroll', handleWindowScroll);
     };
-  }, []);
+  }, [applyHubScrollTop, readHubScrollTop]);
 
   useLayoutEffect(() => {
     if (wasHiddenRef.current && !isHidden) {
+      if (typeof window !== 'undefined') {
+        window.scrollTo(0, 0);
+      }
       freezeScrollCaptureUntilRef.current = Date.now() + 500;
       setVodProgressMap(loadIptvVodProgressMap());
       if (poolScrollRef.current && iptvRuntimeCache.poolScrollTop > 0) {
@@ -1098,10 +1128,10 @@ export function IptvHubSection({
       const targetY = iptvRuntimeCache.windowScrollY;
       const playedId = iptvRuntimeCache.lastPlayedItemId;
       if (targetY > 0) {
-        window.scrollTo({ top: targetY, behavior: 'auto' });
+        applyHubScrollTop(targetY, false);
         window.requestAnimationFrame(() => {
-          if (!isHiddenRef.current && Math.abs(window.scrollY - targetY) > 40) {
-            window.scrollTo({ top: targetY, behavior: 'auto' });
+          if (!isHiddenRef.current && Math.abs(readHubScrollTop() - targetY) > 40) {
+            applyHubScrollTop(targetY, false);
           }
         });
       } else if (playedId) {
@@ -1116,7 +1146,7 @@ export function IptvHubSection({
       }
     }
     wasHiddenRef.current = isHidden;
-  }, [isHidden]);
+  }, [applyHubScrollTop, isHidden, readHubScrollTop]);
 
   const setLeftTab = useCallback((tab: IptvLeftDeckTab) => {
     setLeftTabState(tab);
@@ -3009,28 +3039,28 @@ export function IptvHubSection({
   }, [activeViewKey]);
 
   const handleLoadMoreGlobalItems = useCallback(() => {
-    const anchorY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const anchorY = readHubScrollTop();
     updateRenderLimitAndPersist((prev) => prev + TV_PAGE_RENDER_BATCH);
     if (anchorY > 0) {
       window.requestAnimationFrame(() => {
-        if (window.scrollY < anchorY - 40) {
-          window.scrollTo({ top: anchorY, behavior: 'auto' });
+        if (readHubScrollTop() < anchorY - 40) {
+          applyHubScrollTop(anchorY, false);
         }
       });
     }
-  }, [updateRenderLimitAndPersist]);
+  }, [applyHubScrollTop, readHubScrollTop, updateRenderLimitAndPersist]);
 
   const handleLoadMoreFolderItems = useCallback(async () => {
     if (isLoadingMoreItems) return;
-    const anchorY = typeof window !== 'undefined' ? window.scrollY : 0;
+    const anchorY = readHubScrollTop();
     const nextLimit = renderLimit + TV_PAGE_RENDER_BATCH;
     const isSearchingInFolder = Boolean(itemSearch.trim());
 
     const preserveScrollPosition = () => {
-      if (anchorY > 0 && typeof window !== 'undefined') {
+      if (anchorY > 0) {
         window.requestAnimationFrame(() => {
-          if (window.scrollY < anchorY - 40) {
-            window.scrollTo({ top: anchorY, behavior: 'auto' });
+          if (readHubScrollTop() < anchorY - 40) {
+            applyHubScrollTop(anchorY, false);
           }
         });
       }
@@ -3114,9 +3144,11 @@ export function IptvHubSection({
   }, [
     browseKind,
     contextKey,
+    applyHubScrollTop,
     folderPagination,
     isLoadingMoreItems,
     itemSearch,
+    readHubScrollTop,
     items,
     renderLimit,
     selectedFolderId,
@@ -3431,7 +3463,7 @@ export function IptvHubSection({
 
   function snapshotScrollAndItemBeforePlay(itemId: string) {
     if (!isHiddenRef.current && typeof window !== 'undefined') {
-      iptvRuntimeCache.windowScrollY = window.scrollY;
+      iptvRuntimeCache.windowScrollY = readHubScrollTop();
     }
     iptvRuntimeCache.poolScrollTop = poolScrollRef.current?.scrollTop ?? 0;
     iptvRuntimeCache.renderLimitByViewKey.set(activeViewKey, renderLimit);
@@ -3830,9 +3862,17 @@ export function IptvHubSection({
           let next = base;
           if (event.key === 'ArrowRight') next = Math.min(activeRenderedList.length - 1, base + 1);
           if (event.key === 'ArrowLeft') next = Math.max(0, base - 1);
-          if (event.key === 'ArrowDown')
+          if (event.key === 'ArrowDown') {
             next = Math.min(activeRenderedList.length - 1, base + cols);
-          if (event.key === 'ArrowUp') next = Math.max(0, base - cols);
+          }
+          if (event.key === 'ArrowUp') {
+            if (base < cols) {
+              // Ilk film satirindayken Yukari basildiginda klasor ve ust menuyu tamamen gostermek icin en uste kaydir!
+              applyHubScrollTop(0, true);
+              return 0;
+            }
+            next = Math.max(0, base - cols);
+          }
 
           if (next >= activeRenderedList.length - cols * 2) {
             if (activeFullGridList.length > activeRenderedList.length) {
@@ -3868,6 +3908,7 @@ export function IptvHubSection({
   }, [
     activeFullGridList,
     activeRenderedList,
+    applyHubScrollTop,
     activeSeasonEpisodes,
     activeSeriesCard,
     closeGlobalSearch,
@@ -3908,7 +3949,40 @@ export function IptvHubSection({
   }
 
   return (
-    <div className={`min-h-screen text-zinc-100 ${isTvMode ? 'bg-black' : 'bg-zinc-950'}`}>
+    <div
+      ref={hubMainScrollRef}
+      onScroll={(e) => {
+        const st = e.currentTarget.scrollTop;
+        setShowScrollTopBtn(st > 220);
+        if (!isHiddenRef.current && Date.now() >= freezeScrollCaptureUntilRef.current) {
+          iptvRuntimeCache.windowScrollY = st;
+        }
+      }}
+      onWheelCapture={(e) => {
+        // LG Magic Remote tekerlegi yukari cevrildiginde imlec ic kutulardan birinin (sunucu/klasor)
+        // uzerindeyse ve o kutu zaten en ustteyse (scrollTop <= 0), kaydirmayi ana sayfaya aktar ki en ust bar her zaman acilsin!
+        if (e.deltaY < 0 && hubMainScrollRef.current && hubMainScrollRef.current.scrollTop > 0) {
+          let node = e.target as HTMLElement | null;
+          while (node && node !== hubMainScrollRef.current) {
+            if (node.scrollHeight > node.clientHeight + 4) {
+              const oy = window.getComputedStyle(node).overflowY;
+              if ((oy === 'auto' || oy === 'scroll') && node.scrollTop <= 0) {
+                hubMainScrollRef.current.scrollTop = Math.max(
+                  0,
+                  hubMainScrollRef.current.scrollTop + e.deltaY * 1.35,
+                );
+                break;
+              }
+              if (oy === 'auto' || oy === 'scroll') break;
+            }
+            node = node.parentElement;
+          }
+        }
+      }}
+      className={`h-screen overflow-y-auto overflow-x-hidden text-zinc-100 ${
+        isTvMode ? 'bg-black' : 'bg-zinc-950'
+      }`}
+    >
       {/* Ust Navigasyon: Canli TV | Sinema | IPTV (Tamamen Ayri 3 Ekran + LG OLED TV Uyumlu) */}
       <header
         className={`sticky top-0 z-30 border-b border-zinc-800/90 px-3 py-2.5 sm:px-6 ${
@@ -6358,6 +6432,17 @@ export function IptvHubSection({
             </div>
           </div>
         </div>
+      )}
+
+      {showScrollTopBtn && (
+        <button
+          type="button"
+          onClick={handleScrollAllTheWayToTop}
+          className="fixed bottom-5 right-5 z-40 rounded-2xl border border-emerald-400/80 bg-zinc-950/95 px-4 py-2.5 text-xs font-extrabold text-emerald-200 shadow-2xl transition hover:border-emerald-300 hover:bg-emerald-500 hover:text-zinc-950"
+          title="Sayfanin en ustune (Ust Menu ve Klasorlere) cik"
+        >
+          ⬆️ En Uste Cik
+        </button>
       )}
 
       <SecretVodVaultModal

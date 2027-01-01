@@ -2102,12 +2102,17 @@ export function prepareIptvStreamUrlsForPlayer(
     const isVod = isStaticVodStreamCandidate(expanded);
 
     if (localOrigin) {
-      if (isDirectPlainHttpPlaybackAllowed() && !expanded.includes('/api/stream?')) {
-        out.push(expanded);
-      }
       const localTunneled = upgradeRawStreamUrlForHttpsPlayback(expanded, {
         forceProxy: true,
       }).finalUrl;
+      // KRITIK v59: VOD filmlerde 1/1 Xtream sunucu koltuk kilidini onleyen 1MB/4MB pencereli
+      // Yerel Motor (127.0.0.1:47832 / 47831) akisini HER ZAMAN 1. siraya koy ki TV'de ileri/geri sarma aninda calissin!
+      if (isVod && localTunneled) {
+        out.push(localTunneled);
+      }
+      if (isDirectPlainHttpPlaybackAllowed() && !expanded.includes('/api/stream?')) {
+        if (!out.includes(expanded)) out.push(expanded);
+      }
       if (localTunneled && !out.includes(localTunneled)) {
         out.push(localTunneled);
       }
