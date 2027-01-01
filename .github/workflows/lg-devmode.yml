@@ -1,0 +1,22 @@
+name: LG TV Developer Mode 999 Saat Otomatik Yenileyici
+
+on:
+  schedule:
+    # Her 3 gunde bir gece 03:15 UTC'de otomatik calisir (PC ve TV kapali olsa bile 999 saati sifirlar!)
+    - cron: '15 3 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  renew-lg-devmode:
+    runs-on: ubuntu-latest
+    steps:
+      - name: LG Developer Mode Suresini 999 Saate Yenile
+        env:
+          LG_SESSION_TOKEN: ${{ secrets.LG_SESSION_TOKEN }}
+        run: |
+          if [ -z "$LG_SESSION_TOKEN" ]; then
+            echo "HATA: GitHub repo Settings -> Secrets -> Actions altina LG_SESSION_TOKEN eklenmemis!"
+            exit 1
+          fi
+          RESP=$(curl -s "https://developer.lge.com/secure/ResetDevModeSession.dev?sessionToken=${LG_SESSION_TOKEN}")
+          echo "LG Sunucu Yaniti: $RESP"
