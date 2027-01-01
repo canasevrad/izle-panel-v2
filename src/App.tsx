@@ -64,6 +64,11 @@ import type {
   WorkspaceMode,
 } from './types/stream';
 import {
+  isTvStarfishShellActive,
+  sendStarfishControl,
+  subscribeLocalEngineState,
+} from './utils/localStreamEngine';
+import {
   getSecretAutoLockOnTabBlur,
   lockSecretVodRuntimeSession,
   secretVodRuntimeCache,
@@ -215,6 +220,15 @@ function AppWorkspace() {
   const [activeVariantIndex, setActiveVariantIndex] = useState(0);
   const [showSourceList, setShowSourceList] = useState(true);
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('live');
+  const [isStarfishShell, setIsStarfishShell] = useState<boolean>(() =>
+    isTvStarfishShellActive(),
+  );
+
+  useEffect(() => {
+    const syncSf = () => setIsStarfishShell(isTvStarfishShellActive());
+    syncSf();
+    return subscribeLocalEngineState(syncSf);
+  }, []);
   const [isSecretPinUnlocked, setIsSecretPinUnlocked] = useState<boolean>(
     () => secretVodRuntimeCache.isUnlocked,
   );
@@ -2495,6 +2509,7 @@ function AppWorkspace() {
 
   const handleOpenCinemaShowcase = useCallback(() => {
     if (!secretVodRuntimeCache.isUnlocked) return;
+    sendStarfishControl({ action: 'stop' });
     setIsOledStageMode(false);
     setIsIptvPlaying(false);
     setIptvVirtualSource(null);
@@ -2504,6 +2519,7 @@ function AppWorkspace() {
   }, []);
 
   const handleOpenIptvHub = useCallback(() => {
+    sendStarfishControl({ action: 'stop' });
     crossVodHarvestAbortRef.current?.abort();
     crossVodHarvestAbortRef.current = null;
     isHarvestingCrossVodRef.current = false;
@@ -4099,7 +4115,11 @@ function AppWorkspace() {
         </div>
       )}
       {showMainPlayerShell && (
-        <div className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden">
+        <div
+          className={`min-h-screen text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden ${
+            isStarfishShell ? 'bg-transparent' : 'bg-black'
+          }`}
+        >
       {!isDetachedTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
           className="fixed left-0 top-0 z-40 hidden h-screen w-px bg-transparent lg:block"
@@ -4130,6 +4150,8 @@ function AppWorkspace() {
         >
           <section
             className={`space-y-2.5 transition-all duration-300 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pb-6 lg:pr-1.5 ${
+              isStarfishShell ? 'rounded-xl bg-zinc-950/95 p-1.5 ' : ''
+            }${
               isLeftPanelOpen
                 ? 'translate-x-0 opacity-100'
                 : 'pointer-events-none -translate-x-3 opacity-0'

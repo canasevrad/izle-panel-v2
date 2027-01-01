@@ -50,11 +50,18 @@ import {
   getActiveLocalEngineKind,
   getDetectedLanPcBridgeOrigin,
   getSavedManualLanPcOrigin,
+  getStarfishPlaybackSnapshot,
+  isStarfishNodeProxyUp,
+  isTvStarfishShellActive,
   isVercelQuotaShieldEnabled,
   probeLocalStreamEngines,
+  sendStarfishControl,
+  sendStarfishLoad,
+  sendStarfishRect,
   setSavedManualLanPcOrigin,
   setVercelQuotaShieldEnabled,
   subscribeLocalEngineState,
+  subscribeStarfishEvents,
   syncQuotaShieldAdminAccess,
   type LocalEngineKind,
 } from '../utils/localStreamEngine';
@@ -638,6 +645,30 @@ export function PlayerSection({
   }, [isOledStageMode, wakeStageUi]);
 
   const isMultiView = multiViewMode !== 'single';
+  const isStarfishShellMode =
+    localEngineKind === 'webos-starfish' || isTvStarfishShellActive();
+  const isStarfishVideoActive =
+    isStarfishShellMode &&
+    !isMultiView &&
+    canViewContent &&
+    Boolean(activeSource?.enabled) &&
+    effectivePlaybackMode === 'video' &&
+    !isExternalHandoffActive;
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    if (isStarfishVideoActive) {
+      document.documentElement.style.backgroundColor = 'transparent';
+      document.body.style.backgroundColor = 'transparent';
+      return () => {
+        document.documentElement.style.backgroundColor = '#000000';
+        document.body.style.backgroundColor = '#000000';
+      };
+    }
+    document.documentElement.style.backgroundColor = '#000000';
+    document.body.style.backgroundColor = '#000000';
+    return undefined;
+  }, [isStarfishVideoActive]);
 
   const showActionNotice = useCallback((text: string) => {
     if (actionNoticeTimerRef.current !== null) {
@@ -1758,13 +1789,19 @@ export function PlayerSection({
       window.clearTimeout(vodDeckTimerRef.current);
     }
     vodDeckTimerRef.current = window.setTimeout(() => {
-      const v = videoRef.current;
-      if (v && !v.paused) {
-        setIsVodDeckVisible(false);
+      if (isStarfishVideoActive) {
+        if (!getStarfishPlaybackSnapshot().paused) {
+          setIsVodDeckVisible(false);
+        }
+      } else {
+        const v = videoRef.current;
+        if (v && !v.paused) {
+          setIsVodDeckVisible(false);
+        }
       }
       vodDeckTimerRef.current = null;
     }, 5200);
-  }, [videoRef]);
+  }, [isStarfishVideoActive, videoRef]);
 
   useEffect(() => {
     if (!showVodSeekControls) {
@@ -1772,6 +1809,19 @@ export function PlayerSection({
       return;
     }
     wakeVodDeck();
+    if (isStarfishVideoActive) {
+      const onUserWakeSf = () => wakeVodDeck();
+      window.addEventListener('mousemove', onUserWakeSf, { passive: true });
+      window.addEventListener('wheel', onUserWakeSf, { passive: true });
+      window.addEventListener('keydown', onUserWakeSf, true);
+      window.addEventListener('touchstart', onUserWakeSf, { passive: true });
+      return () => {
+        window.removeEventListener('mousemove', onUserWakeSf);
+        window.removeEventListener('wheel', onUserWakeSf);
+        window.removeEventListener('keydown', onUserWakeSf, true);
+        window.removeEventListener('touchstart', onUserWakeSf);
+      };
+    }
     const video = videoRef.current;
     if (!video) return;
 
@@ -1822,7 +1872,7 @@ export function PlayerSection({
         vodDeckTimerRef.current = null;
       }
     };
-  }, [activeSource?.id, activeSource?.url, showVodSeekControls, videoRef, wakeVodDeck]);
+  }, [activeSource?.id, activeSource?.url, isStarfishVideoActive, showVodSeekControls, videoRef, wakeVodDeck]);
 
   const handleChangeVodSeekStep = useCallback(
     (nextRaw: number | string) => {
@@ -1838,7 +1888,7 @@ export function PlayerSection({
     const saved = setSavedManualLanPcOrigin(manualLanPcDraft);
     setManualLanPcDraft(saved.replace(/^https?:\/\//i, '').replace(/:47831$/, ''));
     void probeLocalStreamEngines(950).then((res) => {
-      if (res.kind === 'webos-ipk' || res.kind === 'lan-pc') {
+      if (res.kind === 'webos-starfish' || res.kind === 'webos-ipk' || res.kind === 'lan-pc') {
         showActionNotice(
           saved
             ? `🖥️ Ev PC VLC Koprusu kaydedildi (${saved}).`
@@ -1852,6 +1902,50 @@ export function PlayerSection({
 
   const performCoalescedVodSeek = useCallback(
     (deltaSeconds: number): boolean => {
+      if (isStarfishVideoActive) {
+        const sf = getStarfishPlaybackSnapshot();
+        const dur = sf.duration;
+        const hasFiniteDur = Number.isFinite(dur) && dur > 15 && dur < 86400 * 3;
+        wakeVodDeck();
+
+        const basePos =
+          coalescedSeekTargetRef.current !== null
+            ? coalescedSeekTargetRef.current
+            : Number.isFinite(sf.currentTime)
+            ? sf.currentTime
+            : 0;
+        const maxPos = hasFiniteDur ? Math.max(0, dur - 1) : basePos + Math.max(0, deltaSeconds);
+        const nextTarget = Math.min(maxPos, Math.max(0, basePos + deltaSeconds));
+        const nextAccumDelta = coalescedSeekDeltaRef.current + deltaSeconds;
+
+        coalescedSeekTargetRef.current = nextTarget;
+        coalescedSeekDeltaRef.current = nextAccumDelta;
+        setVodTimeline((prev) => ({ ...prev, currentSec: nextTarget }));
+
+        const signPrefix = nextAccumDelta >= 0 ? `+${nextAccumDelta}` : `${nextAccumDelta}`;
+        const iconPrefix = nextAccumDelta >= 0 ? '⏩' : '⏪';
+        showActionNotice(
+          `${iconPrefix} ${signPrefix} sn → ${formatDurationClock(nextTarget)}${
+            hasFiniteDur ? ` / ${formatDurationClock(dur)}` : ''
+          }`,
+        );
+
+        if (coalescedSeekTimerRef.current !== null) {
+          window.clearTimeout(coalescedSeekTimerRef.current);
+          coalescedSeekTimerRef.current = null;
+        }
+        coalescedSeekTimerRef.current = window.setTimeout(() => {
+          coalescedSeekTimerRef.current = null;
+          const finalTarget = coalescedSeekTargetRef.current;
+          coalescedSeekTargetRef.current = null;
+          coalescedSeekDeltaRef.current = 0;
+          if (finalTarget !== null) {
+            sendStarfishControl({ action: 'seek', timeSec: finalTarget });
+          }
+        }, 220);
+        return true;
+      }
+
       const video = videoRef.current;
       if (!video || effectivePlaybackMode !== 'video' || isExternalHandoffActive) {
         return false;
@@ -1934,6 +2028,7 @@ export function PlayerSection({
       effectivePlaybackMode,
       isExplicitVodSource,
       isExternalHandoffActive,
+      isStarfishVideoActive,
       liveEdgeState.isLive,
       showActionNotice,
       videoRef,
@@ -1943,6 +2038,14 @@ export function PlayerSection({
 
   const handleScrubVodTimelineRatio = useCallback(
     (ratio: number) => {
+      if (isStarfishVideoActive) {
+        const sf = getStarfishPlaybackSnapshot();
+        if (!Number.isFinite(sf.duration) || sf.duration <= 5 || sf.duration >= 86400 * 3) return;
+        const clampedRatio = Math.max(0, Math.min(1, ratio));
+        const targetSec = Math.min(Math.max(0, sf.duration - 1), Math.round(sf.duration * clampedRatio));
+        performCoalescedVodSeek(targetSec - (sf.currentTime || 0));
+        return;
+      }
       const video = videoRef.current;
       if (!video) return;
       const dur = video.duration;
@@ -1952,19 +2055,23 @@ export function PlayerSection({
       const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
       performCoalescedVodSeek(targetSec - cur);
     },
-    [performCoalescedVodSeek, videoRef],
+    [isStarfishVideoActive, performCoalescedVodSeek, videoRef],
   );
 
   const handleToggleVodPlayPause = useCallback(() => {
+    wakeVodDeck();
+    if (isStarfishVideoActive) {
+      sendStarfishControl({ action: 'toggle' });
+      return;
+    }
     const video = videoRef.current;
     if (!video) return;
-    wakeVodDeck();
     if (video.paused) {
       void video.play().catch(() => undefined);
     } else {
       video.pause();
     }
-  }, [videoRef, wakeVodDeck]);
+  }, [isStarfishVideoActive, videoRef, wakeVodDeck]);
 
   // Capture-Phase Sol/Sag Ok Yakalayici:
   // Chrome'un yerlesik <video controls> cubugunun 1 dakikalik (%5) otomatik atlamasini engeller,
@@ -2088,6 +2195,20 @@ export function PlayerSection({
         (event.key === 'm' || event.key === 'M') &&
         !isMultiView &&
         effectivePlaybackMode === 'video' &&
+        isStarfishVideoActive
+      ) {
+        event.preventDefault();
+        const nextMuted = !getStarfishPlaybackSnapshot().muted;
+        sendStarfishControl({ action: 'volume', muted: nextMuted });
+        setIsAutoplayMuted(false);
+        showActionNotice(nextMuted ? 'Ses kapatildi (M).' : 'Ses acildi (M).');
+        return;
+      }
+
+      if (
+        (event.key === 'm' || event.key === 'M') &&
+        !isMultiView &&
+        effectivePlaybackMode === 'video' &&
         videoRef.current
       ) {
         event.preventDefault();
@@ -2146,12 +2267,14 @@ export function PlayerSection({
     applyQualitySelection,
     onToggleOledStageMode,
     effectivePlaybackMode,
+    isStarfishVideoActive,
     videoRef,
     handleToggleSatelliteInfoBanner,
   ]);
 
   useEffect(() => {
     if (
+      isStarfishVideoActive ||
       isMultiView ||
       !activeSource ||
       !canViewContent ||
@@ -2260,6 +2383,7 @@ export function PlayerSection({
     effectivePlaybackMode,
     isExternalHandoffActive,
     isMultiView,
+    isStarfishVideoActive,
     isTvMode,
     reloadNonce,
     videoRef,
@@ -2267,6 +2391,214 @@ export function PlayerSection({
     onPlaybackReadyResetCycle,
     clearRecoveryTimer,
   ]);
+
+  // LG Starfish Donanim Video Katmani (IPK v4.0 file://) Yasam Dongusu, Boyut Senkronu & Canli Altyazi
+  useEffect(() => {
+    if (!isStarfishVideoActive || !activeSource) {
+      if (isStarfishShellMode) {
+        sendStarfishControl({ action: 'stop' });
+      }
+      return;
+    }
+
+    const playId = `sf-${activeSource.id}-${activeVariantIndex}-${reloadNonce}-${Date.now()}`;
+    const sourceIdSnap = activeSource.id;
+    const variantIdxSnap = activeVariantIndex;
+    const readContainerRect = () => {
+      const el = playerContainerRef.current;
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { left: r.left, top: r.top, width: r.width, height: r.height };
+    };
+
+    const candidates =
+      activeSource.urls && activeSource.urls.length > 0 ? activeSource.urls : [activeSource.url];
+
+    setIsReconnecting(false);
+    setRecoveryNotice('');
+    setEngineLabel('LG Starfish Donanım');
+    onStatusChange('loading', 'LG Starfish donanım oynatıcı bağlanıyor...');
+
+    sendStarfishLoad({
+      playId,
+      rawUrl: activeSource.url,
+      candidates,
+      isVod: Boolean(isExplicitVodSource),
+      resumeSec: initialResumePositionSec > 5 ? initialResumePositionSec : 0,
+      muted: false,
+      volume: 1,
+      rect: readContainerRect(),
+    });
+
+    const syncRectNow = () => {
+      sendStarfishRect(readContainerRect());
+    };
+    const t1 = window.setTimeout(syncRectNow, 120);
+    const t2 = window.setTimeout(syncRectNow, 360);
+
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && playerContainerRef.current) {
+      ro = new ResizeObserver(syncRectNow);
+      ro.observe(playerContainerRef.current);
+    }
+    window.addEventListener('resize', syncRectNow);
+    window.addEventListener('scroll', syncRectNow, true);
+
+    const unsubEvents = subscribeStarfishEvents((ev) => {
+      if (ev.playId && ev.playId !== playId) return;
+      if (ev.engineLabel) {
+        setEngineLabel(ev.engineLabel);
+      }
+
+      if (ev.event === 'loading') {
+        onStatusChange('loading', `${ev.engineLabel || 'Starfish'} yayına bağlanıyor...`);
+      } else if (ev.event === 'reconnecting') {
+        setIsReconnecting(true);
+        setRecoveryNotice(
+          `${ev.engineLabel || 'Alternatif motor'} deneniyor (${ev.attempt ?? 1}/${ev.total ?? 2})...`,
+        );
+      } else if (ev.event === 'canplay' || ev.event === 'playing') {
+        setIsReconnecting(false);
+        setRecoveryNotice('');
+        onStatusChange('ready', 'Yayin aktif.');
+        onPlaybackReadyResetCycle(sourceIdSnap);
+      } else if (ev.event === 'fatal_error') {
+        setIsReconnecting(false);
+        setRecoveryNotice('');
+        onStatusChange('failed', ev.message || 'Yayın açılamadı.');
+        return;
+      }
+
+      if (typeof ev.videoWidth === 'number' && typeof ev.videoHeight === 'number') {
+        if (ev.videoWidth > 0 && ev.videoHeight > 0) {
+          setVideoResolution(formatResolution(ev.videoWidth, ev.videoHeight));
+          setVideoQualityTier(getResolutionTierLabel(ev.videoWidth, ev.videoHeight));
+        }
+      }
+
+      const cur = typeof ev.currentTime === 'number' ? Math.max(0, ev.currentTime) : 0;
+      const dur =
+        typeof ev.duration === 'number' && ev.duration > 0 && ev.duration < 86400 * 3
+          ? ev.duration
+          : 0;
+      const buf = typeof ev.bufferedEnd === 'number' ? Math.max(0, ev.bufferedEnd) : 0;
+      const paused = typeof ev.paused === 'boolean' ? ev.paused : false;
+
+      const finiteVod = dur > 15 && dur < 86400 * 3;
+      setIsFiniteSeekableVod(finiteVod);
+      setLiveEdgeState((prev) => ({
+        ...prev,
+        isLive: !finiteVod && !isExplicitVodSource,
+        isAtLiveEdge: true,
+        behindSeconds: 0,
+      }));
+
+      if (finiteVod || isExplicitVodSource) {
+        setVodTimeline({
+          currentSec: cur,
+          durationSec: dur,
+          bufferedSec: Math.min(dur || buf, buf),
+          isPaused: paused,
+        });
+
+        if (dur >= 30 && cur > 2) {
+          lastValidVodPosRef.current = { pos: cur, dur };
+          const now = Date.now();
+          if (ev.event === 'pause' || now - lastProgressSavedAtRef.current >= 4000) {
+            lastProgressSavedAtRef.current = now;
+            cinemaProgressCallbackRef.current?.({
+              sourceId: sourceIdSnap,
+              variantIndex: variantIdxSnap,
+              positionSec: cur,
+              durationSec: dur,
+            });
+          }
+        }
+      }
+    });
+
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+      if (ro) ro.disconnect();
+      window.removeEventListener('resize', syncRectNow);
+      window.removeEventListener('scroll', syncRectNow, true);
+      unsubEvents();
+      const lastSnap = lastValidVodPosRef.current;
+      if ((isExplicitVodSource || lastSnap.dur >= 30) && lastSnap.dur >= 30 && lastSnap.pos > 2) {
+        cinemaProgressCallbackRef.current?.({
+          sourceId: sourceIdSnap,
+          variantIndex: variantIdxSnap,
+          positionSec: lastSnap.pos,
+          durationSec: lastSnap.dur,
+        });
+      }
+      sendStarfishControl({ action: 'stop' });
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    activeSource?.id,
+    activeSource?.url,
+    activeVariantIndex,
+    isExplicitVodSource,
+    isStarfishShellMode,
+    isStarfishVideoActive,
+    reloadNonce,
+  ]);
+
+  useEffect(() => {
+    if (!isStarfishVideoActive || !playerContainerRef.current) return;
+    const syncLayoutRect = () => {
+      const el = playerContainerRef.current;
+      if (!el) return;
+      const r = el.getBoundingClientRect();
+      sendStarfishRect({ left: r.left, top: r.top, width: r.width, height: r.height });
+    };
+    syncLayoutRect();
+    const timer = window.setTimeout(syncLayoutRect, 340);
+    return () => window.clearTimeout(timer);
+  }, [isFullscreen, isLeftPanelOpen, isOledStageMode, isStarfishVideoActive, playerContainerRef, playerState]);
+
+  const parsedStarfishSubCues = useMemo(() => {
+    if (!isStarfishVideoActive || !subtitleBlobUrl || !subtitleRawText) return [];
+    const lines = subtitleRawText.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
+    const cues: Array<{ start: number; end: number; text: string }> = [];
+    const timeRe =
+      /(\d{1,2}):(\d{2})(?::(\d{2}))?[,.](\d{3})\s*-->\s*(\d{1,2}):(\d{2})(?::(\d{2}))?[,.](\d{3})/;
+    const toSec = (a: string, b: string, c: string | undefined, ms: string) => {
+      const hh = c !== undefined ? Number(a) : 0;
+      const mm = c !== undefined ? Number(b) : Number(a);
+      const ss = c !== undefined ? Number(c) : Number(b);
+      return hh * 3600 + mm * 60 + ss + Number(ms) / 1000;
+    };
+    let i = 0;
+    while (i < lines.length) {
+      const m = lines[i].match(timeRe);
+      if (!m) {
+        i += 1;
+        continue;
+      }
+      const start = Math.max(0, toSec(m[1], m[2], m[3], m[4]) + subtitleOffsetSec);
+      const end = Math.max(start + 0.15, toSec(m[5], m[6], m[7], m[8]) + subtitleOffsetSec);
+      i += 1;
+      const textLines: string[] = [];
+      while (i < lines.length && lines[i].trim() !== '') {
+        textLines.push(lines[i].replace(/<[^>]+>/g, '').trim());
+        i += 1;
+      }
+      if (textLines.length > 0) {
+        cues.push({ start, end, text: textLines.join('\n') });
+      }
+    }
+    return cues;
+  }, [isStarfishVideoActive, subtitleBlobUrl, subtitleOffsetSec, subtitleRawText]);
+
+  const activeStarfishSubtitleText = useMemo(() => {
+    if (parsedStarfishSubCues.length === 0) return '';
+    const t = vodTimeline.currentSec;
+    const active = parsedStarfishSubCues.filter((c) => t >= c.start && t <= c.end);
+    return active.map((c) => c.text).join('\n');
+  }, [parsedStarfishSubCues, vodTimeline.currentSec]);
 
   // Tarayicinin acamadigi (:6333 Astra, MPEG-2, TR IP kilitli vb.) yayinlarda tum yedekler
   // denendikten sonra otomatik olarak VLC / PotPlayer / VLC for Android baslatici:
@@ -2701,7 +3033,7 @@ export function PlayerSection({
     <section
       className={
         isOledStageMode
-          ? `fixed inset-0 z-50 flex flex-col bg-black ${
+          ? `fixed inset-0 z-50 flex flex-col ${isStarfishVideoActive ? 'bg-transparent' : 'bg-black'} ${
               shouldHideStageChrome ? 'oled-hide-cursor' : ''
             }`
           : 'space-y-3 lg:h-full lg:min-h-0'
@@ -2710,9 +3042,15 @@ export function PlayerSection({
       <div
         className={
           isOledStageMode
-            ? 'relative flex h-full w-full min-h-0 flex-col overflow-hidden bg-black'
+            ? `relative flex h-full w-full min-h-0 flex-col overflow-hidden ${
+                isStarfishVideoActive ? 'bg-transparent' : 'bg-black'
+              }`
             : `overflow-hidden rounded-xl border lg:flex lg:h-full lg:min-h-0 lg:flex-col ${
-                isTvMode ? 'border-zinc-900 bg-black' : 'border-zinc-800/90 bg-zinc-950/95'
+                isStarfishVideoActive
+                  ? 'border-zinc-800/80 bg-transparent'
+                  : isTvMode
+                  ? 'border-zinc-900 bg-black'
+                  : 'border-zinc-800/90 bg-zinc-950/95'
               }`
         }
       >
@@ -2846,7 +3184,20 @@ export function PlayerSection({
               )}
 
             {!isMultiView && canViewContent && (
-              localEngineKind === 'webos-ipk' ? (
+              localEngineKind === 'webos-starfish' ? (
+                <span
+                  className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/75 bg-emerald-500/20 px-2.5 py-0.5 text-[10.5px] font-extrabold text-emerald-100"
+                  title={
+                    lanPcBridgeOrigin
+                      ? `LG Starfish Donanım Oynatıcı v4 + Ev Ağı PC VLC Köprüsü (${lanPcBridgeOrigin}) aktif — Sıfır Vercel kotası`
+                      : `LG Starfish Donanım Oynatıcı v4${isStarfishNodeProxyUp() ? ' + TV Yerel Servis' : ''} aktif — Sıfır Vercel kotası`
+                  }
+                >
+                  {lanPcBridgeOrigin
+                    ? '📺 Starfish TV + 🖥️ Ev PC VLC'
+                    : '📺 Starfish TV Oynatıcı v4'}
+                </span>
+              ) : localEngineKind === 'webos-ipk' ? (
                 <span
                   className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-emerald-400/65 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] font-extrabold text-emerald-200"
                   title={
@@ -3556,7 +3907,11 @@ export function PlayerSection({
                             <div className="flex items-center justify-between">
                               <span className="font-semibold text-zinc-300">TV &amp; Ev PC VLC Durumu:</span>
                               <span className="font-bold text-emerald-300">
-                                {localEngineKind === 'webos-ipk'
+                                {localEngineKind === 'webos-starfish'
+                                  ? lanPcBridgeOrigin
+                                    ? '🟢 Starfish + Ev PC VLC Aktif'
+                                    : '🟢 Starfish TV Oynatici v4'
+                                  : localEngineKind === 'webos-ipk'
                                   ? lanPcBridgeOrigin
                                     ? '🟢 TV + Ev PC VLC Aktif'
                                     : '🟢 TV Yerel Motor v3'
@@ -4170,8 +4525,10 @@ export function PlayerSection({
             isMultiView
               ? 'relative w-full bg-black p-3 lg:flex-1 lg:min-h-0 lg:overflow-y-auto'
               : isOledStageMode
-              ? 'relative h-full w-full flex-1 min-h-0 bg-black'
-              : 'relative aspect-video w-full bg-black lg:aspect-auto lg:flex-1 lg:min-h-0'
+              ? `relative h-full w-full flex-1 min-h-0 ${isStarfishVideoActive ? 'bg-transparent' : 'bg-black'}`
+              : `relative aspect-video w-full lg:aspect-auto lg:flex-1 lg:min-h-0 ${
+                  isStarfishVideoActive ? 'bg-transparent' : 'bg-black'
+                }`
           } ${isFullscreen && !isVideoHoverActive ? 'oled-hide-cursor' : ''}`}
         >
           {/* Sag Ust Hafif Hover Kontrolleri (Sadece fare hareketinde DOM'a eklenir, backdrop-blur kullanmaz) */}
@@ -4654,8 +5011,10 @@ export function PlayerSection({
               >
                 <video
                   ref={videoRef}
-                  className="h-full w-full object-contain"
-                  controls={!showVodSeekControls}
+                  className={`h-full w-full object-contain ${
+                    isStarfishVideoActive ? 'pointer-events-none opacity-0' : ''
+                  }`}
+                  controls={!showVodSeekControls && !isStarfishVideoActive}
                   autoPlay
                   playsInline
                   onCanPlay={onVideoCanPlay}
@@ -4672,6 +5031,20 @@ export function PlayerSection({
                     />
                   )}
                 </video>
+
+                {isStarfishVideoActive && activeStarfishSubtitleText && (
+                  <div
+                    className={`pointer-events-none absolute inset-x-6 z-30 flex justify-center text-center ${
+                      showVodSeekControls && (isVodDeckVisible || vodTimeline.isPaused)
+                        ? 'bottom-28'
+                        : 'bottom-8'
+                    }`}
+                  >
+                    <p className="max-w-3xl whitespace-pre-line rounded-xl bg-black/80 px-4 py-1.5 text-base font-semibold leading-snug text-white shadow-lg sm:text-xl">
+                      {activeStarfishSubtitleText}
+                    </p>
+                  </div>
+                )}
 
                 {showVodSeekControls && (isVodDeckVisible || vodTimeline.isPaused) && (
                   <div

@@ -640,11 +640,34 @@ export function IptvHubSection({
   const [isLoadingMoreItems, setIsLoadingMoreItems] = useState<boolean>(false);
   const [focusedCardIndex, setFocusedCardIndex] = useState<number>(-1);
   const [focusedEpisodeIndex, setFocusedEpisodeIndex] = useState<number>(0);
+  const [iptvFocusZone, setIptvFocusZone] = useState<'servers' | 'folders' | 'grid'>('grid');
+  const [focusedServerId, setFocusedServerId] = useState<string>(() => snap.initialServerId);
+  const [focusedFolderIndex, setFocusedFolderIndex] = useState<number>(0);
+  const lastRememberedGridIndexRef = useRef<number>(0);
+  const isPointerInServerPoolRef = useRef<boolean>(false);
   const [cloudSyncState, setCloudSyncState] = useState<'idle' | 'saving' | 'synced'>('idle');
   const prevViewKeyRef = useRef<string>(snap.initialViewKey);
 
   const poolScrollRef = useRef<HTMLDivElement | null>(null);
   const activeServerCardRef = useRef<HTMLDivElement | null>(null);
+  const serverCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const foldersScrollRef = useRef<HTMLDivElement | null>(null);
+  const folderBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+
+  const scrollChildInsideContainerOnly = useCallback(
+    (container: HTMLElement | null, child: HTMLElement | null) => {
+      if (!container || !child) return;
+      const cRect = container.getBoundingClientRect();
+      const elRect = child.getBoundingClientRect();
+      const pad = 14;
+      if (elRect.top < cRect.top + pad) {
+        container.scrollTop = Math.max(0, container.scrollTop - (cRect.top + pad - elRect.top));
+      } else if (elRect.bottom > cRect.bottom - pad) {
+        container.scrollTop = container.scrollTop + (elRect.bottom - (cRect.bottom - pad));
+      }
+    },
+    [],
+  );
   const itemCardRefs = useRef<Record<string, HTMLElement | null>>({});
   const episodeRowRefs = useRef<Record<string, HTMLElement | null>>({});
 
@@ -2775,6 +2798,11 @@ export function IptvHubSection({
     return slicedSections;
   }, [effectivePoolRenderLimit, fullOrderedPoolSections, totalVisiblePoolCount]);
 
+  const flatVisiblePoolServers = useMemo(
+    () => organizedPoolSections.flatMap((sec) => sec.servers),
+    [organizedPoolSections],
+  );
+
   const hasDeadOrLockedInPool = useMemo(
     () =>
       servers.some(
@@ -3832,16 +3860,191 @@ export function IptvHubSection({
         return;
       }
 
-      if (activeRenderedList.length === 0) return;
-
-      // 3. Katalog / Ortak Arama Izgarasinda D-Pad Gezinmesi
-      if (
+      const isArrowKey =
         event.key === 'ArrowRight' ||
         event.key === 'ArrowLeft' ||
         event.key === 'ArrowDown' ||
-        event.key === 'ArrowUp'
-      ) {
+        event.key === 'ArrowUp';
+
+      if (!isArrowKey && event.key !== 'Enter') return;
+
+      // Imlec sol sunucu listesinin uzerindeyken Yukari/Asagi basilirsa otomatik sunucu moduna gec
+      const effectiveZone =
+        isPointerInServerPoolRef.current &&
+        (event.key === 'ArrowUp' || event.key === 'ArrowDown') &&
+        flatVisiblePoolServers.length > 0
+          ? 'servers'
+          : iptvFocusZone;
+
+      const focusLeftServerPoolAtRemembered = () => {
+        if (flatVisiblePoolServers.length === 0) return false;
+        if (leftTab !== 'pool') {
+          setLeftTab('pool');
+        }
+        setIptvFocusZone('servers');
+        const targetId =
+          (focusedServerId && flatVisiblePoolServers.some((s) => s.id === focusedServerId)
+            ? focusedServerId
+            : selectedServerId && flatVisiblePoolServers.some((s) => s.id === selectedServerId)
+            ? selectedServerId
+            : flatVisiblePoolServers[0]?.id) || '';
+        if (targetId) {
+          setFocusedServerId(targetId);
+          window.requestAnimationFrame(() => {
+            scrollChildInsideContainerOnly(poolScrollRef.current, serverCardRefs.current[targetId]);
+          });
+        }
+        return true;
+      };
+
+      // A. SOL SUNUCU LISTESI ODAK MODU (Ana sayfayi HIC oynatmadan sadece sunucu kutusunu kaydirir!)
+      if (effectiveZone === 'servers' && flatVisiblePoolServers.length > 0) {
         event.preventDefault();
+        event.stopPropagation();
+        if (iptvFocusZone !== 'servers') {
+          setIptvFocusZone('servers');
+        }
+
+        const curIdx = flatVisiblePoolServers.findIndex((s) => s.id === focusedServerId);
+        const selectedIdx = flatVisiblePoolServers.findIndex((s) => s.id === selectedServerId);
+        const safeIdx = curIdx >= 0 ? curIdx : selectedIdx >= 0 ? selectedIdx : 0;
+
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          const nextIdx =
+            event.key === 'ArrowDown'
+              ? Math.min(flatVisiblePoolServers.length - 1, safeIdx + 1)
+              : Math.max(0, safeIdx - 1);
+
+          if (
+            event.key === 'ArrowDown' &&
+            nextIdx >= flatVisiblePoolServers.length - 4 &&
+            totalVisiblePoolCount > effectivePoolRenderLimit
+          ) {
+            setPoolRenderLimit((prev) => prev + POOL_SIDEBAR_RENDER_BATCH);
+          }
+
+          const nextSrv = flatVisiblePoolServers[nextIdx];
+          if (nextSrv) {
+            setFocusedServerId(nextSrv.id);
+            window.requestAnimationFrame(() => {
+              scrollChildInsideContainerOnly(
+                poolScrollRef.current,
+                serverCardRefs.current[nextSrv.id],
+              );
+            });
+          }
+          return;
+        }
+
+        if (event.key === 'Enter') {
+          const pickedSrv = flatVisiblePoolServers[safeIdx];
+          if (pickedSrv) {
+            setFocusedServerId(pickedSrv.id);
+            if (isGlobalSearchActive) {
+              closeGlobalSearch();
+            }
+            if (pickedSrv.id !== selectedServerId) {
+              lastRememberedGridIndexRef.current = 0;
+              selectServerAndPersist(pickedSrv, true);
+            }
+          }
+          return;
+        }
+
+        if (event.key === 'ArrowRight') {
+          if (activeRenderedList.length > 0) {
+            setIptvFocusZone('grid');
+            const restored = Math.min(
+              Math.max(0, lastRememberedGridIndexRef.current),
+              activeRenderedList.length - 1,
+            );
+            setFocusedCardIndex(restored);
+          } else if (visibleFolders.length > 0) {
+            setIptvFocusZone('folders');
+          }
+          return;
+        }
+        return;
+      }
+
+      // B. KLASOR HAPLARI ODAK MODU
+      if (effectiveZone === 'folders' && visibleFolders.length > 0) {
+        event.preventDefault();
+        event.stopPropagation();
+        const curF = Math.min(Math.max(0, focusedFolderIndex), visibleFolders.length - 1);
+
+        if (event.key === 'ArrowLeft') {
+          if (curF === 0) {
+            focusLeftServerPoolAtRemembered();
+          } else {
+            const nextF = curF - 1;
+            setFocusedFolderIndex(nextF);
+            const fObj = visibleFolders[nextF];
+            if (fObj) {
+              scrollChildInsideContainerOnly(
+                foldersScrollRef.current,
+                folderBtnRefs.current[fObj.id],
+              );
+            }
+          }
+          return;
+        }
+        if (event.key === 'ArrowRight') {
+          const nextF = Math.min(visibleFolders.length - 1, curF + 1);
+          setFocusedFolderIndex(nextF);
+          const fObj = visibleFolders[nextF];
+          if (fObj) {
+            scrollChildInsideContainerOnly(
+              foldersScrollRef.current,
+              folderBtnRefs.current[fObj.id],
+            );
+          }
+          return;
+        }
+        if (event.key === 'ArrowDown') {
+          if (activeRenderedList.length > 0) {
+            setIptvFocusZone('grid');
+            setFocusedCardIndex(0);
+            lastRememberedGridIndexRef.current = 0;
+          }
+          return;
+        }
+        if (event.key === 'ArrowUp') {
+          applyHubScrollTop(0, true);
+          return;
+        }
+        if (event.key === 'Enter') {
+          const fObj = visibleFolders[curF];
+          if (fObj) {
+            handleSelectFolder(fObj.id);
+          }
+          return;
+        }
+        return;
+      }
+
+      // C. SAG VOD / KANAL IZGARASI ODAK MODU
+      if (activeRenderedList.length === 0) {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          event.stopPropagation();
+          focusLeftServerPoolAtRemembered();
+        } else if (event.key === 'ArrowUp' && visibleFolders.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          applyHubScrollTop(0, true);
+          setIptvFocusZone('folders');
+        }
+        return;
+      }
+
+      if (isArrowKey) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (iptvFocusZone !== 'grid') {
+          setIptvFocusZone('grid');
+        }
+
         const w = window.innerWidth;
         const cols = isCompactLiveGridActive
           ? w >= 1280
@@ -3857,40 +4060,59 @@ export function IptvHubSection({
           ? 3
           : 2;
 
-        setFocusedCardIndex((prev) => {
-          const base = prev < 0 ? 0 : Math.min(prev, activeRenderedList.length - 1);
-          let next = base;
-          if (event.key === 'ArrowRight') next = Math.min(activeRenderedList.length - 1, base + 1);
-          if (event.key === 'ArrowLeft') next = Math.max(0, base - 1);
-          if (event.key === 'ArrowDown') {
-            next = Math.min(activeRenderedList.length - 1, base + cols);
-          }
-          if (event.key === 'ArrowUp') {
-            if (base < cols) {
-              // Ilk film satirindayken Yukari basildiginda klasor ve ust menuyu tamamen gostermek icin en uste kaydir!
-              applyHubScrollTop(0, true);
-              return 0;
-            }
-            next = Math.max(0, base - cols);
-          }
+        const base =
+          focusedCardIndex < 0 ? 0 : Math.min(focusedCardIndex, activeRenderedList.length - 1);
 
-          if (next >= activeRenderedList.length - cols * 2) {
-            if (activeFullGridList.length > activeRenderedList.length) {
-              updateRenderLimitAndPersist((lim) => lim + TV_PAGE_RENDER_BATCH);
-            } else if (!isGlobalSearchActive && folderPagination?.hasMoreOnServer) {
-              void handleLoadMoreFolderItems();
-            }
-          }
+        // KRITIK KURAL v60: Satirin en solundaki karttayken (base % cols === 0) SOLA basilirsa
+        // VOD icinde bir ust satira CIKMA! Dogrudan sol Sunucu Listesinde kaldigin yere at!
+        if (event.key === 'ArrowLeft' && base % cols === 0) {
+          lastRememberedGridIndexRef.current = base;
+          focusLeftServerPoolAtRemembered();
+          return;
+        }
 
-          const picked = activeRenderedList[next];
-          if (picked) {
-            itemCardRefs.current[picked.id]?.scrollIntoView({
-              block: 'nearest',
-              behavior: 'smooth',
-            });
+        if (event.key === 'ArrowUp' && base < cols) {
+          applyHubScrollTop(0, true);
+          if (!isGlobalSearchActive && visibleFolders.length > 0) {
+            const activeFIdx = visibleFolders.findIndex((f) => f.id === selectedFolderId);
+            setFocusedFolderIndex(activeFIdx >= 0 ? activeFIdx : 0);
+            setIptvFocusZone('folders');
+          } else {
+            setFocusedCardIndex(0);
+            lastRememberedGridIndexRef.current = 0;
           }
-          return next;
-        });
+          return;
+        }
+
+        let next = base;
+        // Sadece SAGDAN giderken satir sonundan bir alt satira iner!
+        if (event.key === 'ArrowRight') next = Math.min(activeRenderedList.length - 1, base + 1);
+        if (event.key === 'ArrowLeft') next = Math.max(0, base - 1);
+        if (event.key === 'ArrowDown') {
+          next = Math.min(activeRenderedList.length - 1, base + cols);
+        }
+        if (event.key === 'ArrowUp') {
+          next = Math.max(0, base - cols);
+        }
+
+        lastRememberedGridIndexRef.current = next;
+        setFocusedCardIndex(next);
+
+        if (next >= activeRenderedList.length - cols * 2) {
+          if (activeFullGridList.length > activeRenderedList.length) {
+            updateRenderLimitAndPersist((lim) => lim + TV_PAGE_RENDER_BATCH);
+          } else if (!isGlobalSearchActive && folderPagination?.hasMoreOnServer) {
+            void handleLoadMoreFolderItems();
+          }
+        }
+
+        const picked = activeRenderedList[next];
+        if (picked) {
+          itemCardRefs.current[picked.id]?.scrollIntoView({
+            block: 'nearest',
+            behavior: 'smooth',
+          });
+        }
         return;
       }
 
@@ -3898,17 +4120,31 @@ export function IptvHubSection({
         const picked = activeRenderedList[focusedCardIndex];
         if (picked) {
           event.preventDefault();
+          event.stopPropagation();
           handleOpenItem(picked, activeFullGridList);
         }
       }
     }
 
-    window.addEventListener('keydown', handleIptvTvKeys);
-    return () => window.removeEventListener('keydown', handleIptvTvKeys);
+    window.addEventListener('keydown', handleIptvTvKeys, true);
+    return () => window.removeEventListener('keydown', handleIptvTvKeys, true);
   }, [
     activeFullGridList,
     activeRenderedList,
     applyHubScrollTop,
+    effectivePoolRenderLimit,
+    flatVisiblePoolServers,
+    focusedFolderIndex,
+    focusedServerId,
+    handleSelectFolder,
+    iptvFocusZone,
+    leftTab,
+    scrollChildInsideContainerOnly,
+    selectServerAndPersist,
+    selectedFolderId,
+    selectedServerId,
+    totalVisiblePoolCount,
+    visibleFolders,
     activeSeasonEpisodes,
     activeSeriesCard,
     closeGlobalSearch,
@@ -4384,6 +4620,15 @@ export function IptvHubSection({
                 ) : (
                   <div
                     ref={poolScrollRef}
+                    onMouseEnter={() => {
+                      isPointerInServerPoolRef.current = true;
+                    }}
+                    onMouseLeave={() => {
+                      isPointerInServerPoolRef.current = false;
+                    }}
+                    onMouseDown={() => {
+                      setIptvFocusZone('servers');
+                    }}
                     onScroll={(e) => {
                       const el = e.currentTarget;
                       iptvRuntimeCache.poolScrollTop = el.scrollTop;
@@ -4432,20 +4677,38 @@ export function IptvHubSection({
                             Boolean(srv.health && (!srv.health.reachable || !srv.health.active)) ||
                             isServerConfirmedLocked(srv.health);
 
+                          const isServerRemoteFocused =
+                            iptvFocusZone === 'servers' && focusedServerId === srv.id;
+
                           return (
                             <div
                               key={srv.id}
-                              ref={isSelected ? activeServerCardRef : undefined}
+                              tabIndex={0}
+                              ref={(node) => {
+                                serverCardRefs.current[srv.id] = node;
+                                if (isSelected) {
+                                  activeServerCardRef.current = node;
+                                }
+                              }}
+                              onFocus={() => {
+                                setIptvFocusZone('servers');
+                                setFocusedServerId(srv.id);
+                              }}
                               onClick={() => {
+                                setIptvFocusZone('servers');
+                                setFocusedServerId(srv.id);
                                 if (isGlobalSearchActive) {
                                   closeGlobalSearch();
                                 }
                                 if (srv.id !== selectedServerId) {
+                                  lastRememberedGridIndexRef.current = 0;
                                   selectServerAndPersist(srv, true);
                                 }
                               }}
-                              className={`cursor-pointer rounded-xl border p-2.5 transition ${
-                                isSelected
+                              className={`cursor-pointer rounded-xl border p-2.5 outline-none transition ${
+                                isServerRemoteFocused
+                                  ? 'border-cyan-300 bg-zinc-900/95 ring-2 ring-cyan-300'
+                                  : isSelected
                                   ? 'border-emerald-400 bg-emerald-950/35 ring-1 ring-emerald-400/60'
                                   : isDeadOrLocked
                                   ? 'border-rose-900/45 bg-black/50 opacity-70 hover:opacity-100'
@@ -5225,7 +5488,7 @@ export function IptvHubSection({
                   }
                 >
                   {renderedGlobalResults.map((item, cardIdx) => {
-                    const isTvFocused = focusedCardIndex === cardIdx;
+                    const isTvFocused = iptvFocusZone === 'grid' && focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const matchedFav = findMatchingFavoriteForCatalogItem(item);
                     const isFav = Boolean(matchedFav);
@@ -5242,7 +5505,12 @@ export function IptvHubSection({
                           ref={(node) => {
                             itemCardRefs.current[item.id] = node;
                           }}
-                          onClick={() => handleOpenItem(item, visibleGlobalResults)}
+                          onClick={() => {
+                            setIptvFocusZone('grid');
+                            setFocusedCardIndex(cardIdx);
+                            lastRememberedGridIndexRef.current = cardIdx;
+                            handleOpenItem(item, visibleGlobalResults);
+                          }}
                           className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
                             isTvFocused
                               ? 'border-emerald-400 bg-emerald-950/35 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
@@ -5351,7 +5619,12 @@ export function IptvHubSection({
                         ref={(node) => {
                           itemCardRefs.current[item.id] = node;
                         }}
-                        onClick={() => handleOpenItem(item, visibleGlobalResults)}
+                        onClick={() => {
+                            setIptvFocusZone('grid');
+                            setFocusedCardIndex(cardIdx);
+                            lastRememberedGridIndexRef.current = cardIdx;
+                            handleOpenItem(item, visibleGlobalResults);
+                          }}
                         className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
                           isTvFocused
                             ? 'border-emerald-400 bg-emerald-950/25 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
@@ -5739,7 +6012,10 @@ export function IptvHubSection({
                 <p className="py-4 text-xs text-emerald-300">Sunucu klasorleri okunuyor...</p>
               ) : (
                 folders.length > 0 && (
-                  <div className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2">
+                  <div
+                    ref={foldersScrollRef}
+                    className="flex max-h-36 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-zinc-800/80 bg-black/60 p-2"
+                  >
                     {!isApiCatalogIptvServer(selectedServer) && (
                       <button
                         type="button"
@@ -5754,15 +6030,26 @@ export function IptvHubSection({
                       </button>
                     )}
 
-                    {visibleFolders.map((folder) => {
+                    {visibleFolders.map((folder, fIdx) => {
                       const active = folder.id === selectedFolderId;
+                      const isFolderFocused =
+                        iptvFocusZone === 'folders' && focusedFolderIndex === fIdx;
                       return (
                         <button
                           key={folder.id}
+                          ref={(node) => {
+                            folderBtnRefs.current[folder.id] = node;
+                          }}
                           type="button"
-                          onClick={() => handleSelectFolder(folder.id)}
+                          onClick={() => {
+                            setIptvFocusZone('folders');
+                            setFocusedFolderIndex(fIdx);
+                            handleSelectFolder(folder.id);
+                          }}
                           className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition ${
-                            active
+                            isFolderFocused
+                              ? 'border-cyan-300 bg-cyan-500/30 text-white ring-2 ring-cyan-300'
+                              : active
                               ? 'border-emerald-400 bg-emerald-500/25 text-emerald-100'
                               : folder.isTurkishPriority && prioritizeTrFolders
                               ? 'border-cyan-500/35 bg-cyan-950/30 text-cyan-100 hover:border-cyan-400'
@@ -5825,7 +6112,7 @@ export function IptvHubSection({
                   }
                 >
                   {renderedFolderItems.map((item, cardIdx) => {
-                    const isTvFocused = focusedCardIndex === cardIdx;
+                    const isTvFocused = iptvFocusZone === 'grid' && focusedCardIndex === cardIdx;
                     const favKey = `${item.kind}:${item.streamUrl || item.id}`;
                     const matchedFav = findMatchingFavoriteForCatalogItem(item);
                     const isFav = Boolean(matchedFav);
@@ -5842,7 +6129,12 @@ export function IptvHubSection({
                           ref={(node) => {
                             itemCardRefs.current[item.id] = node;
                           }}
-                          onClick={() => handleOpenItem(item, visibleItems)}
+                          onClick={() => {
+                            setIptvFocusZone('grid');
+                            setFocusedCardIndex(cardIdx);
+                            lastRememberedGridIndexRef.current = cardIdx;
+                            handleOpenItem(item, visibleItems);
+                          }}
                           className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl border p-2.5 transition ${
                             isTvFocused
                               ? 'border-emerald-400 bg-emerald-950/35 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'
@@ -5964,7 +6256,12 @@ export function IptvHubSection({
                         ref={(node) => {
                           itemCardRefs.current[item.id] = node;
                         }}
-                        onClick={() => handleOpenItem(item, visibleItems)}
+                        onClick={() => {
+                            setIptvFocusZone('grid');
+                            setFocusedCardIndex(cardIdx);
+                            lastRememberedGridIndexRef.current = cardIdx;
+                            handleOpenItem(item, visibleItems);
+                          }}
                         className={`group flex cursor-pointer flex-col overflow-hidden rounded-xl border transition hover:-translate-y-0.5 ${
                           isTvFocused
                             ? 'border-emerald-400 bg-emerald-950/25 ring-2 ring-emerald-400 ring-offset-2 ring-offset-black'

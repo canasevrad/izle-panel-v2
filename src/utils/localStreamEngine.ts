@@ -9,7 +9,56 @@ const LAST_DETECTED_LAN_PC_KEY = 'stream-hub-detected-lan-pc-origin-v1';
 const MANUAL_LAN_PC_ORIGIN_KEY = 'stream-hub-manual-lan-pc-origin-v1';
 const HUHU_WORKER_STORAGE_KEY = 'stream-hub-huhu-worker-url-v1';
 
-export type LocalEngineKind = 'webos-ipk' | 'windows-v3' | 'lan-pc' | 'none';
+export type LocalEngineKind =
+  | 'webos-starfish'
+  | 'webos-ipk'
+  | 'windows-v3'
+  | 'lan-pc'
+  | 'none';
+
+export type StarfishViewportRect = {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+};
+
+export type StarfishEventPayload = {
+  playId: string;
+  event:
+    | 'loading'
+    | 'reconnecting'
+    | 'loadedmetadata'
+    | 'canplay'
+    | 'playing'
+    | 'timeupdate'
+    | 'durationchange'
+    | 'pause'
+    | 'fatal_error';
+  engineLabel?: string;
+  message?: string;
+  attempt?: number;
+  total?: number;
+  currentTime?: number;
+  duration?: number;
+  bufferedEnd?: number;
+  paused?: boolean;
+  muted?: boolean;
+  videoWidth?: number;
+  videoHeight?: number;
+};
+
+export type StarfishPlaybackSnapshot = {
+  playId: string;
+  currentTime: number;
+  duration: number;
+  bufferedEnd: number;
+  paused: boolean;
+  muted: boolean;
+  videoWidth: number;
+  videoHeight: number;
+  engineLabel: string;
+};
 
 function encodeAsciiB64Url(raw: string): string {
   if (!raw || typeof btoa !== 'function') return '';
@@ -32,6 +81,143 @@ export function normalizeLanPcBridgeOrigin(rawInput: string): string {
   } catch {
     return '';
   }
+}
+
+function detectInitialStarfishIframeFlag(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (!window.parent || window.parent === window) return false;
+    const sp = new URLSearchParams(window.location?.search || '');
+    return sp.get('tvshell') === '4';
+  } catch {
+    return false;
+  }
+}
+
+let starfishShellActive = detectInitialStarfishIframeFlag();
+let starfishNodeEngineUp = false;
+let starfishSnap: StarfishPlaybackSnapshot = {
+  playId: '',
+  currentTime: 0,
+  duration: 0,
+  bufferedEnd: 0,
+  paused: false,
+  muted: false,
+  videoWidth: 0,
+  videoHeight: 0,
+  engineLabel: '',
+};
+
+const stateListeners = new Set<() => void>();
+const starfishEventListeners = new Set<(ev: StarfishEventPayload) => void>();
+
+function emitEngineStateChange(): void {
+  for (const fn of stateListeners) {
+    try {
+      fn();
+    } catch {
+      // Ignore listener errors
+    }
+  }
+}
+
+export function isTvStarfishShellActive(): boolean {
+  return starfishShellActive;
+}
+
+export function isStarfishNodeProxyUp(): boolean {
+  return starfishNodeEngineUp;
+}
+
+export function getStarfishPlaybackSnapshot(): StarfishPlaybackSnapshot {
+  return starfishSnap;
+}
+
+export function subscribeStarfishEvents(
+  listener: (ev: StarfishEventPayload) => void,
+): () => void {
+  starfishEventListeners.add(listener);
+  return () => {
+    starfishEventListeners.delete(listener);
+  };
+}
+
+function postToParentStarfishShell(payload: Record<string, unknown>): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (!window.parent || window.parent === window) return false;
+    window.parent.postMessage(payload, '*');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sendStarfishLoad(params: {
+  playId: string;
+  rawUrl: string;
+  candidates: string[];
+  isVod: boolean;
+  resumeSec: number;
+  muted: boolean;
+  volume: number;
+  rect: StarfishViewportRect | null;
+}): boolean {
+  if (!starfishShellActive) return false;
+  starfishSnap = {
+    playId: params.playId,
+    currentTime: 0,
+    duration: 0,
+    bufferedEnd: 0,
+    paused: false,
+    muted: params.muted,
+    videoWidth: 0,
+    videoHeight: 0,
+    engineLabel: 'LG Starfish Donanım',
+  };
+  return postToParentStarfishShell({
+    type: 'IZLE_TV_STARFISH_LOAD',
+    playId: params.playId,
+    rawUrl: params.rawUrl,
+    candidates: params.candidates,
+    isVod: params.isVod,
+    resumeSec: params.resumeSec,
+    muted: params.muted,
+    volume: params.volume,
+    rect: params.rect,
+  });
+}
+
+export function sendStarfishRect(rect: StarfishViewportRect | null): void {
+  if (!starfishShellActive || !rect) return;
+  postToParentStarfishShell({
+    type: 'IZLE_TV_STARFISH_RECT',
+    rect,
+  });
+}
+
+export function sendStarfishControl(payload: {
+  action: 'stop' | 'play' | 'pause' | 'toggle' | 'seek' | 'volume';
+  timeSec?: number;
+  deltaSec?: number;
+  muted?: boolean;
+  volume?: number;
+}): boolean {
+  if (!starfishShellActive) return false;
+  if (payload.action === 'stop') {
+    starfishSnap = {
+      ...starfishSnap,
+      playId: '',
+      currentTime: 0,
+      duration: 0,
+      bufferedEnd: 0,
+      paused: true,
+    };
+  }
+  return postToParentStarfishShell({
+    type: 'IZLE_TV_STARFISH_CONTROL',
+    ...payload,
+  });
 }
 
 function captureUrlLanPcQueryOnBoot(): void {
@@ -70,10 +256,18 @@ export function setSavedManualLanPcOrigin(rawInput: string): string {
       // Ignore storage errors
     }
   }
+  if (starfishShellActive) {
+    const cleanHostOnly = normalized
+      .replace(/^https?:\/\//i, '')
+      .replace(/:47831$/, '');
+    postToParentStarfishShell({
+      type: 'IZLE_TV_SHELL_SET_PC_IP',
+      rawIp: cleanHostOnly,
+    });
+  }
   return normalized;
 }
 
-// LG webOS TV uzerinde calisirken arka plan Luna servisini (127.0.0.1:47832) otomatik uyandir ve canli tut!
 type WebOsBridgeInstance = {
   onservicecallback?: (msg: string) => void;
   call: (uri: string, payload: string) => void;
@@ -120,6 +314,9 @@ export function wakeWebOsLocalLunaService(): void {
 
 function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
   if (typeof window === 'undefined') return { origin: '', kind: 'none' };
+  if (starfishShellActive) {
+    return { origin: '', kind: 'webos-starfish' };
+  }
   if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) {
     return { origin: WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-ipk' };
   }
@@ -147,7 +344,13 @@ function loadInitialCachedEngine(): { origin: string; kind: LocalEngineKind } {
 const initialCached = loadInitialCachedEngine();
 
 function loadInitialCachedVlcPipe(kind: LocalEngineKind): boolean {
-  if ((kind !== 'windows-v3' && kind !== 'webos-ipk' && kind !== 'lan-pc') || typeof window === 'undefined') {
+  if (
+    (kind !== 'windows-v3' &&
+      kind !== 'webos-ipk' &&
+      kind !== 'webos-starfish' &&
+      kind !== 'lan-pc') ||
+    typeof window === 'undefined'
+  ) {
     return false;
   }
   try {
@@ -174,7 +377,6 @@ let detectedEngineKind: LocalEngineKind = initialCached.kind;
 let detectedVlcPipeAvailable = loadInitialCachedVlcPipe(initialCached.kind);
 let detectedLanPcOrigin = loadInitialCachedLanPc();
 let currentUserIsAdmin = false;
-const stateListeners = new Set<() => void>();
 
 function persistVerifiedEngineKind(kind: LocalEngineKind): void {
   if (typeof window === 'undefined') return;
@@ -203,13 +405,108 @@ function persistVerifiedVlcPipe(supported: boolean, lanPc = ''): void {
   }
 }
 
-function emitEngineStateChange(): void {
-  for (const fn of stateListeners) {
-    try {
-      fn();
-    } catch {
-      // Ignore listener errors
+// Starfish Parent Shell (IPK v4.0 file://) Mesaj Dinleyicisi
+if (typeof window !== 'undefined') {
+  window.addEventListener('message', (ev: MessageEvent) => {
+    const d = ev.data as Record<string, unknown> | null;
+    if (!d || typeof d !== 'object' || typeof d.type !== 'string') return;
+
+    if (d.type === 'IZLE_TV_SHELL_STATE') {
+      const nextActive = Boolean(d.active);
+      const nextNodeUp = Boolean(d.nodeEngineUp);
+      const nextLanPc = typeof d.lanPcOrigin === 'string' ? d.lanPcOrigin.trim() : '';
+      const nextHasVlc = Boolean(d.hasLanPcVlc && nextLanPc);
+
+      const changed =
+        starfishShellActive !== nextActive ||
+        starfishNodeEngineUp !== nextNodeUp ||
+        detectedEngineKind !== 'webos-starfish' ||
+        detectedLanPcOrigin !== nextLanPc ||
+        detectedVlcPipeAvailable !== nextHasVlc;
+
+      starfishShellActive = nextActive;
+      starfishNodeEngineUp = nextNodeUp;
+      if (nextActive) {
+        detectedEngineKind = 'webos-starfish';
+        detectedLanPcOrigin = nextLanPc;
+        detectedVlcPipeAvailable = nextHasVlc;
+        persistVerifiedVlcPipe(nextHasVlc, nextLanPc);
+      }
+      if (changed) {
+        emitEngineStateChange();
+      }
+      return;
     }
+
+    if (d.type === 'IZLE_TV_STARFISH_EVENT') {
+      const payload: StarfishEventPayload = {
+        playId: String(d.playId || ''),
+        event: (d.event as StarfishEventPayload['event']) || 'timeupdate',
+        engineLabel: typeof d.engineLabel === 'string' ? d.engineLabel : undefined,
+        message: typeof d.message === 'string' ? d.message : undefined,
+        attempt: typeof d.attempt === 'number' ? d.attempt : undefined,
+        total: typeof d.total === 'number' ? d.total : undefined,
+        currentTime: typeof d.currentTime === 'number' ? d.currentTime : undefined,
+        duration: typeof d.duration === 'number' ? d.duration : undefined,
+        bufferedEnd: typeof d.bufferedEnd === 'number' ? d.bufferedEnd : undefined,
+        paused: typeof d.paused === 'boolean' ? d.paused : undefined,
+        muted: typeof d.muted === 'boolean' ? d.muted : undefined,
+        videoWidth: typeof d.videoWidth === 'number' ? d.videoWidth : undefined,
+        videoHeight: typeof d.videoHeight === 'number' ? d.videoHeight : undefined,
+      };
+
+      starfishSnap = {
+        playId: payload.playId || starfishSnap.playId,
+        currentTime:
+          typeof payload.currentTime === 'number' ? payload.currentTime : starfishSnap.currentTime,
+        duration: typeof payload.duration === 'number' ? payload.duration : starfishSnap.duration,
+        bufferedEnd:
+          typeof payload.bufferedEnd === 'number' ? payload.bufferedEnd : starfishSnap.bufferedEnd,
+        paused: typeof payload.paused === 'boolean' ? payload.paused : starfishSnap.paused,
+        muted: typeof payload.muted === 'boolean' ? payload.muted : starfishSnap.muted,
+        videoWidth:
+          typeof payload.videoWidth === 'number' ? payload.videoWidth : starfishSnap.videoWidth,
+        videoHeight:
+          typeof payload.videoHeight === 'number' ? payload.videoHeight : starfishSnap.videoHeight,
+        engineLabel: payload.engineLabel || starfishSnap.engineLabel,
+      };
+
+      for (const fn of starfishEventListeners) {
+        try {
+          fn(payload);
+        } catch {
+          // Ignore listener error
+        }
+      }
+      return;
+    }
+
+    if (d.type === 'IZLE_TV_REMOTE_KEY') {
+      const keyStr = typeof d.key === 'string' ? d.key : '';
+      const codeStr = typeof d.code === 'string' ? d.code : '';
+      const numCode = typeof d.keyCode === 'number' ? d.keyCode : 0;
+      const shiftKey = Boolean(d.shiftKey);
+      try {
+        const synth = new KeyboardEvent('keydown', {
+          key: keyStr,
+          code: codeStr,
+          shiftKey,
+          bubbles: true,
+          cancelable: true,
+        });
+        Object.defineProperty(synth, 'keyCode', { get: () => numCode });
+        Object.defineProperty(synth, 'which', { get: () => numCode });
+        window.dispatchEvent(synth);
+      } catch {
+        // Ignore synthetic key dispatch errors
+      }
+    }
+  });
+
+  if (window.parent && window.parent !== window) {
+    postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' });
+    window.setTimeout(() => postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' }), 400);
+    window.setTimeout(() => postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' }), 1500);
   }
 }
 
@@ -222,11 +519,12 @@ export function subscribeLocalEngineState(listener: () => void): () => void {
 
 export function isRunningInsideNativeIpkContext(): boolean {
   if (typeof window === 'undefined') return false;
+  if (starfishShellActive) return true;
   if (window.location?.protocol === 'file:') return true;
   if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) return true;
   try {
     const sp = new URLSearchParams(window.location?.search || '');
-    if (sp.get('ipk') === '1') return true;
+    if (sp.get('ipk') === '1' || sp.get('tvshell') === '4') return true;
   } catch {
     // Ignore URL parse error
   }
@@ -235,6 +533,7 @@ export function isRunningInsideNativeIpkContext(): boolean {
 
 export function isDirectPlainHttpPlaybackAllowed(): boolean {
   if (typeof window === 'undefined') return false;
+  if (starfishShellActive) return true;
   return window.location?.protocol !== 'https:';
 }
 
@@ -246,6 +545,9 @@ export function getActiveLocalStreamEngineOrigin(): string {
 }
 
 export function getActiveLocalEngineKind(): LocalEngineKind {
+  if (starfishShellActive) {
+    return 'webos-starfish';
+  }
   if (typeof window !== 'undefined' && window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) {
     return 'webos-ipk';
   }
@@ -260,6 +562,9 @@ export function getActiveVlcPipeOrigin(): string {
   if (detectedVlcPipeAvailable && detectedLocalOrigin) {
     return detectedLocalOrigin;
   }
+  if (starfishShellActive && detectedVlcPipeAvailable && detectedLanPcOrigin) {
+    return detectedLanPcOrigin;
+  }
   const manualPc = getSavedManualLanPcOrigin();
   if (manualPc && isDirectPlainHttpPlaybackAllowed()) {
     return manualPc;
@@ -272,6 +577,10 @@ export function isLocalVlcPipeAvailable(): boolean {
 }
 
 export function stopActiveLocalVlcPipeSession(): void {
+  if (starfishShellActive) {
+    sendStarfishControl({ action: 'stop' });
+    return;
+  }
   const pipeOrigin = getActiveVlcPipeOrigin();
   if (!pipeOrigin || typeof window === 'undefined') {
     return;
@@ -286,6 +595,7 @@ export function notifyWindowsDaemonProbeResult(
   hasStreamProxyV3: boolean,
   hasVlcPipe = false,
 ): void {
+  if (starfishShellActive) return;
   const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
   if (!/Windows/i.test(ua) || isLgWebOsBrowser()) return;
 
@@ -347,6 +657,7 @@ export function setVercelQuotaShieldEnabled(enabled: boolean): void {
 }
 
 export function canUseStreamTunnelNow(): boolean {
+  if (starfishShellActive) return true;
   if (getActiveLocalStreamEngineOrigin()) return true;
   return !isVercelQuotaShieldEnabled();
 }
@@ -444,6 +755,15 @@ export async function probeLocalStreamEngines(
     return { activeOrigin: '', kind: 'none' };
   }
 
+  if (starfishShellActive) {
+    postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' });
+    if (detectedEngineKind !== 'webos-starfish') {
+      detectedEngineKind = 'webos-starfish';
+      emitEngineStateChange();
+    }
+    return { activeOrigin: detectedLanPcOrigin || WEBOS_LOCAL_ENGINE_ORIGIN, kind: 'webos-starfish' };
+  }
+
   const shouldCheckWebOs =
     window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN ||
     isRunningInsideNativeIpkContext() ||
@@ -485,9 +805,8 @@ export async function probeLocalStreamEngines(
     }
   }
 
-  // Eger kullanici Ev PC IP adresini manuel girdiyse (orn. 192.168.1.5:47831), dogrudan Ev PC Motorunu dene!
   const manualLanPc = getSavedManualLanPcOrigin();
-  if (manualLanPc) {
+  if (manualLanPc && window.location?.protocol !== 'https:') {
     const lanHealth = await probeSingleOriginHealth(manualLanPc, timeoutMs + 250, false);
     if (lanHealth.ok && lanHealth.streamProxy) {
       persistVerifiedEngineKind('lan-pc');

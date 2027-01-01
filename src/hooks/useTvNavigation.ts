@@ -1,3 +1,8 @@
+import {
+  getStarfishPlaybackSnapshot,
+  isTvStarfishShellActive,
+  sendStarfishControl,
+} from '../utils/localStreamEngine';
 import { getVodSeekStepSeconds } from '../utils/streamHelpers';
 import { Dispatch, RefObject, SetStateAction, useCallback, useEffect, useRef, useState } from 'react';
 import type {
@@ -135,6 +140,9 @@ export function useTvNavigation({
 
   const seekVideoBySeconds = useCallback(
     (deltaSec: number): boolean => {
+      if (playbackMode === 'video' && isTvStarfishShellActive()) {
+        return sendStarfishControl({ action: 'seek', deltaSec });
+      }
       const video = videoRef.current;
       if (!video || playbackMode !== 'video') return false;
 
@@ -314,6 +322,32 @@ export function useTvNavigation({
         if (transport === 'stop' && isDetachedTheaterActive && onReturnFromTheater) {
           event.preventDefault();
           onReturnFromTheater();
+          return;
+        }
+        if (playbackMode === 'video' && isTvStarfishShellActive()) {
+          event.preventDefault();
+          const sf = getStarfishPlaybackSnapshot();
+          const isFiniteVod =
+            isDetachedTheaterActive || (sf.duration > 0 && sf.duration < 86400 * 3);
+          const jumpSec = isFiniteVod ? Math.max(15, getVodSeekStepSeconds() * 2) : 5;
+          if (transport === 'play') {
+            sendStarfishControl({ action: 'play' });
+            showTemporaryOsd('▶ Oynatiliyor', 1300);
+          } else if (transport === 'pause' || transport === 'stop') {
+            sendStarfishControl({ action: 'pause' });
+            showTemporaryOsd('⏸ Duraklatildi', 1300);
+          } else if (transport === 'playPause') {
+            sendStarfishControl({ action: 'toggle' });
+            showTemporaryOsd(sf.paused ? '▶ Oynatiliyor' : '⏸ Duraklatildi', 1300);
+          } else if (transport === 'rewind') {
+            if (seekVideoBySeconds(-jumpSec)) {
+              showTemporaryOsd(`⏪ -${jumpSec} sn`, 1200);
+            }
+          } else if (transport === 'fastForward') {
+            if (seekVideoBySeconds(jumpSec)) {
+              showTemporaryOsd(`⏩ +${jumpSec} sn`, 1200);
+            }
+          }
           return;
         }
         if (video && playbackMode === 'video') {
@@ -612,6 +646,13 @@ export function useTvNavigation({
 
       if (event.key === 'Enter' || event.key === ' ') {
         if (digitBufferRef.current !== '') return;
+        if (isDetachedTheaterActive && playbackMode === 'video' && isTvStarfishShellActive()) {
+          event.preventDefault();
+          const sf = getStarfishPlaybackSnapshot();
+          sendStarfishControl({ action: 'toggle' });
+          showTemporaryOsd(sf.paused ? '▶ Oynatiliyor' : '⏸ Duraklatildi', 1200);
+          return;
+        }
         if (isDetachedTheaterActive && playbackMode === 'video' && videoRef.current) {
           event.preventDefault();
           const v = videoRef.current;
