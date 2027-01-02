@@ -21,6 +21,7 @@ export type StarfishViewportRect = {
   top: number;
   width: number;
   height: number;
+  occluded?: boolean;
 };
 
 export type StarfishEventPayload = {
@@ -88,7 +89,8 @@ function detectInitialStarfishIframeFlag(): boolean {
   try {
     if (!window.parent || window.parent === window) return false;
     const sp = new URLSearchParams(window.location?.search || '');
-    return sp.get('tvshell') === '4';
+    const shellVer = sp.get('tvshell');
+    return shellVer === '4' || shellVer === '5' || sp.get('fgstage') === '5';
   } catch {
     return false;
   }
@@ -193,6 +195,14 @@ export function sendStarfishRect(rect: StarfishViewportRect | null): void {
   postToParentStarfishShell({
     type: 'IZLE_TV_STARFISH_RECT',
     rect,
+  });
+}
+
+export function sendStarfishSubtitle(text: string): void {
+  if (!starfishShellActive) return;
+  postToParentStarfishShell({
+    type: 'IZLE_TV_STARFISH_SUBTITLE',
+    text,
   });
 }
 
@@ -527,7 +537,7 @@ export function isRunningInsideNativeIpkContext(): boolean {
   if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) return true;
   try {
     const sp = new URLSearchParams(window.location?.search || '');
-    if (sp.get('ipk') === '1' || sp.get('tvshell') === '4') return true;
+    if (sp.get('ipk') === '1' || sp.get('tvshell') === '4' || sp.get('tvshell') === '5') return true;
   } catch {
     // Ignore URL parse error
   }

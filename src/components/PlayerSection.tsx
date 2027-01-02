@@ -58,6 +58,7 @@ import {
   sendStarfishControl,
   sendStarfishLoad,
   sendStarfishRect,
+  sendStarfishSubtitle,
   setSavedManualLanPcOrigin,
   setVercelQuotaShieldEnabled,
   subscribeLocalEngineState,
@@ -842,30 +843,57 @@ export function PlayerSection({
     ? 'video'
     : detectAutoPlaybackMode(activeSource.url);
 
+  const [forceStarfishForUrl, setForceStarfishForUrl] = useState<string>('');
+  const [bypassStarfishForUrl, setBypassStarfishForUrl] = useState<string>('');
+
   const isStarfishShellMode =
     localEngineKind === 'webos-starfish' || isTvStarfishShellActive();
+
+  // Hibrit Starfish Secici:
+  // - Normal canli kanallar, Cloudflare Worker ve Huhu yayinlari dogrudan Panel'in kendi hls.js / mpegts.js motorunda acilir.
+  // - Ham HTTP VOD (.mp4, .mkv, /movie/, /series/) ve Kota Kalkani altindaki ozel HTTP portlari (:25461, :8008 vb.)
+  //   dogrudan LG Starfish On Plan Donanim Sahnesinde (z-index: 20) acilir.
+  const prefersDirectStarfish = useMemo(() => {
+    if (!isStarfishShellMode || !activeSource?.url) return false;
+    const raw = activeSource.url.trim();
+    const unwrapped = unwrapExternalStreamWithMeta(raw);
+    const cleanTarget = (unwrapped.url || raw).trim();
+    const pathOnly = cleanTarget.split('?')[0].toLowerCase();
+
+    const looksDirectVod =
+      /\.(?:mp4|mkv|avi|mov|m4v|webm)$/.test(pathOnly) ||
+      /\/(?:movie|series)\//i.test(pathOnly) ||
+      /#izle_fmt=mp4/i.test(raw);
+    if (looksDirectVod && (!unwrapped.referer || pathOnly.endsWith('.mkv'))) {
+      return true;
+    }
+
+    if (/^http:\/\//i.test(cleanTarget) && isVercelQuotaShieldEnabled()) {
+      try {
+        const parsed = new URL(cleanTarget);
+        const port = parsed.port ? Number(parsed.port) : 80;
+        const cfSafePorts = [80, 8080, 8880, 2052, 2082, 2086, 2095];
+        if (!cfSafePorts.includes(port)) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }, [activeSource?.url, isStarfishShellMode, quotaShieldEnabled]);
+
+  const activeSourceUrlKey = activeSource?.url ?? '';
   const isStarfishVideoActive =
     isStarfishShellMode &&
     !isMultiView &&
     canViewContent &&
     Boolean(activeSource?.enabled) &&
     effectivePlaybackMode === 'video' &&
-    !isExternalHandoffActive;
-
-  useEffect(() => {
-    if (typeof document === 'undefined') return;
-    if (isStarfishVideoActive) {
-      document.documentElement.style.backgroundColor = 'transparent';
-      document.body.style.backgroundColor = 'transparent';
-      return () => {
-        document.documentElement.style.backgroundColor = '#000000';
-        document.body.style.backgroundColor = '#000000';
-      };
-    }
-    document.documentElement.style.backgroundColor = '#000000';
-    document.body.style.backgroundColor = '#000000';
-    return undefined;
-  }, [isStarfishVideoActive]);
+    !isExternalHandoffActive &&
+    Boolean(activeSourceUrlKey) &&
+    bypassStarfishForUrl !== activeSourceUrlKey &&
+    (prefersDirectStarfish || forceStarfishForUrl === activeSourceUrlKey);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -2398,7 +2426,73 @@ export function PlayerSection({
     clearRecoveryTimer,
   ]);
 
-  // LG Starfish Donanim Video Katmani (IPK v4.0 file://) Yasam Dongusu, Boyut Senkronu & Canli Altyazi
+  // Kaynak veya varyant degistiginde hibrit Starfish zorlama/atlama bayraklarini sifirla:
+  useEffect(() => {
+    setForceStarfishForUrl('');
+    setBypassStarfishForUrl('');
+  }, [activeSource?.id, activeSource?.url, activeVariantIndex, reloadNonce]);
+
+  // Panel ici motor hata ('failed') veya H.265/HEVC goruntusuz ses ('isBlackVideoCodecWarning') verirse
+  // yayini otomatik olarak LG Starfish On Plan Donanim Sahnesine + Ev PC VLC Koprusune devret:
+  useEffect(() => {
+    if (
+      !isStarfishShellMode ||
+      isStarfishVideoActive ||
+      isMultiView ||
+      !canViewContent ||
+      !activeSource?.enabled ||
+      effectivePlaybackMode !== 'video' ||
+      !activeSourceUrlKey ||
+      bypassStarfishForUrl === activeSourceUrlKey
+    ) {
+      return;
+    }
+    if (playerState === 'failed' || isBlackVideoCodecWarning) {
+      setIsBlackVideoCodecWarning(false);
+      setForceStarfishForUrl(activeSourceUrlKey);
+    }
+  }, [
+    activeSource?.enabled,
+    activeSourceUrlKey,
+    bypassStarfishForUrl,
+    canViewContent,
+    effectivePlaybackMode,
+    isBlackVideoCodecWarning,
+    isMultiView,
+    isStarfishShellMode,
+    isStarfishVideoActive,
+    playerState,
+  ]);
+
+  const computeStarfishViewportRect = useCallback(() => {
+    const el = playerContainerRef.current;
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    let occluded =
+      isSettingsOpen || isSubtitleMenuOpen || isExternalMenuOpen || isSeekMenuOpen;
+    if (!occluded && r.width >= 40 && r.height >= 40 && typeof document !== 'undefined') {
+      const cx = Math.round(r.left + r.width / 2);
+      const cy = Math.round(r.top + r.height / 2);
+      if (cx >= 0 && cy >= 0 && cx <= window.innerWidth && cy <= window.innerHeight) {
+        const hit = document.elementFromPoint(cx, cy);
+        if (hit && !el.contains(hit)) {
+          occluded = true;
+        }
+      }
+    }
+    return { left: r.left, top: r.top, width: r.width, height: r.height, occluded };
+  }, [
+    isExternalMenuOpen,
+    isSeekMenuOpen,
+    isSettingsOpen,
+    isSubtitleMenuOpen,
+    playerContainerRef,
+  ]);
+
+  const computeStarfishRectLiveRef = useRef(computeStarfishViewportRect);
+  computeStarfishRectLiveRef.current = computeStarfishViewportRect;
+
+  // LG Starfish On Plan Donanim Video Katmani (IPK v5.0 file://) Yasam Dongusu, Boyut Senkronu & Canli Altyazi
   useEffect(() => {
     if (!isStarfishVideoActive || !activeSource) {
       if (isStarfishShellMode) {
@@ -2409,13 +2503,10 @@ export function PlayerSection({
 
     const playId = `sf-${activeSource.id}-${activeVariantIndex}-${reloadNonce}-${Date.now()}`;
     const sourceIdSnap = activeSource.id;
+    const sourceUrlSnap = activeSource.url;
     const variantIdxSnap = activeVariantIndex;
-    const readContainerRect = () => {
-      const el = playerContainerRef.current;
-      if (!el) return null;
-      const r = el.getBoundingClientRect();
-      return { left: r.left, top: r.top, width: r.width, height: r.height };
-    };
+    let lastRectSig = '';
+    const readContainerRect = () => computeStarfishRectLiveRef.current();
 
     const candidates =
       activeSource.urls && activeSource.urls.length > 0 ? activeSource.urls : [activeSource.url];
@@ -2437,10 +2528,18 @@ export function PlayerSection({
     });
 
     const syncRectNow = () => {
-      sendStarfishRect(readContainerRect());
+      const nextRect = readContainerRect();
+      if (!nextRect) return;
+      const sig = `${Math.round(nextRect.left)}:${Math.round(nextRect.top)}:${Math.round(
+        nextRect.width,
+      )}:${Math.round(nextRect.height)}:${nextRect.occluded ? 1 : 0}`;
+      if (sig === lastRectSig) return;
+      lastRectSig = sig;
+      sendStarfishRect(nextRect);
     };
     const t1 = window.setTimeout(syncRectNow, 120);
     const t2 = window.setTimeout(syncRectNow, 360);
+    const pollRectId = window.setInterval(syncRectNow, 400);
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined' && playerContainerRef.current) {
@@ -2471,6 +2570,11 @@ export function PlayerSection({
       } else if (ev.event === 'fatal_error') {
         setIsReconnecting(false);
         setRecoveryNotice('');
+        // Dogrudan Starfish ile baslayan bir VOD / ozel port yayini acilamadiysa Panel bulut oynaticisina geri devret:
+        if (prefersDirectStarfish && forceStarfishForUrl !== sourceUrlSnap) {
+          setBypassStarfishForUrl(sourceUrlSnap);
+          return;
+        }
         onStatusChange('failed', ev.message || 'Yayın açılamadı.');
         return;
       }
@@ -2526,6 +2630,7 @@ export function PlayerSection({
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(t2);
+      window.clearInterval(pollRectId);
       if (ro) ro.disconnect();
       window.removeEventListener('resize', syncRectNow);
       window.removeEventListener('scroll', syncRectNow, true);
@@ -2555,15 +2660,24 @@ export function PlayerSection({
   useEffect(() => {
     if (!isStarfishVideoActive || !playerContainerRef.current) return;
     const syncLayoutRect = () => {
-      const el = playerContainerRef.current;
-      if (!el) return;
-      const r = el.getBoundingClientRect();
-      sendStarfishRect({ left: r.left, top: r.top, width: r.width, height: r.height });
+      sendStarfishRect(computeStarfishViewportRect());
     };
     syncLayoutRect();
     const timer = window.setTimeout(syncLayoutRect, 340);
     return () => window.clearTimeout(timer);
-  }, [isFullscreen, isLeftPanelOpen, isOledStageMode, isStarfishVideoActive, playerContainerRef, playerState]);
+  }, [
+    computeStarfishViewportRect,
+    isExternalMenuOpen,
+    isFullscreen,
+    isLeftPanelOpen,
+    isOledStageMode,
+    isSeekMenuOpen,
+    isSettingsOpen,
+    isStarfishVideoActive,
+    isSubtitleMenuOpen,
+    playerContainerRef,
+    playerState,
+  ]);
 
   const parsedStarfishSubCues = useMemo(() => {
     if (!isStarfishVideoActive || !subtitleBlobUrl || !subtitleRawText) return [];
@@ -2605,6 +2719,14 @@ export function PlayerSection({
     const active = parsedStarfishSubCues.filter((c) => t >= c.start && t <= c.end);
     return active.map((c) => c.text).join('\n');
   }, [parsedStarfishSubCues, vodTimeline.currentSec]);
+
+  useEffect(() => {
+    if (!isStarfishVideoActive) return;
+    sendStarfishSubtitle(activeStarfishSubtitleText);
+    return () => {
+      sendStarfishSubtitle('');
+    };
+  }, [activeStarfishSubtitleText, isStarfishVideoActive]);
 
   // Tarayicinin acamadigi (:6333 Astra, MPEG-2, TR IP kilitli vb.) yayinlarda tum yedekler
   // denendikten sonra otomatik olarak VLC / PotPlayer / VLC for Android baslatici:

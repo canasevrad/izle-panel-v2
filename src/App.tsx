@@ -1126,6 +1126,12 @@ function AppWorkspace() {
   const toggleFullscreen = useCallback(async () => {
     if (!canViewContent || !activeSource?.enabled) return;
 
+    // Starfish On Plan (z-index: 20) modunda iframe'i Top Layer'a cikarmak yerine 1920x1080 Sahne Modunu ac!
+    if (isTvStarfishShellActive()) {
+      setIsOledStageMode((prev) => !prev);
+      return;
+    }
+
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
       webkitExitFullscreen?: () => Promise<void> | void;
@@ -4116,9 +4122,7 @@ function AppWorkspace() {
       )}
       {showMainPlayerShell && (
         <div
-          className={`min-h-screen text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden ${
-            isStarfishShell ? 'bg-transparent' : 'bg-black'
-          }`}
+          className="min-h-screen bg-black text-zinc-100 lg:h-screen lg:h-dvh lg:overflow-hidden"
         >
       {!isDetachedTheaterActive && !isTvMode && isLeftPanelAuto && !isLeftPanelOpen && (
         <div
