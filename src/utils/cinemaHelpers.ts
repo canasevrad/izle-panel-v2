@@ -1,5 +1,9 @@
 import type { CinemaMediaType, CinemaMetadata, CinemaSubtitleTrack } from '../types/stream';
-import { isChromeHuhuBridgeAvailable } from './huhuHelpers';
+import { isChromeHuhuBridgeAvailable, toBase64UrlUtf8 } from './huhuHelpers';
+import {
+  getActiveLocalStreamEngineOrigin,
+  isVercelQuotaShieldEnabled,
+} from './localStreamEngine';
 import { isValidUrl, normalizeUrl } from './streamHelpers';
 
 const CINEMA_PROGRESS_PREFIX_V2 = 'stream-hub-cinema-progress-v2:';
@@ -1561,20 +1565,20 @@ export function decodeSubtitleBytesWithTurkishFallback(buffer: ArrayBuffer): str
   return utf8Text;
 }
 
-const VOD_SUBTITLE_DEFAULT_MODE_KEY = 'stream-hub-vod-sub-default-v1';
+const VOD_SUBTITLE_DEFAULT_MODE_KEY = 'stream-hub-vod-sub-default-v2';
 
 export type VodSubtitleDefaultMode = 'manual' | 'smart_tr' | 'always_tr';
 
 export function getVodSubtitleDefaultMode(): VodSubtitleDefaultMode {
-  if (typeof window === 'undefined') return 'manual';
+  if (typeof window === 'undefined') return 'smart_tr';
   try {
     const raw = localStorage.getItem(VOD_SUBTITLE_DEFAULT_MODE_KEY);
     if (raw === 'smart_tr' || raw === 'always_tr' || raw === 'manual') {
       return raw;
     }
-    return 'manual';
+    return 'smart_tr';
   } catch {
-    return 'manual';
+    return 'smart_tr';
   }
 }
 
@@ -1659,8 +1663,28 @@ export async function loadRemoteSubtitleDecodedText(rawUrl: string): Promise<str
   let buf: ArrayBuffer;
   try {
     buf = await tryFetchBuffer(cleanUrl);
-  } catch {
-    buf = await tryFetchBuffer(`/api/cinema?action=subtitle&url=${encodeURIComponent(cleanUrl)}`);
+  } catch (directErr) {
+    const localOrigin = getActiveLocalStreamEngineOrigin();
+    if (localOrigin) {
+      try {
+        buf = await tryFetchBuffer(
+          `${localOrigin}/api/stream?mode=seg&ext=srt&u=${encodeURIComponent(
+            toBase64UrlUtf8(cleanUrl),
+          )}`,
+        );
+      } catch {
+        if (isVercelQuotaShieldEnabled()) {
+          throw directErr;
+        }
+        buf = await tryFetchBuffer(
+          `/api/cinema?action=subtitle&url=${encodeURIComponent(cleanUrl)}`,
+        );
+      }
+    } else if (isVercelQuotaShieldEnabled()) {
+      throw directErr;
+    } else {
+      buf = await tryFetchBuffer(`/api/cinema?action=subtitle&url=${encodeURIComponent(cleanUrl)}`);
+    }
   }
 
   const decoded = decodeSubtitleBytesWithTurkishFallback(buf).trim();
@@ -1937,6 +1961,112 @@ export function fetchCapturedMediaFromChromeBridge(): Promise<CapturedBrowserMed
   });
 }
 
+function cleanVodTitleForDirectCinemetaLookup(rawTitle: string): {
+  cleanTitle: string;
+  altTitle: string;
+  extractedYear: string;
+} {
+  let s = String(rawTitle || '').trim();
+  let extractedYear = '';
+  const yearMatch = s.match(/\b((?:19|20)\d{2})\b/);
+  if (yearMatch) extractedYear = yearMatch[1];
+
+  s = s
+    .replace(/^(?:\|?\s*(?:TR|EN|DE|FR|NL|AR|VIP|VOD|4K|FHD|HD|UHD|FILM|DIZI)\s*\|?[:\-]\s*)+/gi, '')
+    .replace(/^\[[^\]]{1,18}\]\s*/g, '')
+    .replace(/\bS\d{1,2}\s*E\d{1,3}\b.*$/i, ' ')
+    .replace(/\b\d{1,2}\.\s*Sezon\b.*$/i, ' ')
+    .replace(
+      /\b(?:1080p|720p|2160p|4K|UHD|FHD|HEVC|H\.?265|H\.?264|x264|x265|BluRay|WEB-DL|WEBRip|HDR|DUAL|MULTI|TR\s*DUBLAJ|DUBLAJ|ALTYAZILI|ALTYAZI|ALYZ|ORIJINAL)\b/gi,
+      ' ',
+    )
+    .replace(/\(\s*(?:19|20)\d{2}\s*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^()]{1,24}\)/g, ' ')
+    .replace(/[|_]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  let altTitle = '';
+  const splitParts = s
+    .split(/\s+[-/]\s+/)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 2);
+  if (splitParts.length >= 2) {
+    s = splitParts[0];
+    altTitle = splitParts[1];
+  }
+
+  return { cleanTitle: s, altTitle, extractedYear };
+}
+
+async function queryCinemetaSingleTitle(
+  queryTitle: string,
+  mediaType: CinemaMediaType,
+  targetYear: string,
+): Promise<string> {
+  if (!queryTitle || queryTitle.length < 2) return '';
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const res = await fetch(
+      `https://v3-cinemeta.strem.io/catalog/${mediaType}/top/search=${encodeURIComponent(
+        queryTitle,
+      )}.json`,
+      { method: 'GET', signal: ctrl.signal },
+    );
+    if (!res.ok) return '';
+    const data = (await res.json()) as {
+      metas?: Array<{ id?: string; imdb_id?: string; name?: string; releaseInfo?: string }>;
+    };
+    const metas = Array.isArray(data?.metas) ? data.metas : [];
+    if (metas.length === 0) return '';
+
+    const normQuery = queryTitle.toLowerCase();
+    let bestId = '';
+    let bestScore = -1;
+
+    for (const m of metas.slice(0, 12)) {
+      const id = String(m.imdb_id || m.id || '').trim();
+      if (!/^tt\d+$/i.test(id)) continue;
+      const mName = String(m.name || '').trim().toLowerCase();
+      const mYear = String(m.releaseInfo || '').slice(0, 4);
+      let score = 0;
+      if (mName === normQuery) score += 55;
+      else if (mName.startsWith(normQuery) || normQuery.startsWith(mName)) score += 28;
+      if (targetYear && mYear) {
+        const dy = Math.abs(Number(targetYear) - Number(mYear));
+        if (dy === 0) score += 45;
+        else if (dy === 1) score += 20;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = id.toLowerCase();
+      }
+    }
+    return bestId;
+  } catch {
+    return '';
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function resolveImdbIdDirectViaCinemeta(
+  rawTitle: string,
+  mediaType: CinemaMediaType,
+  hintYear?: string,
+): Promise<string> {
+  const { cleanTitle, altTitle, extractedYear } = cleanVodTitleForDirectCinemetaLookup(rawTitle);
+  const targetYear = (hintYear || extractedYear || '').slice(0, 4);
+  const firstHit = await queryCinemetaSingleTitle(cleanTitle, mediaType, targetYear);
+  if (firstHit) return firstHit;
+  if (altTitle) {
+    return queryCinemetaSingleTitle(altTitle, mediaType, targetYear);
+  }
+  return '';
+}
+
 export async function fetchOpenSubtitlesForImdb(params: {
   imdbId: string;
   mediaType: CinemaMediaType;
@@ -1946,14 +2076,61 @@ export async function fetchOpenSubtitlesForImdb(params: {
   const cleanImdb = params.imdbId.trim().toLowerCase();
   if (!/^tt\d+$/i.test(cleanImdb)) return [];
 
-  const isEnabled = loadStremioAddons().some(
-    (a) => a.enabled && a.baseUrl.includes('opensubtitles-v3.strem.io'),
-  );
-  if (!isEnabled) return [];
+  const subId =
+    params.mediaType === 'series' && params.season && params.episode
+      ? `${cleanImdb}:${params.season}:${params.episode}`
+      : cleanImdb;
+
+  // 1. Sifir Vercel Kotasi: Dogrudan tarayicidan / TV'den OpenSubtitles v3 JSON cek!
+  const directCtrl = new AbortController();
+  const directTimer = window.setTimeout(() => directCtrl.abort(), 5500);
+  try {
+    const directRes = await fetch(
+      `https://opensubtitles-v3.strem.io/subtitles/${params.mediaType}/${encodeURIComponent(
+        subId,
+      )}.json`,
+      { method: 'GET', signal: directCtrl.signal },
+    );
+    if (directRes.ok) {
+      const directData = (await directRes.json()) as {
+        subtitles?: Array<{ url?: string; lang?: string }>;
+      };
+      const trList: CinemaSubtitleTrack[] = [];
+      const enList: CinemaSubtitleTrack[] = [];
+      for (const s of directData.subtitles ?? []) {
+        const url = String(s.url || '').trim();
+        const lang = String(s.lang || '').toLowerCase();
+        if (!/^https?:\/\//i.test(url)) continue;
+        if ((lang === 'tur' || lang === 'tr' || lang.includes('turk')) && trList.length < 6) {
+          trList.push({
+            label: `🇹🇷 Türkçe #${trList.length + 1} (OpenSubtitles)`,
+            lang: 'tr',
+            url,
+          });
+        } else if ((lang === 'eng' || lang === 'en') && enList.length < 2) {
+          enList.push({
+            label: `🇬🇧 English #${enList.length + 1} (OpenSubtitles)`,
+            lang: 'en',
+            url,
+          });
+        }
+      }
+      if (trList.length > 0 || enList.length > 0) {
+        return [...trList, ...enList];
+      }
+    }
+  } catch {
+    // Direct fetch failed; check quota shield before falling back to API
+  } finally {
+    window.clearTimeout(directTimer);
+  }
+
+  if (isVercelQuotaShieldEnabled()) {
+    return [];
+  }
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 6000);
-
   try {
     const qs = new URLSearchParams({
       action: 'opensubtitles',
@@ -1979,42 +2156,11 @@ export async function fetchOpenSubtitlesForImdb(params: {
       }
     }
   } catch {
-    // Fallback to direct OpenSubtitles v3 fetch below
+    // Ignore API fallback error
   } finally {
     window.clearTimeout(timer);
   }
-
-  try {
-    const subId =
-      params.mediaType === 'series' && params.season && params.episode
-        ? `${cleanImdb}:${params.season}:${params.episode}`
-        : cleanImdb;
-    const directRes = await fetch(
-      `https://opensubtitles-v3.strem.io/subtitles/${params.mediaType}/${encodeURIComponent(
-        subId,
-      )}.json`,
-    );
-    if (!directRes.ok) return [];
-    const directData = (await directRes.json()) as {
-      subtitles?: Array<{ url?: string; lang?: string }>;
-    };
-    const trList: CinemaSubtitleTrack[] = [];
-    for (const s of directData.subtitles ?? []) {
-      const url = String(s.url || '').trim();
-      const lang = String(s.lang || '').toLowerCase();
-      if (!url.startsWith('http')) continue;
-      if ((lang === 'tur' || lang === 'tr') && trList.length < 6) {
-        trList.push({
-          label: `🇹🇷 Turkce #${trList.length + 1} (OpenSubtitles)`,
-          lang: 'tr',
-          url,
-        });
-      }
-    }
-    return trList;
-  } catch {
-    return [];
-  }
+  return [];
 }
 
 export type ResolvedWebVideoResult = {
@@ -2152,6 +2298,37 @@ export async function resolveAutoSubtitlesForVodSource(params: {
   }:${seTag?.episode || 0}`;
   const cached = vodResolvedSubsRamCache.get(cacheKey);
   if (cached) return cached;
+
+  // 1. Sifir Vercel Kotasi: Dogrudan tarayicidan / TV'den Cinemeta + OpenSubtitles v3 ile bul!
+  if (rawTitle) {
+    const directFoundImdb = await resolveImdbIdDirectViaCinemeta(
+      rawTitle,
+      effectiveType,
+      params.year,
+    );
+    if (directFoundImdb) {
+      const directSubs = await fetchOpenSubtitlesForImdb({
+        imdbId: directFoundImdb,
+        mediaType: effectiveType,
+        season: seTag?.season,
+        episode: seTag?.episode,
+      });
+      if (directSubs.length > 0) {
+        const out = { imdbId: directFoundImdb, subtitles: directSubs };
+        if (vodResolvedSubsRamCache.size > 600) {
+          const oldest = vodResolvedSubsRamCache.keys().next().value;
+          if (oldest) vodResolvedSubsRamCache.delete(oldest);
+        }
+        vodResolvedSubsRamCache.set(cacheKey, out);
+        return out;
+      }
+    }
+  }
+
+  // Kota Kalkani aciksa Vercel Serverless /api/cinema fonksiyonunu hic cagirma!
+  if (isVercelQuotaShieldEnabled()) {
+    return { imdbId: '', subtitles: [] };
+  }
 
   const controller = new AbortController();
   const timer = window.setTimeout(() => controller.abort(), 8500);

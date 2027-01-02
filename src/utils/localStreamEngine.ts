@@ -47,6 +47,7 @@ export type StarfishEventPayload = {
   muted?: boolean;
   videoWidth?: number;
   videoHeight?: number;
+  fps?: number;
 };
 
 export type StarfishPlaybackSnapshot = {
@@ -58,6 +59,7 @@ export type StarfishPlaybackSnapshot = {
   muted: boolean;
   videoWidth: number;
   videoHeight: number;
+  fps: number;
   engineLabel: string;
 };
 
@@ -90,7 +92,14 @@ function detectInitialStarfishIframeFlag(): boolean {
     if (!window.parent || window.parent === window) return false;
     const sp = new URLSearchParams(window.location?.search || '');
     const shellVer = sp.get('tvshell');
-    return shellVer === '4' || shellVer === '5' || sp.get('fgstage') === '5';
+    const fgStage = sp.get('fgstage');
+    return (
+      shellVer === '4' ||
+      shellVer === '5' ||
+      shellVer === '6' ||
+      fgStage === '5' ||
+      fgStage === '6'
+    );
   } catch {
     return false;
   }
@@ -107,6 +116,7 @@ let starfishSnap: StarfishPlaybackSnapshot = {
   muted: false,
   videoWidth: 0,
   videoHeight: 0,
+  fps: 0,
   engineLabel: '',
 };
 
@@ -158,6 +168,7 @@ function postToParentStarfishShell(payload: Record<string, unknown>): boolean {
 export function sendStarfishLoad(params: {
   playId: string;
   rawUrl: string;
+  title?: string;
   candidates: string[];
   isVod: boolean;
   resumeSec: number;
@@ -175,12 +186,14 @@ export function sendStarfishLoad(params: {
     muted: params.muted,
     videoWidth: 0,
     videoHeight: 0,
+    fps: 0,
     engineLabel: 'LG Starfish Donanım',
   };
   return postToParentStarfishShell({
     type: 'IZLE_TV_STARFISH_LOAD',
     playId: params.playId,
     rawUrl: params.rawUrl,
+    title: params.title || '',
     candidates: params.candidates,
     isVod: params.isVod,
     resumeSec: params.resumeSec,
@@ -466,6 +479,7 @@ if (typeof window !== 'undefined') {
         muted: typeof d.muted === 'boolean' ? d.muted : undefined,
         videoWidth: typeof d.videoWidth === 'number' ? d.videoWidth : undefined,
         videoHeight: typeof d.videoHeight === 'number' ? d.videoHeight : undefined,
+        fps: typeof d.fps === 'number' ? d.fps : undefined,
       };
 
       starfishSnap = {
@@ -481,6 +495,7 @@ if (typeof window !== 'undefined') {
           typeof payload.videoWidth === 'number' ? payload.videoWidth : starfishSnap.videoWidth,
         videoHeight:
           typeof payload.videoHeight === 'number' ? payload.videoHeight : starfishSnap.videoHeight,
+        fps: typeof payload.fps === 'number' ? payload.fps : starfishSnap.fps,
         engineLabel: payload.engineLabel || starfishSnap.engineLabel,
       };
 
@@ -517,9 +532,18 @@ if (typeof window !== 'undefined') {
   });
 
   if (window.parent && window.parent !== window) {
-    postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' });
-    window.setTimeout(() => postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' }), 400);
-    window.setTimeout(() => postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' }), 1500);
+    const syncOriginMsg = () => {
+      postToParentStarfishShell({ type: 'IZLE_TV_SHELL_PING' });
+      if (window.location?.origin && /^https?:\/\//i.test(window.location.origin)) {
+        postToParentStarfishShell({
+          type: 'IZLE_TV_SHELL_SYNC_ORIGIN',
+          panelOrigin: window.location.origin,
+        });
+      }
+    };
+    syncOriginMsg();
+    window.setTimeout(syncOriginMsg, 400);
+    window.setTimeout(syncOriginMsg, 1500);
   }
 }
 
@@ -537,7 +561,7 @@ export function isRunningInsideNativeIpkContext(): boolean {
   if (window.location?.origin === WEBOS_LOCAL_ENGINE_ORIGIN) return true;
   try {
     const sp = new URLSearchParams(window.location?.search || '');
-    if (sp.get('ipk') === '1' || sp.get('tvshell') === '4' || sp.get('tvshell') === '5') return true;
+    if (sp.get('ipk') === '1' || sp.get('tvshell') === '4' || sp.get('tvshell') === '5' || sp.get('tvshell') === '6') return true;
   } catch {
     // Ignore URL parse error
   }

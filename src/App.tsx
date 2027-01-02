@@ -1126,7 +1126,6 @@ function AppWorkspace() {
   const toggleFullscreen = useCallback(async () => {
     if (!canViewContent || !activeSource?.enabled) return;
 
-    // Starfish On Plan (z-index: 20) modunda iframe'i Top Layer'a cikarmak yerine 1920x1080 Sahne Modunu ac!
     if (isTvStarfishShellActive()) {
       setIsOledStageMode((prev) => !prev);
       return;
@@ -1491,6 +1490,7 @@ function AppWorkspace() {
               return isHlsUrl(u) ? 'HLS (.m3u8)' : 'Direkt TS';
             });
 
+      const queueVodSe = target.isVod ? parseSeasonEpisodeTag(target.title) : null;
       const virtualSource: StreamSource = {
         id: virtualId,
         name: target.title,
@@ -1500,6 +1500,17 @@ function AppWorkspace() {
         enabled: true,
         cinemaMeta: {
           ...(target.poster ? { poster: target.poster } : {}),
+          ...(target.isVod
+            ? {
+                mediaType: queueVodSe ? 'series' : 'movie',
+                ...(target.vodCrossServerSearch?.year
+                  ? { year: target.vodCrossServerSearch.year }
+                  : {}),
+                ...(target.vodCrossServerSearch?.tmdbId
+                  ? { tmdbId: target.vodCrossServerSearch.tmdbId }
+                  : {}),
+              }
+            : {}),
           variantLabels: computedLabels,
         },
       };

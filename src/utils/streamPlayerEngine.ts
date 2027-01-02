@@ -32,6 +32,11 @@ import {
   isVercelQuotaShieldEnabled,
   stopActiveLocalVlcPipeSession,
 } from './localStreamEngine';
+import {
+  getRememberedDecoder,
+  rememberWorkingDecoder,
+  type RememberedProxyMode,
+} from './decoderMemory';
 import { isSmartTvBrowser } from './tvEnvironment';
 
 export type AudioTrackOption = {
@@ -557,14 +562,23 @@ export function attachStreamToVideo(
     });
   };
 
+  const rememberedDecoder = getRememberedDecoder(url);
+  const initialProxyMode: RememberedProxyMode =
+    rememberedDecoder?.proxyMode === 'force-vercel' && !canUseStreamTunnelNow()
+      ? 'force-proxy'
+      : rememberedDecoder?.proxyMode || 'normal';
   const initialPrepared = isHuhuFixedSource
     ? { finalUrl: url, via: null }
-    : preparePlayableStreamUrl(url, 'normal');
+    : preparePlayableStreamUrl(url, initialProxyMode);
   let activeStreamUrl = initialPrepared.finalUrl;
   let huhuResolvedVia: HuhuResolveVia | null = initialPrepared.via;
-  let triedWorkerProxyFailover = isAlreadyProxiedStreamUrl(activeStreamUrl);
+  let triedWorkerProxyFailover =
+    initialProxyMode !== 'normal' || isAlreadyProxiedStreamUrl(activeStreamUrl);
   let triedVercelTunnelFailover =
-    !canUseStreamTunnelNow() || activeStreamUrl.includes('/api/stream?');
+    initialProxyMode === 'force-vercel' ||
+    !canUseStreamTunnelNow() ||
+    activeStreamUrl.includes('/api/stream?');
+  let savedWorkingDecoderOnce = false;
   let huhuPreRefreshTimerId: number | null = null;
 
   const appendVlcPipeIfSupported = (baseOrder: EngineKind[]): EngineKind[] => {
@@ -650,7 +664,36 @@ export function attachStreamToVideo(
   };
 
   let engineOrder: EngineKind[] = computeEngineOrderForUrl(activeStreamUrl);
+  if (
+    rememberedDecoder?.engine &&
+    (rememberedDecoder.engine !== 'vlcpipe' || isLocalVlcPipeAvailable()) &&
+    (!isStaticDirectMediaUrl(activeStreamUrl) || rememberedDecoder.engine === 'native')
+  ) {
+    engineOrder = [
+      rememberedDecoder.engine,
+      ...engineOrder.filter((k) => k !== rememberedDecoder.engine),
+    ];
+  }
   let currentStepIndex = 0;
+
+  const persistCurrentWorkingDecoderIfValid = () => {
+    if (savedWorkingDecoderOnce || disposed) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      savedWorkingDecoderOnce = true;
+      const activeKind = engineOrder[currentStepIndex] || 'hls';
+      const curProxyMode: RememberedProxyMode =
+        triedVercelTunnelFailover && activeStreamUrl.includes('/api/stream?')
+          ? 'force-vercel'
+          : triedWorkerProxyFailover && !isAlreadyProxiedStreamUrl(url)
+          ? 'force-proxy'
+          : 'normal';
+      rememberWorkingDecoder(url, {
+        route: 'panel',
+        engine: activeKind,
+        proxyMode: curProxyMode,
+      });
+    }
+  };
 
   const computeLiveMetrics = (): {
     isLive: boolean;
@@ -783,6 +826,7 @@ export function attachStreamToVideo(
     markMediaLoaded();
     stalledMs = 0;
     lastObservedTime = video.currentTime;
+    persistCurrentWorkingDecoderIfValid();
 
     if (pausedStartedAtMs !== null) {
       const pausedSec = Math.max(0, (Date.now() - pausedStartedAtMs) / 1000);
@@ -1671,6 +1715,7 @@ export function attachStreamToVideo(
       if (video.videoWidth > 0 && video.videoHeight > 0) {
         zeroVideoPlayingAccumMs = 0;
         notifiedBlackVideoOnce = false;
+        persistCurrentWorkingDecoderIfValid();
       } else {
         zeroVideoPlayingAccumMs += WATCHDOG_INTERVAL_MS;
         if (zeroVideoPlayingAccumMs >= 3000) {

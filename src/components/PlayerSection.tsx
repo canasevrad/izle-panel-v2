@@ -66,6 +66,7 @@ import {
   syncQuotaShieldAdminAccess,
   type LocalEngineKind,
 } from '../utils/localStreamEngine';
+import { getRememberedRoute, rememberWorkingRoute } from '../utils/decoderMemory';
 import { unwrapExternalStreamWithMeta } from '../utils/huhuHelpers';
 import { isEphemeralSourceId } from '../utils/instantLinkHelpers';
 import { isIptvVirtualSourceId, isTurkishDubbedVariantLabel } from '../utils/iptvHelpers';
@@ -849,13 +850,16 @@ export function PlayerSection({
   const isStarfishShellMode =
     localEngineKind === 'webos-starfish' || isTvStarfishShellActive();
 
-  // Hibrit Starfish Secici:
-  // - Normal canli kanallar, Cloudflare Worker ve Huhu yayinlari dogrudan Panel'in kendi hls.js / mpegts.js motorunda acilir.
-  // - Ham HTTP VOD (.mp4, .mkv, /movie/, /series/) ve Kota Kalkani altindaki ozel HTTP portlari (:25461, :8008 vb.)
-  //   dogrudan LG Starfish On Plan Donanim Sahnesinde (z-index: 20) acilir.
   const prefersDirectStarfish = useMemo(() => {
     if (!isStarfishShellMode || !activeSource?.url) return false;
     const raw = activeSource.url.trim();
+
+    // Akilli Cozucu Hafizasi: Bu kanal daha once Starfish/PC VLC katmaninda goruntu verdiyse hic beklemeden dogrudan ac!
+    const rememberedRoute = getRememberedRoute(raw);
+    if (rememberedRoute === 'starfish') {
+      return true;
+    }
+
     const unwrapped = unwrapExternalStreamWithMeta(raw);
     const cleanTarget = (unwrapped.url || raw).trim();
     const pathOnly = cleanTarget.split('?')[0].toLowerCase();
@@ -863,7 +867,7 @@ export function PlayerSection({
     const looksDirectVod =
       /\.(?:mp4|mkv|avi|mov|m4v|webm)$/.test(pathOnly) ||
       /\/(?:movie|series)\//i.test(pathOnly) ||
-      /#izle_fmt=mp4/i.test(raw);
+      /#izle_fmt=mp4\b/i.test(raw);
     if (looksDirectVod && (!unwrapped.referer || pathOnly.endsWith('.mkv'))) {
       return true;
     }
@@ -971,6 +975,13 @@ export function PlayerSection({
     setRecoveryNotice('');
     clearRecoveryTimer();
 
+    const isVodStartup =
+      isCinemaWorkspace ||
+      activeSource?.category === 'cinema_vod' ||
+      activeSource?.category === 'film' ||
+      /\.(?:mp4|mkv|avi|mov|m4v|webm)(?:$|[?#])/i.test(activeSource?.url || '') ||
+      /\/(?:movie|series)\//i.test(activeSource?.url || '');
+
     if (!isMultiView && canViewContent && activeSource?.enabled) {
       if (streamInfoOsdModeRef.current === 'always') {
         clearStartupInfoTimer();
@@ -979,7 +990,7 @@ export function PlayerSection({
         setBannerClockText(readCurrentClockText());
         setIsBannerMounted(true);
         setIsStartupInfoVisible(true);
-      } else if (streamInfoOsdModeRef.current === 'startup') {
+      } else if (streamInfoOsdModeRef.current === 'startup' || isVodStartup) {
         showTemporaryStreamInfo(8500);
       } else {
         hideStreamInfoBanner();
@@ -1141,28 +1152,56 @@ export function PlayerSection({
     [activeSource?.id, replaceSubtitleBlob],
   );
 
+  const lastSubResetSourceIdRef = useRef<string>('');
+  const attemptedAutoSubFetchIdsRef = useRef<Set<string>>(new Set());
+  const failedAutoSubUrlsRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
-    userManuallyTouchedSubForSourceRef.current = '';
-    setSubtitleRawText('');
-    setSubtitleOffsetSec(0);
-    replaceSubtitleBlob('');
-    setActiveSubtitleKey('off');
-    setSubtitleFeedback('');
-    setAutoOpenSubtitles([]);
-    setIsResolvingAutoSubs(false);
+    const curId = activeSource?.id || '';
+    if (lastSubResetSourceIdRef.current !== curId) {
+      lastSubResetSourceIdRef.current = curId;
+      userManuallyTouchedSubForSourceRef.current = '';
+      failedAutoSubUrlsRef.current = new Set();
+      setSubtitleRawText('');
+      setSubtitleOffsetSec(0);
+      replaceSubtitleBlob('');
+      setActiveSubtitleKey('off');
+      setSubtitleFeedback('');
+      setAutoOpenSubtitles([]);
+      setIsResolvingAutoSubs(false);
+    }
 
     if (!activeSource?.enabled || effectivePlaybackMode !== 'video') {
       return;
     }
 
+    const rawActiveUrl = activeSource.url || '';
+    const looksUrlVod =
+      /\.(?:mp4|mkv|avi|mov|m4v|webm)(?:$|[?#])/i.test(rawActiveUrl) ||
+      /\/(?:movie|series)\//i.test(rawActiveUrl) ||
+      /#izle_fmt=mp4\b/i.test(rawActiveUrl);
+
     const isVodCapableSource =
+      isCinemaWorkspace ||
       activeSource.category === 'cinema_vod' ||
       activeSource.category === 'film' ||
+      looksUrlVod ||
+      isFiniteSeekableVod ||
       Boolean(activeSource.cinemaMeta?.imdbId) ||
       Boolean(activeSource.cinemaMeta?.tmdbId);
 
     if (!isVodCapableSource) {
       return;
+    }
+
+    const fetchKey = `${activeSource.id}::${activeSource.name}::${activeSource.cinemaMeta?.imdbId || ''}::${activeSource.cinemaMeta?.tmdbId || ''}`;
+    if (attemptedAutoSubFetchIdsRef.current.has(fetchKey)) {
+      return;
+    }
+    attemptedAutoSubFetchIdsRef.current.add(fetchKey);
+    if (attemptedAutoSubFetchIdsRef.current.size > 80) {
+      const oldest = attemptedAutoSubFetchIdsRef.current.values().next().value;
+      if (oldest) attemptedAutoSubFetchIdsRef.current.delete(oldest);
     }
 
     let cancelled = false;
@@ -1192,6 +1231,7 @@ export function PlayerSection({
   }, [
     activeSource?.id,
     activeSource?.name,
+    activeSource?.url,
     activeSource?.enabled,
     activeSource?.category,
     activeSource?.cinemaMeta?.imdbId,
@@ -1199,6 +1239,8 @@ export function PlayerSection({
     activeSource?.cinemaMeta?.year,
     activeSource?.cinemaMeta?.mediaType,
     effectivePlaybackMode,
+    isCinemaWorkspace,
+    isFiniteSeekableVod,
     replaceSubtitleBlob,
   ]);
 
@@ -1230,12 +1272,54 @@ export function PlayerSection({
       return;
     }
 
-    if (activeSubtitleKey === 'off') {
-      const trIdx = combinedSubs.findIndex((s) => s.lang.toLowerCase().startsWith('tr'));
-      const pickIdx = trIdx >= 0 ? trIdx : savedSubs.length > 0 ? 0 : -1;
-      if (pickIdx >= 0) {
-        const chosen = combinedSubs[pickIdx];
-        void activateRemoteSubtitleTrack(chosen.url, chosen.label, `saved-${pickIdx}`, false);
+    if (activeSubtitleKey === 'off' && !isLoadingSubtitle) {
+      const candidateIndices: number[] = [];
+      combinedSubs.forEach((s, idx) => {
+        if (
+          s.lang.toLowerCase().startsWith('tr') &&
+          !failedAutoSubUrlsRef.current.has(s.url)
+        ) {
+          candidateIndices.push(idx);
+        }
+      });
+      if (candidateIndices.length === 0 && savedSubs.length > 0 && !failedAutoSubUrlsRef.current.has(savedSubs[0].url)) {
+        candidateIndices.push(0);
+      }
+
+      if (candidateIndices.length > 0) {
+        let cancelledAutoLoad = false;
+        void (async () => {
+          for (const idx of candidateIndices.slice(0, 3)) {
+            if (cancelledAutoLoad) return;
+            const chosen = combinedSubs[idx];
+            try {
+              setIsLoadingSubtitle(true);
+              const decodedText = await loadRemoteSubtitleDecodedText(chosen.url);
+              if (cancelledAutoLoad) return;
+              const blobUrl = convertSrtOrVttTextToVttBlobUrl(decodedText, 0);
+              if (!blobUrl) {
+                failedAutoSubUrlsRef.current.add(chosen.url);
+                continue;
+              }
+              setSubtitleRawText(decodedText);
+              setSubtitleOffsetSec(0);
+              replaceSubtitleBlob(blobUrl);
+              setActiveSubtitleLabel(chosen.label || 'Türkçe');
+              setActiveSubtitleKey(`saved-${idx}`);
+              setSubtitleFeedback(`✓ "${chosen.label}" otomatik yüklendi.`);
+              return;
+            } catch {
+              failedAutoSubUrlsRef.current.add(chosen.url);
+            } finally {
+              if (!cancelledAutoLoad) {
+                setIsLoadingSubtitle(false);
+              }
+            }
+          }
+        })();
+        return () => {
+          cancelledAutoLoad = true;
+        };
       }
     }
   }, [
@@ -2426,14 +2510,11 @@ export function PlayerSection({
     clearRecoveryTimer,
   ]);
 
-  // Kaynak veya varyant degistiginde hibrit Starfish zorlama/atlama bayraklarini sifirla:
   useEffect(() => {
     setForceStarfishForUrl('');
     setBypassStarfishForUrl('');
   }, [activeSource?.id, activeSource?.url, activeVariantIndex, reloadNonce]);
 
-  // Panel ici motor hata ('failed') veya H.265/HEVC goruntusuz ses ('isBlackVideoCodecWarning') verirse
-  // yayini otomatik olarak LG Starfish On Plan Donanim Sahnesine + Ev PC VLC Koprusune devret:
   useEffect(() => {
     if (
       !isStarfishShellMode ||
@@ -2492,7 +2573,7 @@ export function PlayerSection({
   const computeStarfishRectLiveRef = useRef(computeStarfishViewportRect);
   computeStarfishRectLiveRef.current = computeStarfishViewportRect;
 
-  // LG Starfish On Plan Donanim Video Katmani (IPK v5.0 file://) Yasam Dongusu, Boyut Senkronu & Canli Altyazi
+  // LG Starfish On Plan Donanim Video Katmani (IPK v6.0 file://) Yasam Dongusu, Boyut Senkronu & Canli Altyazi
   useEffect(() => {
     if (!isStarfishVideoActive || !activeSource) {
       if (isStarfishShellMode) {
@@ -2506,6 +2587,7 @@ export function PlayerSection({
     const sourceUrlSnap = activeSource.url;
     const variantIdxSnap = activeVariantIndex;
     let lastRectSig = '';
+    let routeSavedOnce = false;
     const readContainerRect = () => computeStarfishRectLiveRef.current();
 
     const candidates =
@@ -2519,6 +2601,7 @@ export function PlayerSection({
     sendStarfishLoad({
       playId,
       rawUrl: activeSource.url,
+      title: activeSource.name,
       candidates,
       isVod: Boolean(isExplicitVodSource),
       resumeSec: initialResumePositionSec > 5 ? initialResumePositionSec : 0,
@@ -2570,7 +2653,6 @@ export function PlayerSection({
       } else if (ev.event === 'fatal_error') {
         setIsReconnecting(false);
         setRecoveryNotice('');
-        // Dogrudan Starfish ile baslayan bir VOD / ozel port yayini acilamadiysa Panel bulut oynaticisina geri devret:
         if (prefersDirectStarfish && forceStarfishForUrl !== sourceUrlSnap) {
           setBypassStarfishForUrl(sourceUrlSnap);
           return;
@@ -2579,8 +2661,17 @@ export function PlayerSection({
         return;
       }
 
+      if (typeof ev.fps === 'number' && ev.fps > 0) {
+        setVideoFps(`${ev.fps.toFixed(1)} FPS`);
+        setNumericFps(ev.fps);
+      }
+
       if (typeof ev.videoWidth === 'number' && typeof ev.videoHeight === 'number') {
         if (ev.videoWidth > 0 && ev.videoHeight > 0) {
+          if (!routeSavedOnce) {
+            routeSavedOnce = true;
+            rememberWorkingRoute(sourceUrlSnap, 'starfish');
+          }
           setVideoResolution(formatResolution(ev.videoWidth, ev.videoHeight));
           setVideoQualityTier(getResolutionTierLabel(ev.videoWidth, ev.videoHeight));
         }
@@ -2856,10 +2947,17 @@ export function PlayerSection({
         });
       }
 
+      const isVodNow =
+        isExplicitVodSource ||
+        (Number.isFinite(video.duration) && video.duration > 15 && video.duration < 86400 * 3);
+
       if (announceIfChanged && nextRes !== '-' && nextRes !== lastAnnouncedResRef.current) {
         const hadPrevious = Boolean(lastAnnouncedResRef.current);
         lastAnnouncedResRef.current = nextRes;
-        if (streamInfoOsdModeRef.current === 'startup' && (!video.paused || hadPrevious)) {
+        if (
+          (streamInfoOsdModeRef.current === 'startup' || isVodNow) &&
+          (!video.paused || hadPrevious)
+        ) {
           showTemporaryStreamInfo(hadPrevious ? 6500 : 8500);
         }
       }
@@ -2879,7 +2977,10 @@ export function PlayerSection({
         onStatusChange('ready', 'Yayin aktif.');
         onPlaybackReadyResetCycle(activeSource.id);
       }
-      if (streamInfoOsdModeRef.current === 'startup') {
+      const isVodNow =
+        isExplicitVodSource ||
+        (Number.isFinite(video.duration) && video.duration > 15 && video.duration < 86400 * 3);
+      if (streamInfoOsdModeRef.current === 'startup' || isVodNow) {
         showTemporaryStreamInfo(8500);
       }
     };
@@ -4953,11 +5054,15 @@ export function PlayerSection({
             </div>
           )}
 
-          {/* UYDU ALICISI TARZI ALT KANAL GECIS & YAYIN BILGI BARI (Sifir backdrop-blur, kapaninca DOM'dan tamamen silinir) */}
-          {shouldRenderSatelliteBannerDom && activeSource && (
+          {/* UYDU ALICISI TARZI ALT KANAL GECIS & YAYIN BILGI BARI (Sifir backdrop-blur, VOD cubuguyla ust uste binmez) */}
+          {shouldRenderSatelliteBannerDom && activeSource && !isStarfishVideoActive && (
             <div
               aria-hidden={!isSatelliteInfoVisible}
-              className={`pointer-events-none absolute inset-x-3 bottom-12 z-30 mx-auto max-w-3xl rounded-xl border border-white/15 border-t-cyan-400/55 bg-zinc-950/75 px-3.5 py-2.5 transition-[opacity,transform] duration-200 sm:inset-x-6 sm:bottom-14 sm:px-4 sm:py-3 ${
+              className={`pointer-events-none absolute inset-x-3 z-30 mx-auto max-w-3xl rounded-xl border border-white/15 border-t-cyan-400/55 bg-zinc-950/85 px-3.5 py-2.5 transition-[opacity,transform,bottom] duration-200 sm:inset-x-6 sm:px-4 sm:py-3 ${
+                showVodSeekControls && (isVodDeckVisible || vodTimeline.isPaused)
+                  ? 'bottom-28 sm:bottom-32'
+                  : 'bottom-12 sm:bottom-14'
+              } ${
                 isSatelliteInfoVisible
                   ? 'translate-y-0 opacity-100'
                   : 'translate-y-2 opacity-0'
